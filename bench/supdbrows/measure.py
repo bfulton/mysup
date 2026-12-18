@@ -108,6 +108,8 @@ def cmd_run(args):
         "warm": args.warm,
         "seconds": args.seconds, "passes": args.passes,
         "host": host_meta(args.dir), "load": load,
+        "scan_readahead_bytes": args.scan_readahead_bytes,
+        "read_advice": args.read_advice,
         "bytes_now": None, "cells": [],
     }
     for pass_no in range(args.passes):
@@ -135,8 +137,13 @@ def cell(args, load, dev, op, threads, snapshot, seed):
            args.zpages or load["zpages"], op, str(threads), str(args.warm),
            str(args.seconds), str(seed), str(snapshot),
            os.path.join(dev, "stat")]
+    env = dict(os.environ)
+    if args.scan_readahead_bytes is not None:
+        env["SUPDBROWS_SCAN_READAHEAD_BYTES"] = str(args.scan_readahead_bytes)
+    if args.read_advice:
+        env["SUPDBROWS_READ_ADVICE"] = args.read_advice
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, preexec_fn=cg.enter)
+                         text=True, preexec_fn=cg.enter, env=env)
     out, err = p.communicate()
     row = {"op": op, "threads": threads, "snapshot": snapshot,
            "cgroup": cg.read(),
@@ -198,7 +205,7 @@ class Cell:
 
 
 def us(ns):
-    return f"{ns / 1e3:.2f} µs" if ns < 99_950 else f"{ns / 1e6:.2f} ms"
+    return f"{ns / 1e3:.2f} µs" if ns < 99_950 else f"{ns / 1e3:,.0f} µs"
 
 
 def cmd_report(args):
@@ -209,8 +216,13 @@ def cmd_report(args):
                  else "none")
         print(f"## {doc['name']}: {doc['rows']:,} rows, memory bound "
               f"{bound}\n")
+        ahead = doc.get("scan_readahead_bytes")
         print(f"supdb at `{doc['supdb'][:7]}`, layout {doc['layout']}, "
-              f"zpages {doc['zpages']}, {doc['passes']} passes of "
+              f"zpages {doc['zpages']}, "
+              + (f"scan_readahead_bytes {ahead}, " if ahead is not None else "")
+              + (f"read_advice {doc['read_advice']}, "
+                 if doc.get("read_advice") else "")
+              + f"{doc['passes']} passes of "
               f"{doc['seconds']} s after {doc['warm']} s of warm-up. "
               f"From `{os.path.basename(path)}`.\n")
         groups = {}
@@ -270,6 +282,12 @@ def main():
                     help="open the store under another setting than it "
                          "was loaded under")
     rn.add_argument("--bound", type=int)
+    rn.add_argument("--read-advice", choices=["normal", "random"],
+                    help="supdb's Options::read_advice, where its default, "
+                         "adaptive, is not what is measured")
+    rn.add_argument("--scan-readahead-bytes", type=int,
+                    help="supdb's Options::scan_readahead_bytes, where the "
+                         "default of 256 KiB is not what is measured")
     rn.add_argument("--ops", default=",".join(OPS),
                     type=lambda s: s.split(","))
     rn.add_argument("--threads", default="1,4",

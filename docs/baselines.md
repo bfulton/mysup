@@ -464,8 +464,10 @@ on disk are reported beside throughput, as the plan says, it needs one.
   three servers.
 - supdb keeps both forms today, 1.94 on its own suite by the brief. Its
   compact form is LZ4, which leaves these rows at 0.82 to 0.94 of their
-  size. Derived, not measured: with both forms supdb would be larger than
-  InnoDB on this table, and with the compact form alone smaller.
+  size. Derived here, and measured since in
+  [`supdb-rows.md`](supdb-rows.md): with both forms supdb is 2.47 bytes per
+  byte on this table, its raw form alone 1.36 to 1.40, and the compact form
+  alone would be 1.1 to 1.2.
 - The same arithmetic touches the brief's strongest number. "It reads 74
   bytes from disk per point read … because its compact form fits in memory"
   was on data that compresses. Sixteen million of these rows are 3 GB, and
@@ -486,9 +488,8 @@ table.
 
 ## Not done, not verified
 
-- **supdb on sysbench's rows**, alone: its bytes on disk, and its disk reads
-  per query at three times memory. This is the measurement the project most
-  needs next, and it needs no MySQL.
+- **supdb on sysbench's rows**, alone, was not measured here. It has been
+  since: [`supdb-rows.md`](supdb-rows.md), 2026-12-18.
 - Profiles of the write tests under the limit.
 - Percona Server and MariaDB 10.11.14 were measured on the three
   one-statement queries in memory only.

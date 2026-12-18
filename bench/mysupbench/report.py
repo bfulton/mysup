@@ -548,9 +548,12 @@ def main_report(args):
     cells = cells_of(docs)
     profiles = profiles_of(docs)
     arms = arms_of(docs)
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    runs = os.path.relpath(args.runs, here)
+    where = "" if runs == "runs" else f" --runs {runs}"
     out = [f"# Tables: {args.server}\n",
-           "Drawn from the rows under `bench/runs/` by "
-           f"`python3 -m mysupbench report --server {args.server}`. "
+           f"Drawn from the rows under `bench/{runs}/` by "
+           f"`python3 -m mysupbench report{where} --server {args.server}`. "
            "Not edited by hand. [`bench/README.md`](../../bench/README.md) "
            "says how a cell's samples become its number.\n"]
     for cond in conds:

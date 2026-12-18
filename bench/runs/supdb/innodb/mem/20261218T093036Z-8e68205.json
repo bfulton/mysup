@@ -1,0 +1,2641 @@
+{
+ "arms": {
+  "innodb": {
+   "cnf": "[mariadbd]\ndatadir=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/data\nsocket=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/mysqld.sock\npid-file=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/mysqld.pid\nlog-error=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/error.log\ntmpdir=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/tmp\nuser=root\nbasedir=/opt/mysup-servers/mariadb-12.3.4/usr\nplugin_dir=/opt/mysup-servers/mariadb-12.3.4/usr/lib/mysql/plugin\nskip-networking\ncharacter-set-server=latin1\ncollation-server=latin1_swedish_ci\nmax_connections=256\ninnodb_buffer_pool_load_at_startup=OFF\ninnodb_buffer_pool_dump_at_shutdown=OFF\ninnodb_buffer_pool_size=2147483648\ninnodb_flush_method=O_DIRECT\ninnodb_log_file_size=1073741824\ninnodb_flush_log_at_trx_commit=1\n",
+   "explain": {
+    "distinct100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where; Using temporary; Using filesort\n",
+    "oltp_point_select": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\tconst\tPRIMARY\tPRIMARY\t4\tconst\t1\t\n",
+    "order100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where; Using filesort\n",
+    "range100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where\n",
+    "select_random_points": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tk_1\tk_1\t4\tNULL\t13\tUsing index condition\n",
+    "select_random_ranges": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tk_1\tk_1\t4\tNULL\t53\tUsing where; Using index\n",
+    "sum100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where\n"
+   },
+   "load": {
+    "bytes": {
+     "datadir": 1367195648,
+     "table": 243421184
+    },
+    "cnf": "[mariadbd]\ndatadir=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/data\nsocket=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/mysqld.sock\npid-file=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/mysqld.pid\nlog-error=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/error.log\ntmpdir=/var/tmp/mysup-bench/mariadb-12.3.4/mem-innodb/tmp\nuser=root\nbasedir=/opt/mysup-servers/mariadb-12.3.4/usr\nplugin_dir=/opt/mysup-servers/mariadb-12.3.4/usr/lib/mysql/plugin\nskip-networking\ncharacter-set-server=latin1\ncollation-server=latin1_swedish_ci\nmax_connections=256\ninnodb_buffer_pool_load_at_startup=OFF\ninnodb_buffer_pool_dump_at_shutdown=OFF\ninnodb_buffer_pool_size=2147483648\ninnodb_flush_method=O_DIRECT\ninnodb_log_file_size=1073741824\ninnodb_flush_log_at_trx_commit=1\n",
+    "count": 1000000,
+    "insert_wall_s": 9.311782382999809,
+    "rows": 1000000,
+    "server_cpu_s": 7.213838847,
+    "settle_wall_s": 0.037118405000001076
+   },
+   "malloc": "the C library's",
+   "variables": {
+    "character_set_server": "latin1",
+    "collation_server": "latin1_swedish_ci",
+    "innodb_adaptive_flushing": "ON",
+    "innodb_adaptive_flushing_lwm": "10.000000",
+    "innodb_adaptive_hash_index": "OFF",
+    "innodb_adaptive_hash_index_cells": "553253",
+    "innodb_adaptive_hash_index_parts": "8",
+    "innodb_alter_copy_bulk": "ON",
+    "innodb_autoextend_increment": "64",
+    "innodb_autoinc_lock_mode": "1",
+    "innodb_binlog_state_interval": "2097152",
+    "innodb_buf_dump_status_frequency": "0",
+    "innodb_buffer_pool_chunk_size": "0",
+    "innodb_buffer_pool_dump_at_shutdown": "OFF",
+    "innodb_buffer_pool_dump_now": "OFF",
+    "innodb_buffer_pool_dump_pct": "25",
+    "innodb_buffer_pool_filename": "ib_buffer_pool",
+    "innodb_buffer_pool_in_core_dump": "OFF",
+    "innodb_buffer_pool_load_abort": "OFF",
+    "innodb_buffer_pool_load_at_startup": "OFF",
+    "innodb_buffer_pool_load_now": "OFF",
+    "innodb_buffer_pool_size": "2147483648",
+    "innodb_buffer_pool_size_auto_min": "8796093022208",
+    "innodb_buffer_pool_size_max": "8796093022208",
+    "innodb_checksum_algorithm": "full_crc32",
+    "innodb_cmp_per_index_enabled": "OFF",
+    "innodb_compression_algorithm": "zlib",
+    "innodb_compression_default": "OFF",
+    "innodb_compression_failure_threshold_pct": "5",
+    "innodb_compression_level": "6",
+    "innodb_compression_pad_pct_max": "50",
+    "innodb_data_file_buffering": "OFF",
+    "innodb_data_file_path": "ibdata1:12M:autoextend",
+    "innodb_data_file_write_through": "OFF",
+    "innodb_data_home_dir": "",
+    "innodb_deadlock_detect": "ON",
+    "innodb_deadlock_report": "full",
+    "innodb_default_encryption_key_id": "1",
+    "innodb_default_row_format": "dynamic",
+    "innodb_disable_sort_file_cache": "OFF",
+    "innodb_doublewrite": "ON",
+    "innodb_encrypt_log": "OFF",
+    "innodb_encrypt_tables": "OFF",
+    "innodb_encrypt_temporary_tables": "OFF",
+    "innodb_encryption_rotate_key_age": "1",
+    "innodb_encryption_rotation_iops": "100",
+    "innodb_encryption_threads": "0",
+    "innodb_fast_shutdown": "1",
+    "innodb_fatal_semaphore_wait_threshold": "600",
+    "innodb_file_per_table": "ON",
+    "innodb_fill_factor": "100",
+    "innodb_flush_log_at_timeout": "1",
+    "innodb_flush_log_at_trx_commit": "1",
+    "innodb_flush_method": "O_DIRECT",
+    "innodb_flush_neighbors": "1",
+    "innodb_flush_sync": "ON",
+    "innodb_flushing_avg_loops": "30",
+    "innodb_force_primary_key": "OFF",
+    "innodb_force_recovery": "0",
+    "innodb_ft_aux_table": "",
+    "innodb_ft_cache_size": "8000000",
+    "innodb_ft_enable_diag_print": "OFF",
+    "innodb_ft_enable_stopword": "ON",
+    "innodb_ft_max_token_size": "84",
+    "innodb_ft_min_token_size": "3",
+    "innodb_ft_num_word_optimize": "2000",
+    "innodb_ft_result_cache_limit": "2000000000",
+    "innodb_ft_server_stopword_table": "",
+    "innodb_ft_sort_pll_degree": "2",
+    "innodb_ft_total_cache_size": "640000000",
+    "innodb_ft_user_stopword_table": "",
+    "innodb_immediate_scrub_data_uncompressed": "OFF",
+    "innodb_index_shrink": "ON",
+    "innodb_instant_alter_column_allowed": "add_drop_reorder",
+    "innodb_io_capacity": "200",
+    "innodb_io_capacity_max": "2000",
+    "innodb_linux_aio": "auto",
+    "innodb_lock_wait_timeout": "50",
+    "innodb_log_buffer_size": "16777216",
+    "innodb_log_checkpoint_now": "OFF",
+    "innodb_log_file_buffering": "OFF",
+    "innodb_log_file_mmap": "OFF",
+    "innodb_log_file_size": "1073741824",
+    "innodb_log_file_write_through": "OFF",
+    "innodb_log_group_home_dir": "./",
+    "innodb_log_spin_wait_delay": "0",
+    "innodb_log_write_ahead_size": "4096",
+    "innodb_lru_flush_size": "0",
+    "innodb_lru_scan_depth": "1536",
+    "innodb_max_dirty_pages_pct": "90.000000",
+    "innodb_max_dirty_pages_pct_lwm": "0.000000",
+    "innodb_max_purge_lag": "0",
+    "innodb_max_purge_lag_delay": "0",
+    "innodb_max_purge_lag_wait": "4294967295",
+    "innodb_max_undo_log_size": "10485760",
+    "innodb_monitor_disable": "",
+    "innodb_monitor_enable": "",
+    "innodb_monitor_reset": "",
+    "innodb_monitor_reset_all": "",
+    "innodb_old_blocks_pct": "37",
+    "innodb_old_blocks_time": "1000",
+    "innodb_online_alter_log_max_size": "134217728",
+    "innodb_open_files": "2000",
+    "innodb_optimize_fulltext_only": "OFF",
+    "innodb_page_size": "16384",
+    "innodb_prefix_index_cluster_optimization": "OFF",
+    "innodb_print_all_deadlocks": "OFF",
+    "innodb_purge_batch_size": "127",
+    "innodb_purge_rseg_truncate_frequency": "128",
+    "innodb_purge_threads": "4",
+    "innodb_random_read_ahead": "OFF",
+    "innodb_read_ahead_threshold": "56",
+    "innodb_read_io_threads": "4",
+    "innodb_read_only": "OFF",
+    "innodb_read_only_compressed": "OFF",
+    "innodb_rollback_on_timeout": "OFF",
+    "innodb_snapshot_isolation": "ON",
+    "innodb_sort_buffer_size": "1048576",
+    "innodb_spin_wait_delay": "4",
+    "innodb_stats_auto_recalc": "ON",
+    "innodb_stats_include_delete_marked": "OFF",
+    "innodb_stats_method": "nulls_equal",
+    "innodb_stats_modified_counter": "0",
+    "innodb_stats_on_metadata": "OFF",
+    "innodb_stats_persistent": "ON",
+    "innodb_stats_persistent_sample_pages": "20",
+    "innodb_stats_traditional": "ON",
+    "innodb_stats_transient_sample_pages": "8",
+    "innodb_status_output": "OFF",
+    "innodb_status_output_locks": "OFF",
+    "innodb_strict_mode": "ON",
+    "innodb_sync_spin_loops": "30",
+    "innodb_table_locks": "ON",
+    "innodb_temp_data_file_path": "ibtmp1:12M:autoextend",
+    "innodb_tmpdir": "",
+    "innodb_truncate_temporary_tablespace_now": "OFF",
+    "innodb_undo_directory": "./",
+    "innodb_undo_log_truncate": "OFF",
+    "innodb_undo_tablespaces": "3",
+    "innodb_use_atomic_writes": "ON",
+    "innodb_use_native_aio": "ON",
+    "innodb_write_io_threads": "4",
+    "join_cache_level": "2",
+    "log_bin": "OFF",
+    "max_connections": "256",
+    "optimizer_switch": "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,index_merge_sort_intersection=off,index_condition_pushdown=on,derived_merge=on,derived_with_keys=on,firstmatch=on,loosescan=on,duplicateweedout=on,materialization=on,in_to_exists=on,semijoin=on,partial_match_rowid_merge=on,partial_match_table_scan=on,subquery_cache=on,mrr=off,mrr_cost_based=off,mrr_sort_keys=off,outer_join_with_cache=on,semijoin_with_cache=on,join_cache_incremental=on,join_cache_hashed=on,join_cache_bka=on,optimize_join_buffer_size=on,table_elimination=on,extended_keys=on,exists_to_in=on,orderby_uses_equalities=on,condition_pushdown_for_derived=on,split_materialized=on,condition_pushdown_for_subquery=on,rowid_filter=on,condition_pushdown_from_having=on,not_null_range_scan=off,hash_join_cardinality=on,cset_narrowing=on,sargable_casefold=on,reorder_outer_joins=off",
+    "performance_schema": "OFF",
+    "query_cache_size": "1048576",
+    "query_cache_type": "OFF",
+    "sync_binlog": "0",
+    "table_open_cache": "2000",
+    "thread_handling": "one-thread-per-connection",
+    "transaction_isolation": "REPEATABLE-READ",
+    "tx_isolation": "REPEATABLE-READ",
+    "version": "12.3.4-MariaDB-ubu2404",
+    "version_comment": "mariadb.org binary distribution"
+   }
+  }
+ },
+ "condition": "mem",
+ "condition_def": {
+  "cache": 2147483648,
+  "limit": null,
+  "malloc": {},
+  "preload": true,
+  "rows": 1000000,
+  "warmup": 10
+ },
+ "floors": {
+  "end": {
+   "cpu": {
+    "cpu_over_wall": 0.9953686498402409,
+    "iters_per_cpu_s": 7123027.5371127995
+   },
+   "disk_read_16k": {
+    "block_bytes": 16384,
+    "mean_us": 42.1439385,
+    "p50_us": 35.507,
+    "p99_us": 164.291,
+    "reads": 2000
+   }
+  },
+  "pass 0 before innodb": {
+   "cpu": {
+    "cpu_over_wall": 0.9925057896413191,
+    "iters_per_cpu_s": 7303281.37815924
+   },
+   "disk_read_16k": {
+    "block_bytes": 16384,
+    "mean_us": 61.1468785,
+    "p50_us": 51.041,
+    "p99_us": 243.031,
+    "reads": 2000
+   }
+  }
+ },
+ "host": {
+  "block_device": "/sys/devices/pci0000:00/0000:00:02.0/virtio1/block/vda",
+  "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "kernel": "6.18.44-fc-v2836",
+  "mem_bytes": 16868503552,
+  "os": "Ubuntu 24.04.5 LTS",
+  "vcpus": 4
+ },
+ "passes": 1,
+ "profiles": [
+  {
+   "arm": "innodb",
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 107037,
+    "statement_timer": 4
+   },
+   "kernel": {
+    "innodb": 60,
+    "server": 40233
+   },
+   "own_threads": {
+    "innodb": 1
+   },
+   "owners": {
+    "innodb": 14872,
+    "server": 92170
+   },
+   "pass": 0,
+   "rooted": 107042,
+   "samples": 107042,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.06,
+    "lat_max_ms": 5.94,
+    "lat_min_ms": 0.01,
+    "lat_p99_ms": 0.16,
+    "other": 0,
+    "qps_by_second": [
+     67918.78,
+     100056.84,
+     87618.08,
+     59664.14,
+     55771.8,
+     60567.39,
+     64894.89,
+     60271.87,
+     59732.03,
+     55475.32,
+     53172.39,
+     56407.39,
+     62324.2,
+     60888.22,
+     58148.69,
+     60019.87,
+     60800.87,
+     59699.93,
+     54642.56,
+     59952.07,
+     59538.28,
+     59525.45,
+     110946.13,
+     155991.9
+    ],
+    "queries": 1644198,
+    "reads": 1644198,
+    "reconnects": 0,
+    "seconds": 24.0026,
+    "tps_by_second": [
+     67918.78,
+     100056.84,
+     87618.08,
+     59664.14,
+     55771.8,
+     60567.39,
+     64894.89,
+     60271.87,
+     59732.03,
+     55475.32,
+     53172.39,
+     56406.39,
+     62325.2,
+     60888.22,
+     58148.69,
+     60019.87,
+     60800.87,
+     59699.93,
+     54642.56,
+     59952.07,
+     59538.28,
+     59525.45,
+     110946.13,
+     155991.9
+    ],
+    "transactions": 1644198,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      10240
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      1003
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      649
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      540
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      397
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      360
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      346
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      278
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      258
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      233
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      135
+     ],
+     [
+      "ha_innobase::reset()",
+      114
+     ],
+     [
+      "ha_innobase::index_end()",
+      104
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      81
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      52
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      44
+     ],
+     [
+      "ha_innobase::index_init(unsigned int, bool)",
+      23
+     ],
+     [
+      "ha_innobase::statistics_init(dict_table_t*, bool)",
+      10
+     ],
+     [
+      "innobase_commit_low(trx_t*)",
+      4
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      2183
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      1878
+     ],
+     [
+      "cmp_dtuple_rec_bytes(unsigned char const*, dict_index_t const&, dtuple_t const&, int*, unsigned long) [clone .lto_priv.0]",
+      1423
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      723
+     ],
+     [
+      "__memcmp_evex_movbe",
+      715
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      516
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      489
+     ],
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      457
+     ],
+     [
+      "trx_t::commit_cleanup()",
+      380
+     ],
+     [
+      "buf_pool_t::page_guess(buf_block_t*, page_hash_latch&, page_id_t) [clone .constprop.0]",
+      342
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      315
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      293
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      293
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      287
+     ],
+     [
+      "build_template_field(row_prebuilt_t*, dict_index_t*, dict_index_t*, TABLE*, Field const*, unsigned long, unsigned long)",
+      264
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      257
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      250
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      246
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      216
+     ],
+     [
+      "check_trx_exists(THD*) [clone .lto_priv.0]",
+      207
+     ],
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      163
+     ],
+     [
+      "dict_index_copy_types(dtuple_t*, dict_index_t const*, unsigned long)",
+      149
+     ],
+     [
+      "mysql_sys_var_char(THD*, int) [clone .lto_priv.0]",
+      144
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      136
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      133
+     ]
+    ],
+    "server": [
+     [
+      "finish_task_switch.isra.0",
+      28501
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      4044
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      1490
+     ],
+     [
+      "tc_acquire_table(THD*, TDC_element*)",
+      1298
+     ],
+     [
+      "pthread_mutex_lock@@GLIBC_2.2.5",
+      1048
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      922
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      763
+     ],
+     [
+      "__vdso_clock_gettime",
+      759
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      747
+     ],
+     [
+      "l_find(LF_SLIST**, charset_info_st const*, unsigned int, unsigned char const*, unsigned long, CURSOR*, LF_PINS*, char (*)(void*, void*))",
+      728
+     ],
+     [
+      "page_counter_uncharge",
+      678
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      672
+     ],
+     [
+      "tc_release_table(TABLE*)",
+      649
+     ],
+     [
+      "Prepared_statement::execute(String*, bool, select_result*, Server_side_cursor**)",
+      636
+     ],
+     [
+      "__send",
+      628
+     ],
+     [
+      "__libc_recv",
+      600
+     ],
+     [
+      "alloc_root",
+      527
+     ],
+     [
+      "do_syscall_64",
+      515
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      510
+     ],
+     [
+      "Item_field::used_tables() const",
+      500
+     ],
+     [
+      "JOIN::optimize_inner()",
+      487
+     ],
+     [
+      "page_counter_charge",
+      436
+     ],
+     [
+      "JOIN::prepare(TABLE_LIST*, Item*, unsigned int, st_order*, bool, st_order*, Item*, st_order*, st_select_lex*, st_select_lex_unit*)",
+      426
+     ],
+     [
+      "MDL_lock::remove_ticket(LF_PINS*, MDL_lock::Ticket_list MDL_lock::*, MDL_ticket*)",
+      423
+     ],
+     [
+      "TABLE::init(THD*, TABLE_LIST*)",
+      416
+     ]
+    ]
+   },
+   "window_read_ios": 210,
+   "window_read_ms": 32,
+   "window_server_cpu_s": 57.453080722,
+   "window_wall_s": 21.4069052370005,
+   "workload": "oltp_point_select"
+  },
+  {
+   "arm": "innodb",
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 99821,
+    "statement_timer": 1
+   },
+   "kernel": {
+    "innodb": 239,
+    "server": 20852
+   },
+   "own_threads": {
+    "innodb": 1
+   },
+   "owners": {
+    "innodb": 29215,
+    "server": 70608
+   },
+   "pass": 0,
+   "rooted": 99823,
+   "samples": 99823,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.11,
+    "lat_max_ms": 15.55,
+    "lat_min_ms": 0.02,
+    "lat_p99_ms": 0.34,
+    "other": 0,
+    "qps_by_second": [
+     66272.99,
+     76544.41,
+     46104.81,
+     31688.74,
+     38350.79,
+     33141.44,
+     34598.28,
+     35931.96,
+     34388.69,
+     26169.34,
+     26071.04,
+     29889.97,
+     24713.38,
+     21769.81,
+     22737.17,
+     24348.9,
+     23956.96,
+     23128.04,
+     23759.95,
+     26932.73,
+     24619.8,
+     24736.08,
+     45960.74,
+     70706.4
+    ],
+    "queries": 836793,
+    "reads": 836793,
+    "reconnects": 0,
+    "seconds": 24.0024,
+    "tps_by_second": [
+     66272.99,
+     76544.41,
+     46104.81,
+     31688.74,
+     38350.79,
+     33141.44,
+     34598.28,
+     35931.96,
+     34388.69,
+     26169.34,
+     26071.04,
+     29889.97,
+     24713.38,
+     21769.81,
+     22737.17,
+     24348.9,
+     23956.96,
+     23128.04,
+     23759.95,
+     26932.73,
+     24619.8,
+     24736.08,
+     45960.74,
+     70706.4
+    ],
+    "transactions": 836793,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      15149
+     ],
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      8432
+     ],
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      2096
+     ],
+     [
+      "ha_innobase::multi_range_read_info_const(unsigned int, st_range_seq_if*, void*, unsigned int, unsigned int*, unsigned int*, unsigned long long, Cost_estimate*)",
+      759
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      416
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      303
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      240
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      196
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      196
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      179
+     ],
+     [
+      "ha_innobase::multi_range_read_next(void**)",
+      172
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      169
+     ],
+     [
+      "ha_innobase::index_next(unsigned char*)",
+      150
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      126
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      123
+     ],
+     [
+      "ha_innobase::multi_range_read_init(st_range_seq_if*, void*, unsigned int, unsigned int, st_handler_buffer*)",
+      80
+     ],
+     [
+      "ha_innobase::reset()",
+      76
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      67
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      65
+     ],
+     [
+      "ha_innobase::index_flags(unsigned int, unsigned int, bool) const",
+      53
+     ],
+     [
+      "ha_innobase::index_end()",
+      42
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      28
+     ],
+     [
+      "ha_innobase::index_init(unsigned int, bool)",
+      26
+     ],
+     [
+      "ha_innobase::unlock_row()",
+      25
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      24
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      4669
+     ],
+     [
+      "void rec_init_offsets_comp_ordinary<false, false>(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, dict_col_t::def_t const*, rec_leaf_format)",
+      1847
+     ],
+     [
+      "row_sel_field_store_in_mysql_format_func(unsigned char*, mysql_row_templ_t const*, unsigned char const*, unsigned long)",
+      1734
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      1609
+     ],
+     [
+      "int page_cur_dtuple_cmp<true>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      1444
+     ],
+     [
+      "page_rec_get_n_recs_before(unsigned char const*)",
+      1314
+     ],
+     [
+      "row_sel_store_mysql_rec(unsigned char*, row_prebuilt_t*, unsigned char const*, dtuple_t const*, bool, dict_index_t const*, unsigned short const*)",
+      1137
+     ],
+     [
+      "row_sel_store_mysql_field(unsigned char*, row_prebuilt_t*, unsigned char const*, dict_index_t const*, unsigned short const*, unsigned long, mysql_row_templ_t const*)",
+      1120
+     ],
+     [
+      "__memcmp_evex_movbe",
+      1090
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      926
+     ],
+     [
+      "btr_block_get(dict_index_t const&, unsigned int, rw_lock_type_t, mtr_t*, dberr_t*, bool*)",
+      849
+     ],
+     [
+      "row_sel_clust_sees(unsigned char const*, dict_index_t const&, unsigned short const*, ReadView const&)",
+      825
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      648
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      637
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      630
+     ],
+     [
+      "buf_pool_t::page_guess(buf_block_t*, page_hash_latch&, page_id_t) [clone .constprop.0]",
+      483
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      473
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      453
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      384
+     ],
+     [
+      "btr_estimate_n_rows_in_range(trx_t*, dict_index_t*, btr_pos_t*, btr_pos_t*)",
+      311
+     ],
+     [
+      "row_sel_dequeue_cached_row_for_mysql(unsigned char*, row_prebuilt_t*)",
+      308
+     ],
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      292
+     ],
+     [
+      "btr_pcur_store_position(btr_pcur_t*, mtr_t*)",
+      267
+     ],
+     [
+      "row_search_idx_cond_check(unsigned char*, row_prebuilt_t*, unsigned char const*, unsigned short const*)",
+      233
+     ],
+     [
+      "row_sel_enqueue_cache_row_for_mysql(unsigned char*, row_prebuilt_t*)",
+      216
+     ]
+    ],
+    "server": [
+     [
+      "finish_task_switch.isra.0",
+      13771
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      3165
+     ],
+     [
+      "evaluate_join_record(JOIN*, st_join_table*, int) [clone .lto_priv.0]",
+      1451
+     ],
+     [
+      "do_add.lto_priv.0",
+      1296
+     ],
+     [
+      "ull2dec.part.0.lto_priv.0",
+      1283
+     ],
+     [
+      "end_send_group(JOIN*, st_join_table*, bool)",
+      1232
+     ],
+     [
+      "Item_func_between::val_int_cmp_int()",
+      880
+     ],
+     [
+      "handler::ha_index_next(unsigned char*)",
+      880
+     ],
+     [
+      "Item_param::PValue::val_int(Type_std_attributes const*) const",
+      815
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      681
+     ],
+     [
+      "Item_sum_sum::add_helper(bool)",
+      615
+     ],
+     [
+      "Type_handler_fbt<UUID<false>, Type_collection_uuid>::Field_fbt::key_type() const",
+      580
+     ],
+     [
+      "Item_field::val_int()",
+      550
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      540
+     ],
+     [
+      "Item_param::val_int()",
+      531
+     ],
+     [
+      "Aggregator_simple::arg_val_decimal(my_decimal*)",
+      511
+     ],
+     [
+      "Item_field::val_decimal(my_decimal*)",
+      473
+     ],
+     [
+      "pthread_mutex_lock@@GLIBC_2.2.5",
+      464
+     ],
+     [
+      "rr_quick(READ_RECORD*)",
+      464
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      450
+     ],
+     [
+      "Mrr_simple_index_reader::get_next(void**)",
+      447
+     ],
+     [
+      "Aggregator_simple::arg_is_null(bool)",
+      446
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      442
+     ],
+     [
+      "QUICK_RANGE_SELECT::get_next()",
+      437
+     ],
+     [
+      "Prepared_statement::execute(String*, bool, select_result*, Server_side_cursor**)",
+      419
+     ]
+    ]
+   },
+   "window_read_ios": 8,
+   "window_read_ms": 3,
+   "window_server_cpu_s": 51.832561278,
+   "window_wall_s": 20.62387279699942,
+   "workload": "sum100"
+  },
+  {
+   "arm": "innodb",
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 123018,
+    "statement_timer": 1
+   },
+   "kernel": {
+    "innodb": 65,
+    "server": 23870
+   },
+   "own_threads": {
+    "innodb": 1
+   },
+   "owners": {
+    "innodb": 37553,
+    "server": 85467
+   },
+   "pass": 0,
+   "rooted": 123020,
+   "samples": 123020,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.11,
+    "lat_max_ms": 8.1,
+    "lat_min_ms": 0.02,
+    "lat_p99_ms": 0.24,
+    "other": 0,
+    "qps_by_second": [
+     60334.7,
+     62472.28,
+     37893.64,
+     34029.83,
+     32841.51,
+     37871.12,
+     30031.66,
+     29354.25,
+     30661.71,
+     28726.38,
+     32409.8,
+     30378.16,
+     31297.14,
+     32828.41,
+     35443.7,
+     34037.53,
+     29220.43,
+     29179.68,
+     30875.5,
+     31656.14,
+     30824.01,
+     31752.15,
+     45524.82,
+     55503.7
+    ],
+    "queries": 865257,
+    "reads": 865257,
+    "reconnects": 0,
+    "seconds": 24.0043,
+    "tps_by_second": [
+     60334.7,
+     62472.28,
+     37893.64,
+     34029.83,
+     32841.51,
+     37871.12,
+     30031.66,
+     29354.25,
+     30661.71,
+     28726.38,
+     32409.8,
+     30378.16,
+     31297.14,
+     32828.41,
+     35443.7,
+     34037.53,
+     29220.43,
+     29179.68,
+     30875.5,
+     31656.14,
+     30824.01,
+     31752.15,
+     45524.82,
+     55503.7
+    ],
+    "transactions": 865257,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      20436
+     ],
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      10052
+     ],
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      2634
+     ],
+     [
+      "ha_innobase::multi_range_read_info_const(unsigned int, st_range_seq_if*, void*, unsigned int, unsigned int*, unsigned int*, unsigned long long, Cost_estimate*)",
+      921
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      636
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      396
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      331
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      242
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      216
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      209
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      194
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      173
+     ],
+     [
+      "ha_innobase::multi_range_read_next(void**)",
+      171
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      159
+     ],
+     [
+      "ha_innobase::index_next(unsigned char*)",
+      146
+     ],
+     [
+      "ha_innobase::multi_range_read_init(st_range_seq_if*, void*, unsigned int, unsigned int, st_handler_buffer*)",
+      104
+     ],
+     [
+      "ha_innobase::reset()",
+      93
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      66
+     ],
+     [
+      "ha_innobase::index_flags(unsigned int, unsigned int, bool) const",
+      64
+     ],
+     [
+      "ha_innobase::index_end()",
+      56
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      51
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      51
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      50
+     ],
+     [
+      "ha_innobase::index_init(unsigned int, bool)",
+      33
+     ],
+     [
+      "ha_innobase::unlock_row()",
+      33
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "__memmove_avx512_unaligned_erms",
+      4970
+     ],
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      4359
+     ],
+     [
+      "void rec_init_offsets_comp_ordinary<false, false>(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, dict_col_t::def_t const*, rec_leaf_format)",
+      2008
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      1901
+     ],
+     [
+      "int page_cur_dtuple_cmp<true>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      1700
+     ],
+     [
+      "page_rec_get_n_recs_before(unsigned char const*)",
+      1648
+     ],
+     [
+      "row_sel_field_store_in_mysql_format_func(unsigned char*, mysql_row_templ_t const*, unsigned char const*, unsigned long)",
+      1550
+     ],
+     [
+      "__memcmp_evex_movbe",
+      1275
+     ],
+     [
+      "row_sel_store_mysql_rec(unsigned char*, row_prebuilt_t*, unsigned char const*, dtuple_t const*, bool, dict_index_t const*, unsigned short const*)",
+      1244
+     ],
+     [
+      "row_sel_store_mysql_field(unsigned char*, row_prebuilt_t*, unsigned char const*, dict_index_t const*, unsigned short const*, unsigned long, mysql_row_templ_t const*)",
+      1225
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      1123
+     ],
+     [
+      "btr_block_get(dict_index_t const&, unsigned int, rw_lock_type_t, mtr_t*, dberr_t*, bool*)",
+      1036
+     ],
+     [
+      "row_sel_clust_sees(unsigned char const*, dict_index_t const&, unsigned short const*, ReadView const&)",
+      884
+     ],
+     [
+      "row_sel_dequeue_cached_row_for_mysql(unsigned char*, row_prebuilt_t*)",
+      807
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      735
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      687
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      652
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      546
+     ],
+     [
+      "buf_pool_t::page_guess(buf_block_t*, page_hash_latch&, page_id_t) [clone .constprop.0]",
+      542
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      450
+     ],
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      405
+     ],
+     [
+      "btr_estimate_n_rows_in_range(trx_t*, dict_index_t*, btr_pos_t*, btr_pos_t*)",
+      376
+     ],
+     [
+      "row_search_idx_cond_check(unsigned char*, row_prebuilt_t*, unsigned char const*, unsigned short const*)",
+      336
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      298
+     ],
+     [
+      "btr_pcur_store_position(btr_pcur_t*, mtr_t*)",
+      246
+     ]
+    ],
+    "server": [
+     [
+      "finish_task_switch.isra.0",
+      15744
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      2631
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      2039
+     ],
+     [
+      "evaluate_join_record(JOIN*, st_join_table*, int) [clone .lto_priv.0]",
+      1586
+     ],
+     [
+      "my_convert",
+      1473
+     ],
+     [
+      "Protocol::net_store_data_cs(unsigned char const*, unsigned long, charset_info_st const*, charset_info_st const*)",
+      1435
+     ],
+     [
+      "end_send(JOIN*, st_join_table*, bool) [clone .lto_priv.0]",
+      1237
+     ],
+     [
+      "select_send::send_data(List<Item>&)",
+      1044
+     ],
+     [
+      "Item_func_between::val_int_cmp_int()",
+      931
+     ],
+     [
+      "handler::ha_index_next(unsigned char*)",
+      910
+     ],
+     [
+      "Item_param::PValue::val_int(Type_std_attributes const*) const",
+      840
+     ],
+     [
+      "__memset_avx512_unaligned_erms",
+      813
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      766
+     ],
+     [
+      "select_result_sink::send_data_with_check(List<Item>&, st_select_lex_unit*, unsigned long long)",
+      664
+     ],
+     [
+      "Protocol::send_result_set_row(List<Item>*)",
+      656
+     ],
+     [
+      "net_write_buff(st_net*, unsigned char const*, unsigned long)",
+      630
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      593
+     ],
+     [
+      "Item_field::val_int()",
+      568
+     ],
+     [
+      "Field_longstr::send(Protocol*)",
+      561
+     ],
+     [
+      "my_net_write",
+      541
+     ],
+     [
+      "Protocol::net_store_data(unsigned char const*, unsigned long)",
+      539
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      537
+     ],
+     [
+      "String::copy(char const*, unsigned long, charset_info_st const*, charset_info_st const*, unsigned int*)",
+      524
+     ],
+     [
+      "Item_param::val_int()",
+      516
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      508
+     ]
+    ]
+   },
+   "window_read_ios": 0,
+   "window_read_ms": 0,
+   "window_server_cpu_s": 65.519076071,
+   "window_wall_s": 21.40237166999941,
+   "workload": "range100"
+  },
+  {
+   "arm": "innodb",
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 118165,
+    "statement_timer": 2
+   },
+   "kernel": {
+    "innodb": 40,
+    "server": 30516
+   },
+   "own_threads": {
+    "innodb": 1
+   },
+   "owners": {
+    "innodb": 21180,
+    "server": 96988
+   },
+   "pass": 0,
+   "rooted": 118168,
+   "samples": 118168,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 1.28,
+    "lat_max_ms": 9.32,
+    "lat_min_ms": 0.32,
+    "lat_p99_ms": 2.81,
+    "other": 149826,
+    "qps_by_second": [
+     85774.12,
+     87155.06,
+     61938.52,
+     42835.57,
+     44470.81,
+     46038.6,
+     43051.41,
+     41830.16,
+     39694.99,
+     42523.83,
+     44182.89,
+     44793.1,
+     44343.7,
+     37173.04,
+     40470.81,
+     42839.23,
+     39526.89,
+     37285.42,
+     42286.85,
+     48344.77,
+     46266.75,
+     47963.95,
+     60746.02,
+     86906.78
+    ],
+    "queries": 1198608,
+    "reads": 1048782,
+    "reconnects": 0,
+    "seconds": 24.0031,
+    "tps_by_second": [
+     5357.45,
+     5448.32,
+     3870.97,
+     2676.72,
+     2780.18,
+     2877.66,
+     2689.9,
+     2615.82,
+     2479.06,
+     2658.93,
+     2760.99,
+     2799.44,
+     2772.23,
+     2321.88,
+     2530.05,
+     2677.76,
+     2471.18,
+     2329.78,
+     2642.68,
+     3021.55,
+     2890.8,
+     2997.93,
+     3798.0,
+     5430.61
+    ],
+    "transactions": 74913,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      7206
+     ],
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      6273
+     ],
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      3600
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      671
+     ],
+     [
+      "ha_innobase::multi_range_read_info_const(unsigned int, st_range_seq_if*, void*, unsigned int, unsigned int*, unsigned int*, unsigned long long, Cost_estimate*)",
+      494
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      443
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      282
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      270
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      264
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      261
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      255
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      194
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      140
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      137
+     ],
+     [
+      "ha_innobase::reset()",
+      120
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      85
+     ],
+     [
+      "ha_innobase::index_end()",
+      81
+     ],
+     [
+      "ha_innobase::multi_range_read_init(st_range_seq_if*, void*, unsigned int, unsigned int, st_handler_buffer*)",
+      58
+     ],
+     [
+      "ha_innobase::position(unsigned char const*)",
+      56
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      46
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      43
+     ],
+     [
+      "ha_innobase::multi_range_read_next(void**)",
+      31
+     ],
+     [
+      "ha_innobase::index_next(unsigned char*)",
+      29
+     ],
+     [
+      "ha_innobase::estimate_rows_upper_bound()",
+      24
+     ],
+     [
+      "ha_innobase::multi_range_read_explain_info(unsigned int, char*, unsigned long)",
+      24
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      2087
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      1620
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      1593
+     ],
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      1335
+     ],
+     [
+      "__memcmp_evex_movbe",
+      814
+     ],
+     [
+      "void rec_init_offsets_comp_ordinary<false, false>(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, dict_col_t::def_t const*, rec_leaf_format)",
+      758
+     ],
+     [
+      "cmp_dtuple_rec_bytes(unsigned char const*, dict_index_t const&, dtuple_t const&, int*, unsigned long) [clone .lto_priv.0]",
+      709
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      687
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      680
+     ],
+     [
+      "row_sel_field_store_in_mysql_format_func(unsigned char*, mysql_row_templ_t const*, unsigned char const*, unsigned long)",
+      590
+     ],
+     [
+      "int page_cur_dtuple_cmp<true>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      580
+     ],
+     [
+      "page_rec_get_n_recs_before(unsigned char const*)",
+      567
+     ],
+     [
+      "row_sel_store_mysql_rec(unsigned char*, row_prebuilt_t*, unsigned char const*, dtuple_t const*, bool, dict_index_t const*, unsigned short const*)",
+      475
+     ],
+     [
+      "row_sel_store_mysql_field(unsigned char*, row_prebuilt_t*, unsigned char const*, dict_index_t const*, unsigned short const*, unsigned long, mysql_row_templ_t const*)",
+      463
+     ],
+     [
+      "btr_block_get(dict_index_t const&, unsigned int, rw_lock_type_t, mtr_t*, dberr_t*, bool*)",
+      378
+     ],
+     [
+      "buf_pool_t::page_guess(buf_block_t*, page_hash_latch&, page_id_t) [clone .constprop.0]",
+      374
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      320
+     ],
+     [
+      "row_sel_clust_sees(unsigned char const*, dict_index_t const&, unsigned short const*, ReadView const&)",
+      311
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      305
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      300
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      296
+     ],
+     [
+      "row_sel_dequeue_cached_row_for_mysql(unsigned char*, row_prebuilt_t*)",
+      271
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      233
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      222
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      217
+     ]
+    ],
+    "server": [
+     [
+      "finish_task_switch.isra.0",
+      20990
+     ],
+     [
+      "my_hash_sort_simple_nopad",
+      3373
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      2961
+     ],
+     [
+      "my_strnxfrm_simple_internal",
+      1394
+     ],
+     [
+      "__memcmp_evex_movbe",
+      1371
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      1368
+     ],
+     [
+      "my_qsort2",
+      928
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      770
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      724
+     ],
+     [
+      "tc_acquire_table(THD*, TDC_element*)",
+      701
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      673
+     ],
+     [
+      "pthread_mutex_lock@@GLIBC_2.2.5",
+      647
+     ],
+     [
+      "hp_write_key",
+      638
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      608
+     ],
+     [
+      "evaluate_join_record(JOIN*, st_join_table*, int) [clone .lto_priv.0]",
+      601
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      589
+     ],
+     [
+      "filesort(THD*, TABLE*, Filesort*, Filesort_tracker*, JOIN*, unsigned long long)",
+      568
+     ],
+     [
+      "Prepared_statement::execute(String*, bool, select_result*, Server_side_cursor**)",
+      568
+     ],
+     [
+      "__memset_avx512_unaligned_erms",
+      521
+     ],
+     [
+      "__libc_recv",
+      521
+     ],
+     [
+      "__send",
+      515
+     ],
+     [
+      "Protocol::net_store_data_cs(unsigned char const*, unsigned long, charset_info_st const*, charset_info_st const*)",
+      514
+     ],
+     [
+      "tc_release_table(TABLE*)",
+      500
+     ],
+     [
+      "__vdso_clock_gettime",
+      487
+     ],
+     [
+      "my_convert",
+      478
+     ]
+    ]
+   },
+   "window_read_ios": 0,
+   "window_read_ms": 0,
+   "window_server_cpu_s": 63.403199154,
+   "window_wall_s": 21.428287540000383,
+   "workload": "oltp_read_only"
+  },
+  {
+   "arm": "innodb",
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 135786,
+    "statement_timer": 2
+   },
+   "kernel": {
+    "innodb": 92,
+    "server": 14856
+   },
+   "own_threads": {
+    "innodb": 1
+   },
+   "owners": {
+    "innodb": 81631,
+    "server": 54158
+   },
+   "pass": 0,
+   "rooted": 135789,
+   "samples": 135789,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.2,
+    "lat_max_ms": 9.44,
+    "lat_min_ms": 0.05,
+    "lat_p99_ms": 0.45,
+    "other": 0,
+    "qps_by_second": [
+     26366.32,
+     25841.02,
+     18968.98,
+     17738.49,
+     17380.29,
+     13899.62,
+     16616.0,
+     19641.47,
+     18589.74,
+     19485.13,
+     19636.58,
+     23593.14,
+     24586.06,
+     20169.43,
+     19171.17,
+     21833.74,
+     19214.53,
+     20052.3,
+     18039.98,
+     18736.77,
+     16609.86,
+     19180.49,
+     21202.25
+    ],
+    "queries": 481052,
+    "reads": 481052,
+    "reconnects": 0,
+    "seconds": 24.0029,
+    "tps_by_second": [
+     26366.32,
+     25841.02,
+     18968.98,
+     17738.49,
+     17380.29,
+     13899.62,
+     16616.0,
+     19641.47,
+     18589.74,
+     19485.13,
+     19636.58,
+     23593.14,
+     24586.06,
+     20169.43,
+     19171.17,
+     21833.74,
+     19214.53,
+     20052.3,
+     18039.98,
+     18736.77,
+     16609.86,
+     19180.49,
+     21202.25
+    ],
+    "transactions": 481052,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      40966
+     ],
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      34531
+     ],
+     [
+      "ha_innobase::multi_range_read_info_const(unsigned int, st_range_seq_if*, void*, unsigned int, unsigned int*, unsigned int*, unsigned long long, Cost_estimate*)",
+      1767
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      1398
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      660
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      317
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      298
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      262
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      151
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      146
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      143
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      135
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      135
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      108
+     ],
+     [
+      "ha_innobase::index_flags(unsigned int, unsigned int, bool) const",
+      87
+     ],
+     [
+      "ha_innobase::reset()",
+      84
+     ],
+     [
+      "ha_innobase::multi_range_read_init(st_range_seq_if*, void*, unsigned int, unsigned int, st_handler_buffer*)",
+      57
+     ],
+     [
+      "ha_innobase::idx_cond_push(unsigned int, Item*)",
+      56
+     ],
+     [
+      "ha_innobase::multi_range_read_next(void**)",
+      49
+     ],
+     [
+      "ha_innobase::multi_range_read_explain_info(unsigned int, char*, unsigned long)",
+      44
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      43
+     ],
+     [
+      "ha_innobase::index_end()",
+      43
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      41
+     ],
+     [
+      "ha_innobase::index_next_same(unsigned char*, unsigned char const*, unsigned int)",
+      31
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      31
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "page_rec_get_n_recs_before(unsigned char const*)",
+      9612
+     ],
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      7997
+     ],
+     [
+      "cmp_dtuple_rec_bytes(unsigned char const*, dict_index_t const&, dtuple_t const&, int*, unsigned long) [clone .lto_priv.0]",
+      7917
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      7633
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      7050
+     ],
+     [
+      "int page_cur_dtuple_cmp<true>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      5490
+     ],
+     [
+      "__memcmp_evex_movbe",
+      4711
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      4436
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      3877
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      2346
+     ],
+     [
+      "btr_estimate_n_rows_in_range(trx_t*, dict_index_t*, btr_pos_t*, btr_pos_t*)",
+      2303
+     ],
+     [
+      "void rec_init_offsets_comp_ordinary<false, false>(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, dict_col_t::def_t const*, rec_leaf_format)",
+      1655
+     ],
+     [
+      "buf_pool_t::page_guess(buf_block_t*, page_hash_latch&, page_id_t) [clone .constprop.0]",
+      1420
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      1188
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      1092
+     ],
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      1074
+     ],
+     [
+      "__strcmp_evex",
+      750
+     ],
+     [
+      "btr_block_get(dict_index_t const&, unsigned int, rw_lock_type_t, mtr_t*, dberr_t*, bool*)",
+      698
+     ],
+     [
+      "sel_arg_range_seq_next(void*, st_key_multi_range*)",
+      602
+     ],
+     [
+      "memcmp@plt",
+      471
+     ],
+     [
+      "row_sel_field_store_in_mysql_format_func(unsigned char*, mysql_row_templ_t const*, unsigned char const*, unsigned long)",
+      351
+     ],
+     [
+      "dict_index_copy_types(dtuple_t*, dict_index_t const*, unsigned long)",
+      350
+     ],
+     [
+      "row_sel_convert_mysql_key_to_innobase(dtuple_t*, unsigned char*, unsigned long, dict_index_t*, unsigned char const*, unsigned long)",
+      346
+     ],
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      297
+     ],
+     [
+      "dict_index_get_nth_field_pos(dict_index_t const*, dict_index_t const*, unsigned long)",
+      268
+     ]
+    ],
+    "server": [
+     [
+      "finish_task_switch.isra.0",
+      10048
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      1704
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      653
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      586
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      485
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      463
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      436
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      431
+     ],
+     [
+      "Protocol::net_store_data_cs(unsigned char const*, unsigned long, charset_info_st const*, charset_info_st const*)",
+      415
+     ],
+     [
+      "my_qsort2",
+      411
+     ],
+     [
+      "alloc_root",
+      407
+     ],
+     [
+      "SQL_SELECT::test_quick_select(THD*, Bitmap<64u>, unsigned long long, unsigned long long, bool, bool, bool, bool, Item_func::Bitmap)",
+      403
+     ],
+     [
+      "Prepared_statement::execute(String*, bool, select_result*, Server_side_cursor**)",
+      382
+     ],
+     [
+      "get_quick_keys(PARAM*, QUICK_RANGE_SELECT*, KEY_PART*, SEL_ARG*, unsigned char*, unsigned int, unsigned char*, unsigned int)",
+      365
+     ],
+     [
+      "JOIN::optimize_inner()",
+      359
+     ],
+     [
+      "open_tables(THD*, DDL_options_st const&, TABLE_LIST**, unsigned int*, unsigned int, Prelocking_strategy*)",
+      335
+     ],
+     [
+      "Type_handler_fbt<UUID<false>, Type_collection_uuid>::Field_fbt::key_type() const",
+      318
+     ],
+     [
+      "make_join_select(JOIN*, SQL_SELECT*, Item*) [clone .lto_priv.0]",
+      309
+     ],
+     [
+      "pthread_mutex_lock@@GLIBC_2.2.5",
+      301
+     ],
+     [
+      "tc_release_table(TABLE*)",
+      298
+     ],
+     [
+      "SEL_ARG::sel_cmp(Field*, unsigned char*, unsigned char*, unsigned char, unsigned char)",
+      295
+     ],
+     [
+      "Item_bool_func::get_mm_parts(RANGE_OPT_PARAM*, Field*, Item_func::Functype, Item*)",
+      275
+     ],
+     [
+      "key_or(RANGE_OPT_PARAM*, SEL_ARG*, SEL_ARG*) [clone .lto_priv.0]",
+      274
+     ],
+     [
+      "__libc_recv",
+      267
+     ],
+     [
+      "__memset_avx512_unaligned_erms",
+      260
+     ]
+    ]
+   },
+   "window_read_ios": 0,
+   "window_read_ms": 0,
+   "window_server_cpu_s": 72.186268064,
+   "window_wall_s": 21.434668561999388,
+   "workload": "select_random_points"
+  },
+  {
+   "arm": "innodb",
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 136432,
+    "statement_timer": 1
+   },
+   "kernel": {
+    "innodb": 72,
+    "server": 14732
+   },
+   "own_threads": {
+    "innodb": 1
+   },
+   "owners": {
+    "innodb": 65191,
+    "server": 71243
+   },
+   "pass": 0,
+   "rooted": 136434,
+   "samples": 136434,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.19,
+    "lat_max_ms": 6.33,
+    "lat_min_ms": 0.05,
+    "lat_p99_ms": 0.45,
+    "other": 0,
+    "qps_by_second": [
+     26765.18,
+     28115.56,
+     21348.3,
+     18694.66,
+     17578.48,
+     18142.94,
+     18432.2,
+     19796.42,
+     17267.0,
+     19323.15,
+     21105.39,
+     20832.63,
+     20245.49,
+     18696.04,
+     17098.69,
+     17534.68,
+     18603.1,
+     17728.38,
+     18033.14,
+     19409.56,
+     19004.13,
+     20808.29,
+     27566.79,
+     32473.38
+    ],
+    "queries": 494642,
+    "reads": 494642,
+    "reconnects": 0,
+    "seconds": 24.0023,
+    "tps_by_second": [
+     26765.18,
+     28115.56,
+     21348.3,
+     18694.66,
+     17578.48,
+     18142.94,
+     18432.2,
+     19796.42,
+     17267.0,
+     19323.15,
+     21105.39,
+     20832.63,
+     20245.49,
+     18696.04,
+     17098.69,
+     17534.68,
+     18603.1,
+     17728.38,
+     18033.14,
+     19409.56,
+     19003.13,
+     20809.29,
+     27566.79,
+     32473.38
+    ],
+    "transactions": 494642,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      34358
+     ],
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      14331
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      12155
+     ],
+     [
+      "ha_innobase::multi_range_read_info_const(unsigned int, st_range_seq_if*, void*, unsigned int, unsigned int*, unsigned int*, unsigned long long, Cost_estimate*)",
+      1504
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      336
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      318
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      268
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      266
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      238
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      163
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      156
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      132
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      131
+     ],
+     [
+      "ha_innobase::index_flags(unsigned int, unsigned int, bool) const",
+      128
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      102
+     ],
+     [
+      "ha_innobase::reset()",
+      101
+     ],
+     [
+      "ha_innobase::multi_range_read_next(void**)",
+      85
+     ],
+     [
+      "ha_innobase::multi_range_read_init(st_range_seq_if*, void*, unsigned int, unsigned int, st_handler_buffer*)",
+      67
+     ],
+     [
+      "ha_innobase::unlock_row()",
+      56
+     ],
+     [
+      "ha_innobase::index_next(unsigned char*)",
+      52
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      49
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      49
+     ],
+     [
+      "ha_innobase::index_end()",
+      41
+     ],
+     [
+      "ha_innobase::multi_range_read_explain_info(unsigned int, char*, unsigned long)",
+      36
+     ],
+     [
+      "ha_innobase::index_init(unsigned int, bool)",
+      31
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "page_rec_get_n_recs_before(unsigned char const*)",
+      9427
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      5485
+     ],
+     [
+      "int page_cur_dtuple_cmp<true>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      5266
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      3849
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      3299
+     ],
+     [
+      "__memcmp_evex_movbe",
+      3237
+     ],
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      3065
+     ],
+     [
+      "void rec_init_offsets_comp_ordinary<false, false>(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, dict_col_t::def_t const*, rec_leaf_format)",
+      2887
+     ],
+     [
+      "cmp_dtuple_rec_bytes(unsigned char const*, dict_index_t const&, dtuple_t const&, int*, unsigned long) [clone .lto_priv.0]",
+      2670
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      2623
+     ],
+     [
+      "btr_estimate_n_rows_in_range(trx_t*, dict_index_t*, btr_pos_t*, btr_pos_t*)",
+      2396
+     ],
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      2287
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      1802
+     ],
+     [
+      "buf_pool_t::page_guess(buf_block_t*, page_hash_latch&, page_id_t) [clone .constprop.0]",
+      1283
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      1115
+     ],
+     [
+      "row_sel_field_store_in_mysql_format_func(unsigned char*, mysql_row_templ_t const*, unsigned char const*, unsigned long)",
+      1113
+     ],
+     [
+      "row_sel_store_mysql_rec(unsigned char*, row_prebuilt_t*, unsigned char const*, dtuple_t const*, bool, dict_index_t const*, unsigned short const*)",
+      1067
+     ],
+     [
+      "btr_pcur_store_position(btr_pcur_t*, mtr_t*)",
+      1058
+     ],
+     [
+      "row_sel_store_mysql_field(unsigned char*, row_prebuilt_t*, unsigned char const*, dict_index_t const*, unsigned short const*, unsigned long, mysql_row_templ_t const*)",
+      811
+     ],
+     [
+      "btr_block_get(dict_index_t const&, unsigned int, rw_lock_type_t, mtr_t*, dberr_t*, bool*)",
+      790
+     ],
+     [
+      "__strcmp_evex",
+      740
+     ],
+     [
+      "row_sel_convert_mysql_key_to_innobase(dtuple_t*, unsigned char*, unsigned long, dict_index_t*, unsigned char const*, unsigned long)",
+      681
+     ],
+     [
+      "sel_arg_range_seq_next(void*, st_key_multi_range*)",
+      475
+     ],
+     [
+      "memcmp@plt",
+      331
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      319
+     ]
+    ],
+    "server": [
+     [
+      "finish_task_switch.isra.0",
+      10133
+     ],
+     [
+      "Item_func_between::val_int_cmp_int()",
+      2036
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      1722
+     ],
+     [
+      "Item_param::PValue::val_int(Type_std_attributes const*) const",
+      1464
+     ],
+     [
+      "Item_field::val_int()",
+      961
+     ],
+     [
+      "Type_handler_fbt<UUID<false>, Type_collection_uuid>::Field_fbt::key_type() const",
+      903
+     ],
+     [
+      "Item_cond_or::val_bool()",
+      893
+     ],
+     [
+      "alloc_root",
+      707
+     ],
+     [
+      "Item_param::val_int()",
+      630
+     ],
+     [
+      "Item_func_between::val_bool()",
+      627
+     ],
+     [
+      "evaluate_join_record(JOIN*, st_join_table*, int) [clone .lto_priv.0]",
+      625
+     ],
+     [
+      "end_send_group(JOIN*, st_join_table*, bool)",
+      620
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      577
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      566
+     ],
+     [
+      "Type_handler_int_result::Item_func_between_val_int(Item_func_between*) const",
+      538
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      493
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      456
+     ],
+     [
+      "SQL_SELECT::test_quick_select(THD*, Bitmap<64u>, unsigned long long, unsigned long long, bool, bool, bool, bool, Item_func::Bitmap)",
+      445
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      430
+     ],
+     [
+      "Type_handler::type_handler_for_implicit_upgrade() const",
+      428
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      407
+     ],
+     [
+      "Item_bool_func::get_mm_parts(RANGE_OPT_PARAM*, Field*, Item_func::Functype, Item*)",
+      404
+     ],
+     [
+      "handler::ha_index_next(unsigned char*)",
+      393
+     ],
+     [
+      "Item_param::used_tables() const",
+      389
+     ],
+     [
+      "Item_field::used_tables() const",
+      388
+     ]
+    ]
+   },
+   "window_read_ios": 1,
+   "window_read_ms": 1,
+   "window_server_cpu_s": 72.626503594,
+   "window_wall_s": 21.422186869000143,
+   "workload": "select_random_ranges"
+  }
+ ],
+ "reps": 3,
+ "rows": [],
+ "seconds": 20,
+ "server": "/opt/mysup-servers/mariadb-12.3.4/usr/sbin/mariadbd  Ver 12.3.4-MariaDB-ubu2404 for debian-linux-gnu on x86_64 (mariadb.org binary distribution)",
+ "server_tag": "mariadb-12.3.4",
+ "sha": "8e68205",
+ "started": "20261218T093036Z",
+ "sysbench": "sysbench 1.0.20"
+}

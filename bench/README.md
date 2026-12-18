@@ -207,6 +207,29 @@ claims can be checked:
 | `tools/rocksmem.py` | MyRocks' memory under the limit, by allocator and cache size |
 | `tools/divelimit.py` | what InnoDB's row estimates cost it in `select_random_points`, by switching them off |
 
+## supdb with no MySQL
+
+[`supdbrows/`](supdbrows/) is a Rust program and its wrapper, apart from
+the harness above: it loads sysbench's table into a supdb store and makes
+the calls an engine would make for each read query. supdb is a git
+dependency at a pinned commit.
+
+```sh
+cd bench/supdbrows && cargo build --release
+python3 measure.py load --dir /var/tmp/mysup-bench/supdb/mem --rows 1000000
+python3 measure.py run  --dir /var/tmp/mysup-bench/supdb/mem --rows 1000000 --name mem --snapshot 0,1
+python3 measure.py load --dir /var/tmp/mysup-bench/supdb/limit --rows 16000000
+python3 measure.py run  --dir /var/tmp/mysup-bench/supdb/limit --rows 16000000 --name limit \
+        --bound 686817280 --warm 45 --seconds 20
+python3 measure.py report ../runs/supdb/limit/*.json   # one run's table
+python3 compare.py                                     # against InnoDB's own code
+```
+
+`compare.py` reads InnoDB's rows of the same day from `runs/supdb/innodb/`,
+which the harness writes with `--out runs/supdb/innodb`. They are kept
+apart from `runs/mem` and `runs/limit` so that M0's tables stay M0's.
+[`docs/supdb-rows.md`](../docs/supdb-rows.md) says what came of it.
+
 ## Not done
 
 - cgroup v2.

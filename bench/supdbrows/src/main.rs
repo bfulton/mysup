@@ -126,6 +126,18 @@ fn options(zpages: &str, load: bool) -> Options {
         // Nothing is promised of a load until its flush, which is at its end.
         o.sync = SyncPolicy::Explicit;
     }
+    // One option tried beside the defaults: the bytes a scan must expect to
+    // walk before the kernel's readahead is asked for it.
+    if let Ok(v) = std::env::var("SUPDBROWS_SCAN_READAHEAD_BYTES") {
+        o.scan_readahead_bytes = v.parse().unwrap();
+    }
+    // And another: the advice the store gives the kernel for its mappings.
+    match std::env::var("SUPDBROWS_READ_ADVICE").as_deref() {
+        Ok("normal") => o.read_advice = supdb::ReadAdvice::Normal,
+        Ok("random") => o.read_advice = supdb::ReadAdvice::Random,
+        Ok(other) => panic!("read advice {other}"),
+        Err(_) => {}
+    }
     o
 }
 
@@ -292,7 +304,10 @@ impl Worker {
             })
             .unwrap();
         self.handed += n as u64;
-        self.sink = self.sink.wrapping_add(total).wrapping_add(u64::from(out[5]));
+        self.sink = self
+            .sink
+            .wrapping_add(total)
+            .wrapping_add(u64::from(out[5]));
     }
 
     fn k_points(&mut self) {
@@ -370,8 +385,8 @@ impl Worker {
 fn verify(dir: &Path, rows: u32, layout: Layout, zpages: &str) {
     let keys = Keys { layout };
     let pk = Db::open(&dir.join("pk"), options(zpages, false)).unwrap();
-    let two = (layout == Layout::Two)
-        .then(|| Db::open(&dir.join("k"), options(zpages, false)).unwrap());
+    let two =
+        (layout == Layout::Two).then(|| Db::open(&dir.join("k"), options(zpages, false)).unwrap());
     let r = pk.reader().unwrap();
     let kr = two.as_ref().map(|db| db.reader().unwrap());
     let index = kr.as_ref().unwrap_or(&r);
@@ -417,7 +432,10 @@ fn verify(dir: &Path, rows: u32, layout: Layout, zpages: &str) {
 }
 
 fn cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: the clock id is the process's own and ts is ours.
     unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
@@ -432,14 +450,22 @@ fn usage() -> [u64; 4] {
         ru
     };
     let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
-    [ns(ru.ru_utime), ns(ru.ru_stime), ru.ru_majflt as u64, ru.ru_minflt as u64]
+    [
+        ns(ru.ru_utime),
+        ns(ru.ru_stime),
+        ru.ru_majflt as u64,
+        ru.ru_minflt as u64,
+    ]
 }
 
 /// (reads, sectors read, ms in reads) of a block device's stat file.
 fn block(stat: Option<&str>) -> [u64; 3] {
     let Some(path) = stat else { return [0; 3] };
     let text = std::fs::read_to_string(path).unwrap();
-    let f: Vec<u64> = text.split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let f: Vec<u64> = text
+        .split_whitespace()
+        .map(|x| x.parse().unwrap())
+        .collect();
     [f[0], f[2], f[3]]
 }
 
@@ -519,7 +545,13 @@ fn run(
         eprintln!("warm {s}: {} queries/s", now - last);
         last = now;
     }
-    let (q0, r0, c0, u0, b0) = (queries(), total(|c| &c.rows), cpu_ns(), usage(), block(blockstat));
+    let (q0, r0, c0, u0, b0) = (
+        queries(),
+        total(|c| &c.rows),
+        cpu_ns(),
+        usage(),
+        block(blockstat),
+    );
     let t0 = Instant::now();
     let (mut qs, mut cs, mut ws) = (Vec::new(), Vec::new(), Vec::new());
     let (mut ql, mut cl, mut tl) = (q0, c0, t0);
@@ -532,7 +564,13 @@ fn run(
         (ql, cl, tl) = (q, c, t);
     }
     let wall = t0.elapsed().as_nanos() as u64;
-    let (q1, r1, c1, u1, b1) = (queries(), total(|c| &c.rows), cpu_ns(), usage(), block(blockstat));
+    let (q1, r1, c1, u1, b1) = (
+        queries(),
+        total(|c| &c.rows),
+        cpu_ns(),
+        usage(),
+        block(blockstat),
+    );
     stop.store(true, Ordering::Relaxed);
     for h in handles {
         h.join().unwrap();
