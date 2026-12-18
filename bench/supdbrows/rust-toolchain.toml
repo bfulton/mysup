@@ -1,0 +1,4 @@
+# supdb's pinned toolchain, so the engine is compiled as its own gate compiles it.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
