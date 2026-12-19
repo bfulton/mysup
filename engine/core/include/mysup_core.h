@@ -32,7 +32,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 3u
+#define MYSUP_ABI_VERSION 4u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -41,6 +41,25 @@ const char *mysup_supdb_rev(void);
 /* The calling thread's last error, copied into buf, NUL-terminated and
    cut to fit. Answers the message's whole length. */
 size_t mysup_last_error(char *buf, size_t cap);
+
+/* -- settings and counters ---------------------------------------------
+
+   An option of supdb's, for every store opened from now on: an error for
+   a name or a value not listed here.
+
+     read_advice  adaptive, random, normal, prefetch   (supdb's ReadAdvice)
+     zpages       auto, off, always                    (supdb's ZPages)
+
+   Until it is set, an option is supdb's default: the first of its list. */
+int mysup_option(const char *name, const char *value);
+
+/* What supdb counts about its compact form and the reads around it,
+   summed over the tables open now. mysup_stat_name answers counter i's
+   name, static and NUL-terminated, and null past the last;
+   mysup_stats fills the first n. The names are supdb's own. */
+size_t mysup_stat_count(void);
+const char *mysup_stat_name(size_t i);
+int mysup_stats(uint64_t *out, size_t n);
 
 /* -- tables ------------------------------------------------------------
 

@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
-use supdb::{Db, Options, SyncPolicy};
+use supdb::{Db, Options, ReadAdvice, SyncPolicy, ZPages};
 
 const ERR: c_int = -1;
 const OK: c_int = 0;
 const FOUND: c_int = 1;
 const DUPLICATE: c_int = 2;
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 4;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "bbe924ffb6bca4faad9d91171db55bc74babf6c4\0";
 
@@ -86,12 +86,45 @@ unsafe fn path_of(ptr: *const c_char, len: usize) -> Res<PathBuf> {
         .map_err(|_| "a path that is not UTF-8".to_string())
 }
 
-fn options() -> Options {
+/// What the server asked of the stores opened from now on (`mysup_option`).
+/// Both are supdb's defaults until it asks.
+#[derive(Clone, Copy)]
+struct Settings {
+    read_advice: ReadAdvice,
+    zpages: ZPages,
+}
+
+fn settings() -> &'static RwLock<Settings> {
+    static SETTINGS: OnceLock<RwLock<Settings>> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        RwLock::new(Settings { read_advice: ReadAdvice::default(), zpages: ZPages::default() })
+    })
+}
+
+fn set_option(name: &str, value: &str) -> Res<()> {
+    let mut s = settings().write().map_err(text)?;
+    match (name, value) {
+        ("read_advice", "adaptive") => s.read_advice = ReadAdvice::Adaptive,
+        ("read_advice", "random") => s.read_advice = ReadAdvice::Random,
+        ("read_advice", "normal") => s.read_advice = ReadAdvice::Normal,
+        ("read_advice", "prefetch") => s.read_advice = ReadAdvice::Prefetch,
+        ("zpages", "auto") => s.zpages = ZPages::Auto,
+        ("zpages", "off") => s.zpages = ZPages::Off,
+        ("zpages", "always") => s.zpages = ZPages::Always,
+        _ => return Err(format!("no option {name} with the value {value}")),
+    }
+    Ok(())
+}
+
+fn options() -> Res<Options> {
+    let s = *settings().read().map_err(text)?;
     let mut o = Options::default();
     // The engine does not yet promise a commit to the device: a load is
     // on the device from its settle, or the table's close.
     o.sync = SyncPolicy::Explicit;
-    o
+    o.read_advice = s.read_advice;
+    o.zpages = s.zpages;
+    Ok(o)
 }
 
 /// An open table: one supdb store.
@@ -126,7 +159,7 @@ fn is_open(tables: &HashMap<PathBuf, Weak<Table>>, dir: &Path) -> bool {
 }
 
 fn create(dir: &Path) -> Res<()> {
-    let db = Db::create(dir, options()).map_err(text)?;
+    let db = Db::create(dir, options()?).map_err(text)?;
     db.close().map_err(text)
 }
 
@@ -143,7 +176,7 @@ fn open(dir: &Path) -> Res<Arc<Table>> {
     if let Some(table) = tables.get(dir).and_then(Weak::upgrade) {
         return Ok(table);
     }
-    let db = Db::open(dir, options()).map_err(text)?;
+    let db = Db::open(dir, options()?).map_err(text)?;
     let mut counts = HashMap::new();
     db.read_all(COUNTS_KEY, |v| counts = parse_counts(v)).map_err(text)?;
     let table = Arc::new(Table {
@@ -270,6 +303,9 @@ fn settle(table: &Table, tags: &[u8]) -> Res<()> {
     db.commit().map_err(text)?;
     db.flush().map_err(text)?;
     db.settle().map_err(text)?;
+    // Under `zpages=always` the compact form is built here; under the
+    // other two this does nothing.
+    db.zpages_settle().map_err(text)?;
     *table.counts.write().map_err(text)? = counts;
     table.uncounted.store(0, Ordering::Relaxed);
     Ok(())
@@ -430,6 +466,71 @@ impl Reader {
     }
 }
 
+/// What supdb counts about its compact form and the reads around it, as
+/// the server shows them: the names are supdb's own (`supdb::db::ZCounts`,
+/// which supdb keeps for its tests and may change). Summed over the tables
+/// open now, so `gate` and `phase` mean something with one table open.
+type Stat = (&'static str, fn(&supdb::db::ZCounts) -> u64);
+const STATS: &[Stat] = &[
+    ("z_gate\0", |c| c.gate as u64),
+    ("z_phase\0", |c| c.phase as u64),
+    ("z_auto_inert\0", |c| c.auto_inert),
+    ("z_partitions\0", |c| c.partitions),
+    ("z_form_files\0", |c| c.form_files),
+    ("z_file_bytes\0", |c| c.file_bytes),
+    ("z_resident_bytes\0", |c| c.resident_bytes),
+    ("z_footprint_bytes\0", |c| c.footprint_bytes),
+    ("z_reads\0", |c| c.reads),
+    ("z_counts\0", |c| c.counts),
+    ("z_rawserves\0", |c| c.rawserves),
+    ("z_nopage_reads\0", |c| c.nopage_reads),
+    ("z_fallbacks\0", |c| c.fallbacks),
+    ("z_scans\0", |c| c.scans),
+    ("z_raw_scans\0", |c| c.raw_scans),
+    ("z_builds\0", |c| c.builds),
+    ("z_build_bytes\0", |c| c.build_bytes),
+    ("z_build_wall_us\0", |c| c.build_wall_us),
+    ("z_attached\0", |c| c.attached),
+    ("z_sel_switches\0", |c| c.sel_switches),
+    ("z_sel_installs\0", |c| c.sel_installs),
+    ("z_sel_exit_e1\0", |c| c.sel_exit_e1),
+    ("z_sel_exit_e2\0", |c| c.sel_exit_e2),
+    ("z_sel_exit_e3\0", |c| c.sel_exit_e3),
+    ("z_sel_trials\0", |c| c.sel_trials),
+    ("z_sel_trials_back\0", |c| c.sel_trials_back),
+    ("z_sel_threads\0", |c| c.sel_threads),
+    ("z_sel_t_f_ns\0", |c| c.sel_t_f_ns),
+    ("z_sel_t_hit_ns\0", |c| c.sel_t_hit_ns),
+    ("z_sel_t_z_ns\0", |c| c.sel_t_z_ns),
+    ("z_model_hash_bytes\0", |c| c.model_hash_bytes),
+    ("z_model_record_bytes\0", |c| c.model_record_bytes),
+    ("z_model_whole_bytes\0", |c| c.model_whole_bytes),
+    ("z_hot_raw\0", |c| c.hot_raw),
+    ("z_hot_back\0", |c| c.hot_back),
+    ("z_hot_raw_now\0", |c| c.hot_raw_now),
+    ("z_raw_dropped\0", |c| c.raw_dropped),
+    ("z_block_willneeds\0", |c| c.block_willneeds),
+    ("z_willneed_asks\0", |c| c.willneed_asks),
+    ("z_prefetches\0", |c| c.prefetches),
+    ("z_census_reads\0", |c| c.census_reads),
+    ("z_census_read_faults\0", |c| c.census_read_faults),
+    ("z_census_scans\0", |c| c.census_scans),
+    ("z_census_scan_faults\0", |c| c.census_scan_faults),
+];
+
+fn stats(out: &mut [u64]) -> Res<()> {
+    out.fill(0);
+    let tables: Vec<Arc<Table>> =
+        open_tables().lock().map_err(text)?.values().filter_map(Weak::upgrade).collect();
+    for table in tables {
+        let counts = table.db()?.reader().map_err(text)?.zpage_counts();
+        for (slot, (_, read)) in out.iter_mut().zip(STATS) {
+            *slot += read(&counts);
+        }
+    }
+    Ok(())
+}
+
 // -- the boundary -------------------------------------------------------
 
 #[no_mangle]
@@ -456,6 +557,44 @@ pub unsafe extern "C" fn mysup_last_error(buf: *mut c_char, cap: usize) -> usize
             }
         }
         message.len()
+    })
+}
+
+/// # Safety
+/// `name` and `value` must be NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_option(name: *const c_char, value: *const c_char) -> c_int {
+    guard(|| {
+        if name.is_null() || value.is_null() {
+            return Err("a null option".to_string());
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().map_err(text)?;
+        let value = unsafe { std::ffi::CStr::from_ptr(value) }.to_str().map_err(text)?;
+        set_option(name, value).map(|()| OK)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mysup_stat_count() -> usize {
+    STATS.len()
+}
+
+/// The name of counter `i`, static and NUL-terminated, or null past the
+/// last.
+#[no_mangle]
+pub extern "C" fn mysup_stat_name(i: usize) -> *const c_char {
+    STATS.get(i).map_or(std::ptr::null(), |(name, _)| name.as_ptr().cast())
+}
+
+/// # Safety
+/// `out` must be valid for `n` words.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_stats(out: *mut u64, n: usize) -> c_int {
+    guard(|| {
+        if n == 0 {
+            return Ok(OK);
+        }
+        stats(unsafe { std::slice::from_raw_parts_mut(out, n) }).map(|()| OK)
     })
 }
 

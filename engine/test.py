@@ -63,6 +63,11 @@ QUERIES = [
     "SELECT COUNT(*) FROM {t} FORCE INDEX (k_1) WHERE k >= 0",
     "SELECT SUM(LENGTH(c)) FROM {t} FORCE INDEX (PRIMARY)",
     "SELECT MIN(id), MIN(k) FROM {t}",
+    # A descending order: sorted by the server, since nothing reads
+    # backward.
+    "SELECT id FROM {t} WHERE id BETWEEN 100 AND 110 ORDER BY id DESC",
+    "SELECT id, k FROM {t} WHERE k BETWEEN 10 AND 12 ORDER BY k DESC, id DESC",
+    "SELECT id FROM {t} ORDER BY id DESC LIMIT 3",
     "SELECT COUNT(*) FROM {t} a JOIN {t} b ON b.id = a.k WHERE a.id < 200",
     "SELECT COUNT(*), SUM(b.id) FROM {t} a JOIN {t} b ON b.k = a.k "
     "WHERE a.id <= 50",
@@ -146,6 +151,19 @@ def plan(inst, query, t):
     return row[3], row[5]          # the access type and the key
 
 
+def settings(build, more=()):
+    return [
+        ("skip-networking", None),
+        # The plugin's directory in place of the server's: the last
+        # setting of a name wins.
+        ("plugin_dir", build),
+        # It says what it is, and a stable server loads nothing below
+        # gamma unless told to.
+        ("plugin_maturity", "experimental"),
+        ("plugin-load-add", "ha_mysup.so"),
+    ] + list(more)
+
+
 def main():
     server = sys.argv[1]
     build = os.path.abspath(sys.argv[2] if len(sys.argv) > 2
@@ -155,16 +173,7 @@ def main():
         shutil.rmtree(WORK)
     os.makedirs(WORK)
     inst = Instance(Flavor(server), WORK, "engine-test")
-    inst.write_cnf([
-        ("skip-networking", None),
-        # The plugin's directory in place of the server's: the last
-        # setting of a name wins.
-        ("plugin_dir", build),
-        # It says what it is, and a stable server loads nothing below
-        # gamma unless told to.
-        ("plugin_maturity", "experimental"),
-        ("plugin-load-add", "ha_mysup.so"),
-    ])
+    inst.write_cnf(settings(build))
     inst.init()
     inst.start()
     try:
@@ -179,7 +188,16 @@ def main():
         status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
         check("the Rust core answers through the plugin",
               len(status.get("Mysup_supdb_commit", "")) == 40
-              and status.get("Mysup_core_abi") == "3", status)
+              and status.get("Mysup_core_abi") == "4",
+              {k: v for k, v in status.items() if not k.startswith("Mysup_z")})
+        check("supdb's counters are shown",
+              status.get("Mysup_z_reads", "").isdigit()
+              and status.get("Mysup_z_form_files", "").isdigit(),
+              sum(k.startswith("Mysup_z_") for k in status))
+        variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
+        check("supdb's options are at its defaults",
+              variables == {"mysup_read_advice": "adaptive",
+                            "mysup_zpages": "auto"}, variables)
 
         # sysbench's table, three ways: InnoDB, MySup with its index
         # from the start, and MySup with the index added after the load,
@@ -214,12 +232,30 @@ def main():
             check(f"the plan is InnoDB's, {want[0]} on {want[1]}",
                   got == want, "" if got == want else f"{got}: {q}")
 
+        # A descending order is the server's sort over a forward read,
+        # where InnoDB reads its index backward.
+        desc = "SELECT id FROM {t} WHERE id BETWEEN 100 AND 110 ORDER BY id DESC"
+        extra = [inst.sql("EXPLAIN " + desc.format(t=t))[0][-1]
+                 for t in ("d.i", "d.m")]
+        check("a descending order is sorted, not read backward",
+              "filesort" not in extra[0] and "filesort" in extra[1], extra)
+
         inst.sql("CREATE TABLE d.wi " + WIDE.format(engine="InnoDB"))
         inst.sql("CREATE TABLE d.wm " + WIDE.format(engine="MYSUP"))
         inst.sql(WIDE_FILL.format(t="d.wi"), db="d")
         inst.sql("INSERT INTO d.wm SELECT * FROM d.wi")
         inst.sql("ANALYZE TABLE d.wi, d.wm")
         same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"], "other keys")
+
+        # A statement that writes more rows than the engine commits at
+        # once, and then the copy of the whole table behind CREATE INDEX.
+        many = FILL.replace("seq_1_to_" + str(ROWS), "seq_1_to_25000")
+        for t, engine in (("d.bi", "InnoDB"), ("d.bm", "MYSUP")):
+            inst.sql(f"CREATE TABLE {t} " + SBTEST.format(key="", engine=engine))
+            inst.sql(many.format(t=t), db="d")
+            inst.sql(f"CREATE INDEX k_1 ON {t} (k)")
+        same(inst, check, QUERIES, ["d.bi", "d.bm"],
+             "25,000 rows from one statement")
 
         # What it does not do is refused, and leaves the table as it was.
         for what, q in [
@@ -254,6 +290,26 @@ def main():
         same(inst, check, QUERIES, tables, "after a rename and a restart")
         same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
              "other keys, after the restart")
+
+        # supdb's other read advice and its compact form built for every
+        # table: the same answers.
+        inst.stop()
+        inst.write_cnf(settings(build, [("mysup_read_advice", "prefetch"),
+                                        ("mysup_zpages", "always")]))
+        inst.start()
+        variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
+        check("supdb's options are the server's to set",
+              variables == {"mysup_read_advice": "prefetch",
+                            "mysup_zpages": "always"}, variables)
+        inst.sql("ANALYZE TABLE d.m, d.moved, d.wm")
+        same(inst, check, QUERIES, tables,
+             "asking ahead, with the compact form")
+        same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
+             "other keys, asking ahead, with the compact form")
+        status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup_z%'"))
+        print("       " + ", ".join(
+            f"{k[8:]} {v}" for k, v in sorted(status.items()) if v != "0"))
+
         inst.sql("DROP TABLE d.m")
         check("DROP TABLE removed the store", not os.path.exists(store))
         check("the server is still up", inst.sql("SELECT 1") == [["1"]])

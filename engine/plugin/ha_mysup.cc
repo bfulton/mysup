@@ -36,6 +36,9 @@ namespace {
 const uint KEYS_TAKEN= 16;
 const uint KEY_PARTS_TAKEN= 8;
 const uint KEY_LENGTH_TAKEN= KEY_PARTS_TAKEN * 8;
+/* Rows a statement puts between commits: what bench/supdbrows loads
+   supdb by. */
+const uint COMMIT_EVERY= 10000;
 /* A key as the core sees it: the tag and the columns. */
 const size_t KEY_ROOM= 1 + KEY_LENGTH_TAKEN;
 
@@ -206,6 +209,8 @@ class ha_mysup final : public handler
   mysup_reader *m_reader= nullptr;
   uint m_pk= MAX_KEY;
   bool m_wrote= false;
+  /* Rows put since the last commit. */
+  uint m_uncommitted= 0;
   uint m_dup_key= MAX_KEY;
 
   /* Where the cursor is, for what a next means. */
@@ -363,7 +368,7 @@ public:
 
   /* A statement begins and ends here: it reads one state of the store
      from its beginning to its end, and what it wrote is committed at its
-     end. */
+     end, and every COMMIT_EVERY rows on the way (write_row). */
   int external_lock(THD *, int lock_type) override
   {
     if (lock_type != F_UNLCK)
@@ -376,6 +381,7 @@ public:
     if (!m_wrote)
       return 0;
     m_wrote= false;
+    m_uncommitted= 0;
     return mysup_commit(m_table) == MYSUP_OK
                ? 0 : core_failed("committing");
   }
@@ -658,6 +664,26 @@ public:
     if (r != MYSUP_OK)
       return core_failed("writing a row");
     m_wrote= true;
+    /* A statement that writes a whole table, as the copy behind CREATE
+       INDEX does, would otherwise stage all of it in memory and hand
+       supdb one commit the size of the table, which it keeps as one
+       partition. The engine does not transact, so nothing is promised
+       that a commit on the way breaks. */
+    if (++m_uncommitted >= COMMIT_EVERY)
+    {
+      m_uncommitted= 0;
+      if (mysup_commit(m_table) != MYSUP_OK)
+        return core_failed("committing");
+      /* The statement's view of the table moves on with it, where no
+         cursor of this handler stands on the old one: a view held keeps
+         everything the writer replaces after it, and a statement that
+         writes a table would keep the whole of that. */
+      if (m_place == NOWHERE)
+      {
+        mysup_end(m_reader);
+        mysup_begin(m_reader);
+      }
+    }
     return 0;
   }
 
@@ -684,6 +710,55 @@ handler *create_handler(handlerton *hton, TABLE_SHARE *share, MEM_ROOT *root)
 const char *supdb_commit;
 unsigned int core_abi;
 
+/* supdb's options the server can set, at its start: the core takes each
+   by name, for the stores opened after. The first value of each is
+   supdb's default. */
+const char *read_advice_names[]= {"adaptive", "random", "normal", "prefetch",
+                                  NullS};
+TYPELIB read_advice_typelib= CREATE_TYPELIB_FOR(read_advice_names);
+ulong read_advice;
+MYSQL_SYSVAR_ENUM(read_advice, read_advice,
+                  PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                  "How supdb advises the kernel about a table's files: "
+                  "adaptive, random, normal, or prefetch, which asks for a "
+                  "range's bytes before reading them",
+                  nullptr, nullptr, 0, &read_advice_typelib);
+
+const char *zpages_names[]= {"auto", "off", "always", NullS};
+TYPELIB zpages_typelib= CREATE_TYPELIB_FOR(zpages_names);
+ulong zpages;
+MYSQL_SYSVAR_ENUM(zpages, zpages, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                  "supdb's compact form of a table: auto builds and reads "
+                  "it where reads wait on the device, off never does, "
+                  "always builds it at ANALYZE TABLE and reads it",
+                  nullptr, nullptr, 0, &zpages_typelib);
+
+struct st_mysql_sys_var *mysup_variables[]= {
+  MYSQL_SYSVAR(read_advice),
+  MYSQL_SYSVAR(zpages),
+  nullptr
+};
+
+/* supdb's counters, under the core's names: Mysup_z_reads and the rest.
+   The list is the core's, read once at the plugin's start. */
+enum { STATS_MOST= 64 };
+uint64_t stat_values[STATS_MOST];
+struct st_mysql_show_var stat_vars[STATS_MOST + 1];
+mysql_mutex_t stat_lock;
+
+int show_stats(THD *, struct st_mysql_show_var *var, void *,
+               struct system_status_var *, enum enum_var_type)
+{
+  /* One reading at a time: the values are shown from where they are
+     read into. A reading that fails shows the one before. */
+  mysql_mutex_lock(&stat_lock);
+  mysup_stats(stat_values, std::min<size_t>(mysup_stat_count(), STATS_MOST));
+  mysql_mutex_unlock(&stat_lock);
+  var->type= SHOW_ARRAY;
+  var->value= (char *) stat_vars;
+  return 0;
+}
+
 int mysup_init(void *p)
 {
   core_abi= mysup_abi_version();
@@ -695,15 +770,41 @@ int mysup_init(void *p)
     return 1;
   }
   supdb_commit= mysup_supdb_rev();
+  if (mysup_option("read_advice", read_advice_names[read_advice]) != MYSUP_OK ||
+      mysup_option("zpages", zpages_names[zpages]) != MYSUP_OK)
+  {
+    char why[256];
+    mysup_last_error(why, sizeof why);
+    my_printf_error(ER_UNKNOWN_ERROR, "MySup: %s", MYF(0), why);
+    return 1;
+  }
+  mysql_mutex_init(PSI_NOT_INSTRUMENTED, &stat_lock, MY_MUTEX_INIT_FAST);
+  size_t n= std::min<size_t>(mysup_stat_count(), STATS_MOST);
+  for (size_t i= 0; i < n; i++)
+  {
+    stat_vars[i].name= mysup_stat_name(i);
+    stat_vars[i].value= (char *) &stat_values[i];
+    stat_vars[i].type= SHOW_ULONGLONG;
+  }
+  stat_vars[n].name= NullS;
+  stat_vars[n].value= NullS;
+  stat_vars[n].type= SHOW_LONG;
   handlerton *hton= static_cast<handlerton *>(p);
   hton->create= create_handler;
   hton->flags= HTON_NO_FLAGS;
   return 0;
 }
 
+int mysup_done(void *)
+{
+  mysql_mutex_destroy(&stat_lock);
+  return 0;
+}
+
 struct st_mysql_show_var status[]= {
   {"Mysup_supdb_commit", (char *) &supdb_commit, SHOW_CHAR_PTR},
   {"Mysup_core_abi", (char *) &core_abi, SHOW_UINT},
+  {"Mysup", (char *) &show_stats, SHOW_FUNC},
   {NullS, NullS, SHOW_LONG}
 };
 
@@ -724,10 +825,10 @@ maria_declare_plugin(mysup)
   PLUGIN_DESCRIPTION,
   PLUGIN_LICENSE_GPL,
   mysup_init,
-  nullptr,
+  mysup_done,
   PLUGIN_HEX_VERSION,
   status,
-  nullptr,
+  mysup_variables,
   PLUGIN_VERSION,
   MariaDB_PLUGIN_MATURITY_EXPERIMENTAL
 }
