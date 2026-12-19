@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load the built plugin into a server and check what the skeleton does.
+"""Load the built plugin into a server and check it against InnoDB.
 
     python3 engine/test.py SERVER [BUILD]
 
@@ -7,8 +7,10 @@ SERVER  a directory holding a MariaDB server's packages unpacked, the one
         the plugin was built for (bench/README.md, "Another server")
 BUILD   where ha_mysup.so is, engine/build by default
 
-Starts a server of its own on a fresh data directory under
-/var/tmp/mysup-bench, as the bench harness does, and stops it. As root.
+The same rows go into a table in each engine, and every query below has
+to answer the same from both. Starts a server of its own on a fresh data
+directory under /var/tmp/mysup-bench, as the bench harness does, and stops
+it. As root.
 """
 
 import os
@@ -21,6 +23,89 @@ sys.path.insert(0, os.path.join(HERE, "..", "bench"))
 from mysupbench.server import Flavor, Instance  # noqa: E402
 
 WORK = "/var/tmp/mysup-bench/engine-test"
+ROWS = 5000
+
+# sysbench's table, with k drawn so that a value holds five rows.
+SBTEST = ("(id INT NOT NULL, k INT NOT NULL DEFAULT 0, "
+          "c CHAR(120) NOT NULL DEFAULT '', pad CHAR(60) NOT NULL DEFAULT '', "
+          "PRIMARY KEY (id){key}) ENGINE={engine}")
+FILL = ("INSERT INTO {t} SELECT seq, (seq * 7919) % 1000 + 1, "
+        "CONCAT(LPAD(seq * 104729 % 99999989, 11, '0'), '-', "
+        "LPAD(seq * 15485863 % 99999989, 11, '0')), "
+        "LPAD(seq * 32452843 % 99999989, 11, '0') FROM seq_1_to_" + str(ROWS))
+
+# Every one of these answers the same from InnoDB and from MySup.
+QUERIES = [
+    "SELECT COUNT(*), SUM(id), SUM(k), SUM(CRC32(c)), SUM(CRC32(pad)) FROM {t}",
+    "SELECT c FROM {t} WHERE id = 1",
+    "SELECT c FROM {t} WHERE id = 2500",
+    "SELECT c FROM {t} WHERE id = 5000",
+    "SELECT c FROM {t} WHERE id = 5001",
+    "SELECT c FROM {t} WHERE id = 0",
+    "SELECT c FROM {t} WHERE id = -7",
+    "SELECT * FROM {t} WHERE id IN (5, 17, 4000, 9999) ORDER BY id",
+    "SELECT c FROM {t} WHERE id BETWEEN 100 AND 199 ORDER BY id",
+    "SELECT SUM(k) FROM {t} WHERE id BETWEEN 100 AND 199",
+    "SELECT SUM(k), COUNT(*) FROM {t} WHERE id BETWEEN 4950 AND 5049",
+    "SELECT c FROM {t} WHERE id BETWEEN 100 AND 199 ORDER BY c",
+    "SELECT DISTINCT c FROM {t} WHERE id BETWEEN 100 AND 199 ORDER BY c",
+    "SELECT id FROM {t} WHERE id > 4990 ORDER BY id",
+    "SELECT id FROM {t} WHERE id >= 4990 AND id < 4995 ORDER BY id",
+    "SELECT COUNT(*) FROM {t} WHERE id > 100 AND id <= 2600",
+    "SELECT id, k, c, pad FROM {t} WHERE k IN "
+    "(1, 2, 500, 999, 1000, 1001, 0, 77, 78, 79) ORDER BY id",
+    "SELECT COUNT(k) FROM {t} WHERE k BETWEEN 10 AND 15 "
+    "OR k BETWEEN 900 AND 905 OR k BETWEEN 995 AND 1005",
+    "SELECT id FROM {t} WHERE k = 77 ORDER BY id",
+    "SELECT id, c FROM {t} WHERE k = 77 ORDER BY id",
+    "SELECT k, COUNT(*) FROM {t} WHERE k > 990 GROUP BY k ORDER BY k",
+    "SELECT k, id FROM {t} FORCE INDEX (k_1) WHERE k >= 998 ORDER BY k, id",
+    "SELECT COUNT(*) FROM {t} FORCE INDEX (k_1) WHERE k >= 0",
+    "SELECT SUM(LENGTH(c)) FROM {t} FORCE INDEX (PRIMARY)",
+    "SELECT MIN(id), MIN(k) FROM {t}",
+    "SELECT COUNT(*) FROM {t} a JOIN {t} b ON b.id = a.k WHERE a.id < 200",
+    "SELECT COUNT(*), SUM(b.id) FROM {t} a JOIN {t} b ON b.k = a.k "
+    "WHERE a.id <= 50",
+    "SELECT a.id, b.id FROM {t} a JOIN {t} b ON b.k = a.k AND b.id > a.id "
+    "WHERE a.id BETWEEN 10 AND 12 ORDER BY a.id, b.id",
+]
+
+# Keys that are not sysbench's: signed and unsigned, wide and narrow, and
+# a primary key of two columns read by its first.
+WIDE = ("(a BIGINT NOT NULL, b SMALLINT UNSIGNED NOT NULL, "
+        "x TINYINT NOT NULL, y MEDIUMINT NOT NULL, v CHAR(8) NOT NULL, "
+        "PRIMARY KEY (x, y), KEY a (a), KEY b (b, a)) ENGINE={engine}")
+WIDE_FILL = ("INSERT INTO {t} SELECT (n - 150) * 30000000019, "
+             "n * 263 % 65536, n % 11 - 5, n - 150, LPAD(n, 8, '0') "
+             "FROM (SELECT CAST(seq AS SIGNED) n FROM seq_1_to_300) s")
+WIDE_QUERIES = [
+    "SELECT COUNT(*), SUM(a), SUM(b), SUM(x), SUM(y), SUM(CRC32(v)) FROM {t}",
+    "SELECT x, y FROM {t} ORDER BY x, y",
+    "SELECT v FROM {t} WHERE x = -5 ORDER BY y",
+    "SELECT v FROM {t} WHERE x = 3 AND y > 0 ORDER BY y",
+    "SELECT v FROM {t} WHERE x = 3 AND y = 14",
+    "SELECT v FROM {t} WHERE x > 3 ORDER BY x, y",
+    "SELECT v FROM {t} WHERE x BETWEEN -1 AND 1 AND y < -100 ORDER BY x, y",
+    "SELECT a FROM {t} WHERE a > -3000000000000 AND a < 3000000000000 "
+    "ORDER BY a",
+    "SELECT a, v FROM {t} WHERE a < 0 ORDER BY a",
+    "SELECT v FROM {t} WHERE a = 30000000019",
+    "SELECT b, a FROM {t} WHERE b > 60000 ORDER BY b, a",
+    "SELECT v FROM {t} WHERE b = 263",
+    "SELECT COUNT(*) FROM {t} WHERE b BETWEEN 1000 AND 30000",
+]
+
+# What the access to each of sysbench's queries is, to see that the
+# optimizer chose for MySup what it chose for InnoDB.
+PLANS = [
+    "SELECT c FROM {t} WHERE id = 2500",
+    "SELECT SUM(k) FROM {t} WHERE id BETWEEN 100 AND 199",
+    "SELECT c FROM {t} WHERE id BETWEEN 100 AND 199",
+    "SELECT id, k, c, pad FROM {t} WHERE k IN "
+    "(1, 2, 500, 999, 1000, 1001, 0, 77, 78, 79)",
+    "SELECT COUNT(k) FROM {t} WHERE k BETWEEN 10 AND 15 "
+    "OR k BETWEEN 900 AND 905 OR k BETWEEN 995 AND 1005",
+]
 
 
 class Check:
@@ -28,18 +113,37 @@ class Check:
         self.failed = 0
 
     def __call__(self, what, ok, got=""):
-        print(("ok    " if ok else "FAILED ") + what
+        print(("ok     " if ok else "FAILED ") + what
               + (f": {got}" if got != "" else ""), flush=True)
         self.failed += not ok
 
 
 def refused(inst, query):
-    """The client's error for a statement the engine should refuse."""
+    """Whether the server refused a statement, and its error."""
     cmd = inst._client() + ["-e", query]
     r = subprocess.run(cmd, capture_output=True, text=True,
                        env=inst.flavor.env())
     errors = [line for line in r.stderr.splitlines() if "ERROR" in line]
     return r.returncode != 0, errors[-1] if errors else r.stderr.strip()
+
+
+def same(inst, check, queries, tables, label):
+    """Each query answers the same from every table as from the first."""
+    wrong = 0
+    for q in queries:
+        want = inst.sql(q.format(t=tables[0]))
+        for t in tables[1:]:
+            got = inst.sql(q.format(t=t))
+            if got != want:
+                wrong += 1
+                check(f"{t}: {q}", False,
+                      f"{len(got)} rows {got[:2]} for {len(want)} {want[:2]}")
+    check(f"{label}: {len(queries)} queries answer as InnoDB's do", not wrong)
+
+
+def plan(inst, query, t):
+    row = inst.sql("EXPLAIN " + query.format(t=t))[0]
+    return row[3], row[5]          # the access type and the key
 
 
 def main():
@@ -67,52 +171,92 @@ def main():
         print(inst.flavor.version())
         row = inst.sql(
             "SELECT PLUGIN_STATUS, PLUGIN_TYPE, PLUGIN_LIBRARY, "
-            "PLUGIN_MATURITY, PLUGIN_AUTHOR FROM information_schema.PLUGINS "
+            "PLUGIN_MATURITY FROM information_schema.PLUGINS "
             "WHERE PLUGIN_NAME='MYSUP'")
         check("the server loaded the plugin", bool(row)
               and row[0][:3] == ["ACTIVE", "STORAGE ENGINE", "ha_mysup.so"],
               row)
-        engines = {r[0]: r[1] for r in inst.sql("SHOW ENGINES")}
-        check("MYSUP is among the engines", engines.get("MYSUP") == "YES",
-              engines.get("MYSUP"))
         status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
         check("the Rust core answers through the plugin",
               len(status.get("Mysup_supdb_commit", "")) == 40
-              and status.get("Mysup_core_abi") == "1", status)
+              and status.get("Mysup_core_abi") == "3", status)
 
+        # sysbench's table, three ways: InnoDB, MySup with its index
+        # from the start, and MySup with the index added after the load,
+        # which is how sysbench makes it.
         inst.sql("CREATE DATABASE d")
-        inst.sql("CREATE TABLE d.t (id INT NOT NULL, k INT NOT NULL, "
-                 "c CHAR(120) NOT NULL, pad CHAR(60) NOT NULL) ENGINE=MYSUP")
-        store = os.path.join(inst.datadir, "d", "t.supdb")
+        key = ", KEY k_1 (k)"
+        inst.sql("CREATE TABLE d.i " + SBTEST.format(key=key, engine="InnoDB"))
+        inst.sql("CREATE TABLE d.m " + SBTEST.format(key=key, engine="MYSUP"))
+        inst.sql("CREATE TABLE d.late " + SBTEST.format(key="", engine="MYSUP"))
+        store = os.path.join(inst.datadir, "d", "m.supdb")
         check("CREATE TABLE made a supdb store",
-              os.path.exists(os.path.join(store, "manifest")),
-              sorted(os.listdir(store)) if os.path.isdir(store) else "none")
-        check("the table says which engine it is in",
-              "ENGINE=MYSUP" in inst.sql_text("SHOW CREATE TABLE d.t"))
-        check("a scan of it ends at once",
-              inst.sql("SELECT COUNT(*) FROM d.t") == [["0"]]
-              and inst.sql("SELECT * FROM d.t") == [])
-        check("one statement opens it twice",
-              inst.sql("SELECT COUNT(*) FROM d.t a JOIN d.t b") == [["0"]])
-        no, why = refused(inst, "INSERT INTO d.t VALUES (1, 2, 'c', 'pad')")
-        check("a write is refused, not lost", no, why)
-        no, why = refused(inst, "RENAME TABLE d.t TO d.u")
-        check("a rename is refused, not half done",
-              no and os.path.isdir(store), why)
-        no, why = refused(inst, "CREATE TABLE d.b (b BLOB) ENGINE=MYSUP")
-        check("a column it cannot hold is refused", no, why)
-        no, why = refused(
-            inst, "CREATE TABLE d.k (id INT PRIMARY KEY) ENGINE=MYSUP")
-        check("a key is refused", no, why)
+              os.path.exists(os.path.join(store, "manifest")))
+        inst.sql(FILL.format(t="d.i"), db="d")
+        inst.sql("INSERT INTO d.m SELECT * FROM d.i")
+        inst.sql(FILL.format(t="d.late"), db="d")
+        inst.sql("CREATE INDEX k_1 ON d.late (k)")
+        check("an index added after the load is there",
+              "KEY `k_1`" in inst.sql_text("SHOW CREATE TABLE d.late"))
+        tables = ["d.i", "d.m", "d.late"]
+        same(inst, check, QUERIES, tables, "before ANALYZE")
+        for t in tables:
+            inst.sql(f"ANALYZE TABLE {t}")
+        same(inst, check, QUERIES, tables, "after ANALYZE")
+        rows = inst.sql("SELECT TABLE_NAME, TABLE_ROWS FROM "
+                        "information_schema.TABLES WHERE TABLE_SCHEMA='d' "
+                        "AND ENGINE='MYSUP' ORDER BY 1")
+        check("it knows how many rows it holds",
+              rows == [["late", str(ROWS)], ["m", str(ROWS)]], rows)
+        for q in PLANS:
+            want = plan(inst, q, "d.i")
+            got = plan(inst, q, "d.m")
+            check(f"the plan is InnoDB's, {want[0]} on {want[1]}",
+                  got == want, "" if got == want else f"{got}: {q}")
 
+        inst.sql("CREATE TABLE d.wi " + WIDE.format(engine="InnoDB"))
+        inst.sql("CREATE TABLE d.wm " + WIDE.format(engine="MYSUP"))
+        inst.sql(WIDE_FILL.format(t="d.wi"), db="d")
+        inst.sql("INSERT INTO d.wm SELECT * FROM d.wi")
+        inst.sql("ANALYZE TABLE d.wi, d.wm")
+        same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"], "other keys")
+
+        # What it does not do is refused, and leaves the table as it was.
+        for what, q in [
+            ("a second row of one key",
+             "INSERT INTO d.m VALUES (17, 1, 'c', 'pad')"),
+            ("an update", "UPDATE d.m SET k = 1 WHERE id = 17"),
+            ("a delete", "DELETE FROM d.m WHERE id = 17"),
+            ("a table with no primary key",
+             "CREATE TABLE d.x (a INT NOT NULL) ENGINE=MYSUP"),
+            ("a key on a column that is not an integer",
+             "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY, "
+             "c CHAR(8) NOT NULL, KEY (c)) ENGINE=MYSUP"),
+            ("a key on a column that may be NULL",
+             "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY, b INT, KEY (b)) "
+             "ENGINE=MYSUP"),
+            ("a second unique key",
+             "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY, b INT NOT NULL, "
+             "UNIQUE (b)) ENGINE=MYSUP"),
+            ("a BLOB", "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY, b BLOB) "
+                       "ENGINE=MYSUP"),
+            ("the greatest key, which needs a way backward",
+             "SELECT MAX(id) FROM d.m"),
+        ]:
+            no, why = refused(inst, q)
+            check(f"refused: {what}", no, why)
+        same(inst, check, QUERIES[:1], tables, "after what was refused")
+
+        inst.sql("RENAME TABLE d.late TO d.moved")
+        tables[2] = "d.moved"
         inst.stop()
         inst.start()
-        check("the table is there after a restart",
-              inst.sql("SELECT COUNT(*) FROM d.t") == [["0"]])
-        inst.sql("DROP TABLE d.t")
+        same(inst, check, QUERIES, tables, "after a rename and a restart")
+        same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
+             "other keys, after the restart")
+        inst.sql("DROP TABLE d.m")
         check("DROP TABLE removed the store", not os.path.exists(store))
-        check("the server is still up",
-              inst.sql("SELECT 1") == [["1"]])
+        check("the server is still up", inst.sql("SELECT 1") == [["1"]])
     finally:
         inst.stop()
         inst.cgroup.destroy()
