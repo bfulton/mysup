@@ -58,16 +58,16 @@ Share of server CPU, by the handler call InnoDB was entered through.
 
 ### Room against InnoDB, one client thread
 
-InnoDB's share is from the profile; the times are whole-run means. Waiting on disk is the time off the CPU, and no more than the device's time in reads.
+InnoDB's share is of the server's CPU by the clock, the profile's user samples and kernel samples each scaled by its own; the times are whole-run means. Waiting on disk is the time off the CPU, and no more than the device's time in reads.
 
 | Test | InnoDB's share of server CPU | Time per event | InnoDB CPU per event | Waiting on disk per event | InnoDB's part of it | Gain if that part were free | Gain if it were halved | What +10% takes away |
 |---|---|---|---|---|---|---|---|---|
-| oltp_point_select | 9.7% | 64.2 µs | 4.7 µs | 0.0 µs | 7% | +8% | +4% | more than all of it |
-| sum100 | 24.5% | 105.3 µs | 21.7 µs | 0.0 µs | 21% | +26% | +11% | 44% of it |
-| range100 | 23.9% | 124.1 µs | 23.7 µs | 0.0 µs | 19% | +24% | +11% | 48% of it |
-| oltp_read_only | 13.6% | 1.53 ms | 160.2 µs | 0.0 µs | 10% | +12% | +6% | 87% of it |
-| select_random_points | 52.6% | 178.0 µs | 80.5 µs | 0.0 µs | 45% | +82% | +29% | 20% of it |
-| select_random_ranges | 38.1% | 160.0 µs | 54.2 µs | 0.0 µs | 34% | +51% | +20% | 27% of it |
+| oltp_point_select | 11.3% | 64.2 µs | 5.4 µs | 0.0 µs | 8% | +9% | +4% | more than all of it |
+| sum100 | 26.6% | 105.3 µs | 23.5 µs | 0.0 µs | 22% | +29% | +13% | 41% of it |
+| range100 | 25.7% | 124.1 µs | 25.4 µs | 0.0 µs | 20% | +26% | +11% | 44% of it |
+| oltp_read_only | 15.8% | 1.53 ms | 186.1 µs | 0.0 µs | 12% | +14% | +6% | 75% of it |
+| select_random_points | 54.9% | 178.0 µs | 83.9 µs | 0.0 µs | 47% | +89% | +31% | 19% of it |
+| select_random_ranges | 39.9% | 160.0 µs | 56.7 µs | 0.0 µs | 35% | +55% | +22% | 26% of it |
 
 ### Where a query's time goes, 4 client threads
 
@@ -108,12 +108,12 @@ Per query, not per event. Thread time is the client threads' seconds over the qu
 
 | Test | InnoDB's share of server CPU | Time per event | InnoDB CPU per event | Waiting on disk per event | InnoDB's part of it | Gain if that part were free | Gain if it were halved | What +10% takes away |
 |---|---|---|---|---|---|---|---|---|
-| oltp_point_select | 13.9% | 26.0 µs | 2.7 µs | 0.0 µs | 10% | +11% | +5% | 89% of it |
-| sum100 | 29.3% | 56.7 µs | 14.6 µs | 0.0 µs | 26% | +35% | +15% | 35% of it |
-| range100 | 30.5% | 67.3 µs | 17.0 µs | 0.0 µs | 25% | +34% | +14% | 36% of it |
-| oltp_read_only | 17.9% | 680.0 µs | 101.0 µs | 0.0 µs | 15% | +17% | +8% | 61% of it |
-| select_random_points | 60.1% | 137.7 µs | 75.8 µs | 0.0 µs | 55% | +123% | +38% | 17% of it |
-| select_random_ranges | 47.8% | 133.0 µs | 58.8 µs | 0.0 µs | 44% | +79% | +28% | 21% of it |
+| oltp_point_select | 16.6% | 26.0 µs | 3.2 µs | 0.0 µs | 12% | +14% | +6% | 75% of it |
+| sum100 | 33.6% | 56.7 µs | 16.7 µs | 0.0 µs | 30% | +42% | +17% | 31% of it |
+| range100 | 34.1% | 67.3 µs | 19.0 µs | 0.0 µs | 28% | +39% | +16% | 32% of it |
+| oltp_read_only | 21.1% | 680.0 µs | 118.7 µs | 0.0 µs | 17% | +21% | +10% | 52% of it |
+| select_random_points | 64.5% | 137.7 µs | 81.4 µs | 0.0 µs | 59% | +144% | +42% | 15% of it |
+| select_random_ranges | 51.2% | 133.0 µs | 63.1 µs | 0.0 µs | 47% | +90% | +31% | 19% of it |
 
 ### sysbench throughput
 
@@ -220,16 +220,16 @@ Share of server CPU, by the handler call InnoDB was entered through.
 
 ### Room against InnoDB, one client thread
 
-InnoDB's share is from the profile; the times are whole-run means. Waiting on disk is the time off the CPU, and no more than the device's time in reads.
+InnoDB's share is of the server's CPU by the clock, the profile's user samples and kernel samples each scaled by its own; the times are whole-run means. Waiting on disk is the time off the CPU, and no more than the device's time in reads.
 
 | Test | InnoDB's share of server CPU | Time per event | InnoDB CPU per event | Waiting on disk per event | InnoDB's part of it | Gain if that part were free | Gain if it were halved | What +10% takes away |
 |---|---|---|---|---|---|---|---|---|
-| oltp_point_select | 36.9% | 112.2 µs | 25.0 µs | 25.1 µs | 45% | +81% | +29% | 20% of it |
-| sum100 | 48.6% | 235.6 µs | 68.1 µs | 73.4 µs | 60% | +150% | +43% | 15% of it |
-| range100 | 47.3% | 259.0 µs | 72.1 µs | 76.4 µs | 57% | +134% | +40% | 16% of it |
-| oltp_read_only | 37.4% | 2.54 ms | 550.0 µs | 710.6 µs | 50% | +99% | +33% | 18% of it |
-| select_random_points | 77.8% | 929.0 µs | 355.2 µs | 429.3 µs | 84% | +543% | +73% | 11% of it |
-| select_random_ranges | 47.2% | 165.2 µs | 69.6 µs | 0.0 µs | 42% | +73% | +27% | 22% of it |
+| oltp_point_select | 36.5% | 112.2 µs | 24.7 µs | 25.1 µs | 44% | +80% | +29% | 20% of it |
+| sum100 | 47.5% | 235.6 µs | 66.5 µs | 73.4 µs | 59% | +146% | +42% | 15% of it |
+| range100 | 46.4% | 259.0 µs | 70.8 µs | 76.4 µs | 57% | +132% | +40% | 16% of it |
+| oltp_read_only | 36.7% | 2.54 ms | 538.7 µs | 710.6 µs | 49% | +97% | +33% | 18% of it |
+| select_random_points | 77.0% | 929.0 µs | 351.9 µs | 429.3 µs | 84% | +528% | +73% | 11% of it |
+| select_random_ranges | 49.5% | 165.2 µs | 73.0 µs | 0.0 µs | 44% | +79% | +28% | 21% of it |
 
 ### Where a query's time goes, 4 client threads
 
@@ -264,10 +264,10 @@ Per query, not per event. Thread time is the client threads' seconds over the qu
 
 | Test | InnoDB's share of server CPU | Time per event | InnoDB CPU per event | Waiting on disk per event | InnoDB's part of it | Gain if that part were free | Gain if it were halved | What +10% takes away |
 |---|---|---|---|---|---|---|---|---|
-| oltp_point_select | 37.2% | 155.3 µs | 25.8 µs | 52.2 µs | 50% | +101% | +34% | 18% of it |
-| oltp_read_only | 36.8% | 3.14 ms | 548.3 µs | 922.4 µs | 47% | +88% | +31% | 19% of it |
-| select_random_points | 77.3% | 1.45 ms | 435.2 µs | 836.6 µs | 88% | +733% | +79% | 10% of it |
-| select_random_ranges | 53.1% | 149.4 µs | 74.1 µs | 0.0 µs | 50% | +98% | +33% | 18% of it |
+| oltp_point_select | 36.8% | 155.3 µs | 25.5 µs | 52.2 µs | 50% | +100% | +33% | 18% of it |
+| oltp_read_only | 36.1% | 3.14 ms | 538.4 µs | 922.4 µs | 46% | +87% | +30% | 20% of it |
+| select_random_points | 75.0% | 1.45 ms | 422.5 µs | 836.6 µs | 87% | +676% | +77% | 10% of it |
+| select_random_ranges | 57.7% | 149.4 µs | 80.5 µs | 0.0 µs | 54% | +117% | +37% | 17% of it |
 
 ### sysbench throughput
 

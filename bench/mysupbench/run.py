@@ -160,7 +160,8 @@ class Run:
             if load.get("cnf") == inst.cnf_text() and \
                     load.get("rows") == self.cond["rows"] and \
                     load.get("loader") == _loader() and \
-                    load.get("plugin") == _plugin_of(arm):
+                    load.get("plugin") == _plugin_of(arm) and \
+                    ("rest" in load) == self._rests(arm):
                 log(f"{arm}: loaded already")
                 return inst, load
         engine = plan.ARMS[arm]["engine"]
@@ -210,6 +211,8 @@ class Run:
                 load["levels"] = _rocksdb_levels(inst)
         finally:
             inst.stop(slow=True)
+        if self._rests(arm):
+            load["rest"] = self._rest_under_limit(inst, arm)
         load["bytes"] = _sizes(inst.datadir, engine)
         load["cnf"] = inst.cnf_text()
         inst.snapshot()
@@ -219,6 +222,47 @@ class Run:
             f"settled in {load['settle_wall_s']:.0f} s, "
             f"{load['bytes']['table'] / 1e6:.0f} MB of table files")
         return inst, load
+
+    def _rests(self, arm):
+        return bool(self.cond["limit"]
+                    and plan.ARMS[arm].get("rest_under_limit"))
+
+    def _rest_under_limit(self, inst, arm, least=30, quiet=15, most=1800):
+        """Bring a loaded table to the form it is measured in. The server
+        is started under the condition's limit and sysbench reads rows by
+        id, for `least` seconds at least and until the table's files have
+        not changed for `quiet` seconds. What the engine built in that
+        time is in the snapshot, and in the bytes on disk."""
+        engine = plan.ARMS[arm]["engine"]
+        before = _sizes(inst.datadir, engine)["table"]
+        inst.start(limit=self.cond["limit"])
+        reader = subprocess.Popen(
+            self._cmd(inst, arm, "oltp_point_select", 1, most + 60, 3),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            t0 = time.monotonic()
+            last, still = None, 0
+            while still < quiet or time.monotonic() - t0 < least:
+                if time.monotonic() - t0 > most:
+                    sys.exit(f"{arm}: its files were still changing "
+                             f"{most} s after the load")
+                if reader.poll() is not None:
+                    sys.exit(f"{arm}: sysbench stopped reading while the "
+                             "table came to rest")
+                time.sleep(1)
+                now = _files(inst.datadir)
+                still = still + 1 if now == last else 0
+                last = now
+            wall = time.monotonic() - t0
+        finally:
+            reader.terminate()
+            reader.wait()
+            inst.stop(slow=True)
+        after = _sizes(inst.datadir, engine)["table"]
+        log(f"{arm}: at rest under the limit after {wall:.0f} s of reads, "
+            f"{before / 1e6:.0f} MB of table files became "
+            f"{after / 1e6:.0f} MB")
+        return {"wall_s": wall, "table_before": before, "table": after}
 
     # -- measure --------------------------------------------------------
 
@@ -505,6 +549,20 @@ def _rocksdb_levels(inst):
             elif parts and parts[0] in ("Int", "**"):
                 break
     return out
+
+
+def _files(datadir):
+    """Every file under a data directory with its size, to see whether
+    anything is still being written."""
+    out = []
+    for root, _dirs, names in os.walk(datadir):
+        for n in names:
+            try:
+                out.append((os.path.join(root, n),
+                            os.path.getsize(os.path.join(root, n))))
+            except OSError:
+                out.append((os.path.join(root, n), -1))
+    return sorted(out)
 
 
 def _sizes(datadir, engine):

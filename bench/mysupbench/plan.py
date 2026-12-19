@@ -100,6 +100,23 @@ ARMS = {
             ("innodb_flush_log_at_trx_commit", 1),
         ],
     },
+    # InnoDB with the optimizer's index dives off for IN lists of five
+    # values or more: it then estimates rows from stored statistics. M0
+    # found the dives to be half of InnoDB's cost in select_random_points,
+    # and this is the setting an InnoDB user has against them. Not the
+    # goal's baseline; measured beside it to show what the setting is
+    # worth against a candidate.
+    "innodb-nodive": {
+        "engine": "innodb",
+        "title": "InnoDB, no index dives for IN lists",
+        "settings": [
+            ("innodb_buffer_pool_size", "{cache}"),
+            ("innodb_flush_method", "O_DIRECT"),
+            ("innodb_log_file_size", 1 * GIB),
+            ("innodb_flush_log_at_trx_commit", 1),
+            ("eq_range_index_dive_limit", 5),
+        ],
+    },
     # MyRocks, compressed as its users run it. A reference, measured in
     # M0 beside InnoDB; not a rival for the goal since 2026-11-27.
     "myrocks": {
@@ -144,6 +161,10 @@ ARMS = {
             ("plugin-load-add", "ha_mysup.so"),
         ],
         "prepare": ["--auto_inc=off"],
+        # supdb builds its compact form when it sees memory pressure. A
+        # load has none, so under a limit the load ends with the table
+        # read under that limit until its files stop changing.
+        "rest_under_limit": True,
     },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {

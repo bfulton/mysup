@@ -10,6 +10,19 @@ double-digit gains where an engine can make them, not a threshold on every
 test.** MyRocks was a second rival when these measurements were taken. Its
 rows stay, as a reference, and what they showed is at the end.
 
+**Corrected 2026-12-19: InnoDB's part of a query is larger than this page
+first said**, by one or two points at one thread and by three to five at
+four, in memory. The first estimate took InnoDB's share of all of a
+profile's samples. Sampling adds kernel time of its own: at four threads
+41% of a point select's samples are in the kernel, and 26% of its CPU by
+the clock. That diluted InnoDB. The estimate now takes InnoDB's share of
+the samples in user code and of those in the kernel, and applies each to
+that kind of CPU as the clock counted it with nothing sampling
+(`owned_us` in `bench/mysupbench/report.py`). The tables under `tables/`
+are drawn again with it, and every figure below that states InnoDB's part
+is the corrected one. Where the text says a share of samples, it is still
+that. [M1](m1.md) has since measured what an engine does with the room.
+
 Every number here was measured on one host in one nine-hour session. The
 rows are under [`bench/runs/`](../bench/runs/), every table drawn from them
 under [`tables/`](tables/), and what a row means in
@@ -23,8 +36,8 @@ under [`tables/`](tables/), and what a row means in
 2. **In memory, a double-digit gain over InnoDB is within an engine's reach
    on two of the four read tests.** In `select_random_points` and
    `select_random_ranges` a third to a half of what a query costs is
-   InnoDB's own code. In `oltp_point_select` and `oltp_read_only` it is a
-   tenth, and an engine that cost nothing would gain 8% to 16%.
+   InnoDB's own code. In `oltp_point_select` and `oltp_read_only` it is 8%
+   to 17%, and an engine that cost nothing would gain 9% to 21%.
 3. **Half of InnoDB's cost in those two tests is the optimizer's row
    estimate**, a quarter of all server CPU. The brief's design already has
    an answer to it. So does InnoDB: with the estimate switched off by one
@@ -92,14 +105,14 @@ on what replacing InnoDB like for like can do, not a forecast.
 
 | | Tests | Threads | InnoDB's part of an event | A 10% gain removes |
 |---|---|---|---|---|
-| Within reach, in memory | `select_random_points`, `select_random_ranges` | 1, 4 | 34% to 57% | 16% to 27% of it |
-| Hard, in memory | `oltp_read_only` | 1, 4 | 10% to 14% | 65% to 91% |
+| Within reach, in memory | `select_random_points`, `select_random_ranges` | 1, 4 | 36% to 62% | 15% to 25% of it |
+| Hard, in memory | `oltp_read_only` | 1, 4 | 11% to 17% | 52% to 80% |
 | | `oltp_update_index` | 1, 4 | 12% to 19% | 49% to 77% |
 | | `oltp_write_only`, `oltp_read_write` | 1 | 12% | 74% to 77% |
-| Out of reach for a cheaper engine alone, or nearly, in memory | `oltp_point_select` | 1, 4 | 7% to 10% | 91% to more than all of it |
+| Out of reach for a cheaper engine alone, or nearly, in memory | `oltp_point_select` | 1, 4 | 8% to 13% | 73% to more than all of it |
 | | `oltp_write_only`, `oltp_read_write` | 4 | 8% to 9% | more than all of it |
 | | `oltp_insert`, `oltp_update_non_index` | 1, 4 | 5% to 7% | more than all of it |
-| Under the limit, reads | all four | 1, 4 | 43% to 88% | 10% to 21% |
+| Under the limit, reads | all four | 1, 4 | 44% to 87% | 10% to 21% |
 | Under the limit, writes | all five | | not profiled | |
 
 For the reads InnoDB's part is its CPU and its wait on disk reads. For the
@@ -257,12 +270,12 @@ the profile gives InnoDB's own code:
 | MariaDB 12.3.4, share of server CPU | Point select | SUM over 100 rows | Return 100 rows |
 |---|---|---|---|
 | InnoDB's distance to BLACKHOLE, one thread | 17% | 43% | 50% |
-| InnoDB's own code, one thread | 9.9% | 23.2% | 23.3% |
-| InnoDB's own code, four threads | 13.6% | 27.7% | 28.6% |
-| InnoDB's own code, under the limit, one thread | 36.4% | 48.7% | 48.4% |
+| InnoDB's own code, one thread | 11.3% | 25.6% | 25.4% |
+| InnoDB's own code, four threads | 17.0% | 32.2% | 33.1% |
+| InnoDB's own code, under the limit, one thread | 35.7% | 47.5% | 46.9% |
 
-MariaDB 10.11.14 gave 12.6%, 24.0%, 25.9% at one thread in memory, and
-Percona Server 11.5%, 27.7%, 28.6%. About half of the distance to BLACKHOLE
+MariaDB 10.11.14 gave 14.2%, 25.9%, 26.8% at one thread in memory, and
+Percona Server 13.1%, 30.3%, 31.2%. About half of the distance to BLACKHOLE
 on the range queries is the server's own work per row, which stays whatever
 the engine.
 
@@ -282,22 +295,22 @@ sleep and waking for each query on an otherwise idle virtual machine.
 | Return 100 rows, one thread | 39.8 µs | 79.2 µs | 106.5 µs | 50% |
 | Return 100 rows, four threads | 13.1 µs | 41.6 µs | 62.2 µs | 69% |
 
-InnoDB's own code gets cheaper with everything else, from 4.5 µs a point
-select to 2.1 µs, so its share moves less than the floor does: 9.9% at one
-thread, 13.6% at four. I do not know which mechanism makes warm code twice
+InnoDB's own code gets cheaper with everything else, from 5.1 µs a point
+select to 2.6 µs, so its share moves less than the floor does: 11.3% at one
+thread, 17.0% at four. I do not know which mechanism makes warm code twice
 as fast here. The host has no counters that would tell cache misses from
 anything else.
 
 **"sysbench's read-only test … roughly a quarter to a third of it is the
 engine's … a 10% win means doing that part about 1.5 times cheaper."**
-Measured, InnoDB is 13.3% of the server's CPU in `oltp_read_only` at one
-thread and 16.9% at four. Of the time an event takes, client included, that
-is 10% and 14%. A tenth more throughput takes 91% of InnoDB's part away at
-one thread and 65% at four: 11 times cheaper than InnoDB, or 2.9 times.
+Measured, InnoDB is 15.0% of the server's CPU in `oltp_read_only` at one
+thread and 21.1% at four. Of the time an event takes, client included, that
+is 11% and 17%. A tenth more throughput takes 80% of InnoDB's part away at
+one thread and 52% at four: 5 times cheaper than InnoDB, or 2.1 times.
 
 **"In memory, point selects leave little room: about 16%."** Less. InnoDB is
-7% of a point select's time at one thread and 10% at four. An engine that
-cost nothing would gain 8% and 11%.
+8% of a point select's time at one thread and 13% at four. An engine that
+cost nothing would gain 9% and 14%.
 
 **"The headline will come from range scans, secondary-index lookups and data
 larger than memory."** From the secondary index, yes. The next section has
@@ -321,35 +334,35 @@ do, not forecasts.
 
 | Test | Condition | Threads | InnoDB's part of an event | Gain if that part cost nothing | What +10% takes away |
 |---|---|---|---|---|---|
-| `oltp_point_select` | in memory | 1 | 7% | +8% | more than all of it |
-| | | 4 | 10% | +11% | 91% of it |
-| `oltp_read_only` | in memory | 1 | 10% | +11% | 91% of it |
-| | | 4 | 14% | +16% | 65% of it |
-| `select_random_points` | in memory | 1 | 47% | +87% | 20% of it |
-| | | 4 | 57% | +131% | 16% of it |
-| `select_random_ranges` | in memory | 1 | 34% | +51% | 27% of it |
-| | | 4 | 45% | +82% | 20% of it |
-| SUM over 100 rows | in memory | 1 | 19% | +23% | 49% of it |
-| | | 4 | 24% | +32% | 38% of it |
-| Return 100 rows | in memory | 1 | 18% | +22% | 50% of it |
-| | | 4 | 24% | +31% | 39% of it |
-| `oltp_point_select` | under the limit | 1 | 44% | +80% | 20% of it |
-| | | 4 | 50% | +98% | 18% of it |
-| `oltp_read_only` | under the limit | 1 | 47% | +88% | 19% of it |
-| | | 4 | 45% | +81% | 20% of it |
+| `oltp_point_select` | in memory | 1 | 8% | +9% | more than all of it |
+| | | 4 | 13% | +14% | 73% of it |
+| `oltp_read_only` | in memory | 1 | 11% | +13% | 80% of it |
+| | | 4 | 17% | +21% | 52% of it |
+| `select_random_points` | in memory | 1 | 49% | +96% | 19% of it |
+| | | 4 | 62% | +162% | 15% of it |
+| `select_random_ranges` | in memory | 1 | 36% | +57% | 25% of it |
+| | | 4 | 49% | +97% | 18% of it |
+| SUM over 100 rows | in memory | 1 | 21% | +26% | 44% of it |
+| | | 4 | 28% | +39% | 33% of it |
+| Return 100 rows | in memory | 1 | 20% | +25% | 46% of it |
+| | | 4 | 27% | +37% | 33% of it |
+| `oltp_point_select` | under the limit | 1 | 44% | +78% | 21% of it |
+| | | 4 | 49% | +97% | 18% of it |
+| `oltp_read_only` | under the limit | 1 | 46% | +86% | 20% of it |
+| | | 4 | 45% | +80% | 20% of it |
 | `select_random_points` | under the limit | 1 | 84% | | 11% of it |
-| | | 4 | 88% | | 10% of it |
-| `select_random_ranges` | under the limit | 1 | 43% | +77% | 21% of it |
-| | | 4 | 53% | +113% | 17% of it |
-| SUM over 100 rows | under the limit | 1 | 58% | +139% | 16% of it |
-| Return 100 rows | under the limit | 1 | 57% | +133% | 16% of it |
+| | | 4 | 87% | | 10% of it |
+| `select_random_ranges` | under the limit | 1 | 46% | +85% | 20% of it |
+| | | 4 | 58% | +138% | 16% of it |
+| SUM over 100 rows | under the limit | 1 | 57% | +135% | 16% of it |
+| Return 100 rows | under the limit | 1 | 56% | +128% | 16% of it |
 
 A second bound, from throughput and not from the profile: BLACKHOLE, which
 finds no row and sends none, ran 14% more point selects a second than InnoDB
 at one thread and 25% more at four.
 
-What the server asked InnoDB for, as shares of all server CPU at one thread
-in memory:
+What the server asked InnoDB for, as shares of the profile's samples at one
+thread in memory:
 
 | Test | InnoDB, all | Estimating rows | Finding the first row | Stepping to the next row | The rest |
 |---|---|---|---|---|---|
@@ -364,7 +377,7 @@ in memory:
   ten ranges on the `k` index. For each one the optimizer asks the engine
   how many rows it holds (`records_in_range`), and InnoDB answers by
   descending the index to both ends. That estimate is 26% and 24% of the
-  server's CPU. A tenth more throughput is about 40% of the estimate's
+  samples. A tenth more throughput is about 40% of the estimate's
   cost. The brief's design lists estimates from the ordered index's ranks.
 - **InnoDB can drop the estimate too.** `eq_range_index_dive_limit` at or
   below the number of values makes the optimizer use stored statistics for
@@ -379,8 +392,8 @@ in memory:
 - **`oltp_point_select` and `oltp_read_only`** are where the server itself
   is most of the work: parsing, planning, the socket. What the brief's
   design proposes all sits inside the engine's tenth.
-- **The two range statements** sit between: a fifth to a quarter is
-  InnoDB's, and a tenth takes 38% to 50% of it. More than a quarter of
+- **The two range statements** sit between: a fifth to more than a quarter
+  is InnoDB's, and a tenth takes 33% to 46% of it. More than a quarter of
   InnoDB's part is again the estimate.
 - **Under the limit**, InnoDB's part is 44% of a point select and 84% of a
   `select_random_points`, and about half of it is the wait for the device:

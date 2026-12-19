@@ -87,8 +87,8 @@ def run(cmd, tick=None):
     return text, client, wall
 
 
-_STATUS_PREFIXES = ("Innodb_", "Rocksdb_", "Handler_", "Com_", "Select_",
-                    "Sort_", "Created_tmp", "Questions", "Queries",
+_STATUS_PREFIXES = ("Innodb_", "Rocksdb_", "Mysup_z_", "Handler_", "Com_",
+                    "Select_", "Sort_", "Created_tmp", "Questions", "Queries",
                     "Bytes_", "Table_locks", "Opened_")
 
 

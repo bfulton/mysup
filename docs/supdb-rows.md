@@ -13,6 +13,12 @@ the two sides are of one day. Every table here is drawn from the rows in
 [`tables/supdb-rows.md`](tables/supdb-rows.md), and InnoDB's of the day are
 in [`tables/mariadb-12.3.4-2026-12-18.md`](tables/mariadb-12.3.4-2026-12-18.md).
 
+**Noted 2026-12-19.** InnoDB's own code is costed here by the estimate
+that [`baselines.md`](baselines.md) has since corrected: it is 7% to 10%
+more at one thread than the figures below, and about 20% more at four, so
+supdb's lead here is understated by that much. The figures are left as
+measured that day. [M1](m1.md) has since measured the engine itself.
+
 ## In short
 
 1. **In memory supdb's calls cost a fifth to a twelfth of InnoDB's own

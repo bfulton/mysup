@@ -298,6 +298,61 @@ OWNERS = [("rocksdb_core", "RocksDB core"),
           ("innodb", "InnoDB")]
 
 
+def owned_us(p, c, owners=None):
+    """Server CPU per query that a profile gives to `owners`, every owner
+    but the server by default: the engine's own code and what it called.
+
+    The profile says what share of the samples in user code were theirs,
+    and what share of the samples in the kernel. The clock says how much
+    user and kernel CPU a query took with nothing sampling. Each kind is
+    scaled by its own clock, because sampling adds kernel time: of a
+    four-thread point select's samples 41% are in the kernel, and of its
+    CPU by the clock 26%. One share over all samples would dilute the
+    engine by that."""
+    if owners is None:
+        owners = [o for o in p["owners"] if o != "server"]
+    kern = sum(p["kernel"].values())
+    user = p["samples"] - kern
+    mine_k = sum(p["kernel"].get(o, 0) for o in owners)
+    mine_u = sum(p["owners"].get(o, 0) for o in owners) - mine_k
+    k_us = c.cpu_us_total * c.sys_share
+    u_us = c.cpu_us_total - k_us
+    return ((u_us * mine_u / user if user else 0.0)
+            + (k_us * mine_k / kern if kern else 0.0))
+
+
+def parts_table(cells, profiles, cond, threads=1):
+    """Each arm's server CPU per query in three parts: the engine's, the
+    server's own user code, and the server's time in the kernel. Where a
+    candidate is faster, this says which part got smaller."""
+    arms = [a for a in list(plan.BASELINE_ARMS) + list(plan.CANDIDATE_ARMS)
+            if any(c == cond and x == a for (c, x, _w) in profiles)]
+    if not any(a in plan.CANDIDATE_ARMS for a in arms):
+        return None
+    rows = []
+    for w in plan.WORKLOADS:
+        for a in arms:
+            p = profiles.get((cond, a, w))
+            c = cells.get((cond, a, w, threads))
+            if not p or not c or not c.n:
+                continue
+            engine = owned_us(p, c)
+            k_us = c.cpu_us_total * c.sys_share
+            kern = sum(p["kernel"].values())
+            engine_k = (k_us * sum(v for o, v in p["kernel"].items()
+                                   if o != "server") / kern) if kern else 0
+            store = owned_us(p, c, ["supdb"]) if a == "mysup" else None
+            rows.append([
+                w, plan.ARMS[a]["title"], us(c.cpu_us_total), us(engine),
+                us(store) if store is not None else "",
+                us(c.cpu_us_total - k_us - (engine - engine_k)),
+                us(k_us - engine_k), us(c.wall_us)])
+    return table(["Test", "Arm", "Server CPU per query", "The engine's",
+                  "of it supdb", "The server's own user code",
+                  "The server's time in the kernel",
+                  "Thread time per query"], rows)
+
+
 def profile_table(profiles, cond, arm):
     ws = [(w, t) for w, t in MICRO if (cond, arm, w) in profiles]
     if not ws:
@@ -337,8 +392,8 @@ def room_table(cells, profiles, cond, threads=1):
         c = cells.get((cond, "innodb", w, threads))
         if not p or not c or not c.n or not p["owners"].get("innodb"):
             continue
-        share = p["owners"]["innodb"] / p["samples"]
-        engine = share * c.cpu_us_total
+        engine = owned_us(p, c)
+        share = engine / c.cpu_us_total
         wait = c.disk_wait_us
         mine = engine + wait
         # A tenth more events in the same time is 1/11 less time each.
@@ -562,6 +617,15 @@ def servers_table(docs, cond):
 
 TITLES = {"mem": "In memory", "limit": "Under the memory limit"}
 
+PARTS_NOTE = (
+    "Whole-run means per query. The engine's part is its own code and "
+    "whatever it called, kernel included; the profile gives its share of "
+    "the samples in user code and of those in the kernel, and each share "
+    "is applied to that kind of CPU as the clock counted it with nothing "
+    "sampling. The other two columns are what is left: the server's code "
+    "with no engine below it, and the server's time in the kernel, which "
+    "at one thread is mostly the socket and the wake-up.\n")
+
 
 def main_report(args):
     conds = args.conditions.split(",")
@@ -632,10 +696,17 @@ def main_report(args):
             out.append("Share of server CPU, by the handler call InnoDB "
                        "was entered through.\n")
             out.append(t + "\n")
+        t = parts_table(cells, profiles, cond)
+        if t:
+            out.append("### Whose CPU a query takes, one client thread\n")
+            out.append(PARTS_NOTE)
+            out.append(t + "\n")
         t = room_table(cells, profiles, cond)
         if t:
             out.append("### Room against InnoDB, one client thread\n")
-            out.append("InnoDB's share is from the profile; the times are "
+            out.append("InnoDB's share is of the server's CPU by the "
+                       "clock, the profile's user samples and kernel "
+                       "samples each scaled by its own; the times are "
                        "whole-run means. Waiting on disk is the time off "
                        "the CPU, and no more than the device's time in "
                        "reads.\n")
@@ -664,6 +735,11 @@ def main_report(args):
             if t:
                 out.append(f"### What the server asked InnoDB for, {n} "
                            "client threads\n")
+                out.append(t + "\n")
+            t = parts_table(cells, pn, cond, n)
+            if t:
+                out.append(f"### Whose CPU a query takes, {n} client "
+                           "threads\n")
                 out.append(t + "\n")
             t = room_table(cells, pn, cond, n)
             if t:

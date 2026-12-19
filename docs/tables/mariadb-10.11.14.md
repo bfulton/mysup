@@ -96,13 +96,13 @@ Share of server CPU, by the handler call InnoDB was entered through.
 
 ### Room against InnoDB, one client thread
 
-InnoDB's share is from the profile; the times are whole-run means. Waiting on disk is the time off the CPU, and no more than the device's time in reads.
+InnoDB's share is of the server's CPU by the clock, the profile's user samples and kernel samples each scaled by its own; the times are whole-run means. Waiting on disk is the time off the CPU, and no more than the device's time in reads.
 
 | Test | InnoDB's share of server CPU | Time per event | InnoDB CPU per event | Waiting on disk per event | InnoDB's part of it | Gain if that part were free | Gain if it were halved | What +10% takes away |
 |---|---|---|---|---|---|---|---|---|
-| oltp_point_select | 12.6% | 66.6 µs | 5.8 µs | 0.0 µs | 9% | +10% | +5% | more than all of it |
-| sum100 | 24.0% | 105.9 µs | 20.0 µs | 0.0 µs | 19% | +23% | +10% | 48% of it |
-| range100 | 25.9% | 119.0 µs | 23.3 µs | 0.0 µs | 20% | +24% | +11% | 46% of it |
+| oltp_point_select | 14.2% | 66.6 µs | 6.5 µs | 0.0 µs | 10% | +11% | +5% | 93% of it |
+| sum100 | 25.9% | 105.9 µs | 21.6 µs | 0.0 µs | 20% | +26% | +11% | 45% of it |
+| range100 | 26.8% | 119.0 µs | 24.1 µs | 0.0 µs | 20% | +25% | +11% | 45% of it |
 
 ### sysbench throughput
 

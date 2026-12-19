@@ -173,6 +173,13 @@ a time. It has no hardware counters to count instructions instead. So:
   stalls to flush or compact has spent that time.
 - **Counts** (disk reads, their duration) are totals over the cell divided
   by its queries.
+- **An engine's part of a query's CPU** is not its share of a profile's
+  samples. Sampling adds kernel time of its own: at four threads 41% of a
+  point select's samples are in the kernel, and 26% of its CPU by the
+  clock. So the engine's share of the samples in user code is applied to
+  the user CPU the clock counted with nothing sampling, its share of the
+  kernel samples to the kernel CPU, and the two are added (`owned_us` in
+  `report.py`). A table that shows shares of samples says so.
 - Arms set side by side come from one run file. Rows from different files
   are never pooled, and two servers, each measured in its own run, are
   compared only to within a few percent.
