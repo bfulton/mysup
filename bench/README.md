@@ -107,6 +107,13 @@ index. Then, per workload: a warm-up run of the workload itself, and `--reps`
 measured runs of `--time` seconds. A workload that writes starts from the
 snapshot again, so each write test sees the table as loaded.
 
+**Answers.** Before an arm is measured, sysbench runs 300 events of each
+read workload at one thread from one seed with the server's statement log
+on. The logged statements are sent again through one client and what comes
+back is hashed, each statement's rows as a set. sysbench reads no answers
+itself. An arm that answers otherwise than another arm of the run stops the
+run; the same rows in another order are noted and allowed.
+
 **Passes.** The arms are gone round `--passes` times, one server running at
 a time. The host's speed drifts, and a pass apart is how the rows show it.
 

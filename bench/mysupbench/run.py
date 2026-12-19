@@ -30,6 +30,11 @@ from .server import (Flavor, Instance, ServerDied, drop_page_cache,
                      tree_bytes)
 
 LOAD_SEED = 20261126
+# The answers check: this many events of each read workload, one thread,
+# this seed.
+ANSWER_EVENTS = 300
+ANSWER_SEED = 11
+_NEXT = "--next-statement--"
 LOADER = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "lua",
     "seeded_prepare.lua"))
@@ -261,6 +266,9 @@ class Run:
                 with open(os.path.join(inst.dir, "load.json"), "w") as f:
                     json.dump(load, f, indent=1)
             self._same_rows(arm, load)
+            if engine != "blackhole":
+                info["answers"] = self._answers(inst, arm, cells)
+                self._same_answers(arm, info["answers"])
             info["variables"] = _variables(inst)
             if engine == "mysup":
                 info["mysup"] = dict(
@@ -303,6 +311,80 @@ class Run:
             if other != arm and mine and theirs and mine != theirs:
                 sys.exit(f"{arm} holds other rows than {other}: "
                          f"{mine} against {theirs}")
+
+    def _answers(self, inst, arm, cells):
+        """What the arm answers to sysbench's own statements. Per read
+        workload: a short run at one thread from a fixed seed, its
+        statements taken from the server's log and sent again through one
+        client. A statement's rows are compared as a set, since most of
+        them ask for no order; `in_order` is the same without sorting."""
+        out = {}
+        inst.sql("SET GLOBAL log_output='TABLE'")
+        for workload in dict.fromkeys(w for w, _t in cells):
+            w = plan.WORKLOADS[workload]
+            if w["writes"]:
+                continue
+            inst.sql("TRUNCATE mysql.general_log")
+            inst.sql("SET GLOBAL general_log=1")
+            cmd = sysbench.command(
+                inst, w["test"], plan.ARMS[arm]["engine"],
+                self.cond["rows"],
+                w["opts"] + ["--threads=1", "--time=0",
+                             f"--events={ANSWER_EVENTS}",
+                             f"--rand-seed={ANSWER_SEED}", "run"])
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            inst.sql("SET GLOBAL general_log=0")
+            if r.returncode:
+                sys.exit(f"{arm} {workload}: sysbench failed: "
+                         f"{r.stdout[-500:]}")
+            asked = sorted(
+                row[0] for row in inst.sql(
+                    "SELECT REPLACE(CONVERT(argument USING latin1), "
+                    "'\\n', ' ') FROM mysql.general_log "
+                    "WHERE command_type='Execute'")
+                if row[0].lstrip().upper().startswith("SELECT"))
+            text = inst.script(
+                "".join(f"{q};\nSELECT '{_NEXT}';\n" for q in asked),
+                db="sbtest")
+            parts = text.split(_NEXT + "\n")
+            if len(parts) != len(asked) + 1 or parts[-1]:
+                sys.exit(f"{arm} {workload}: {len(asked)} statements "
+                         f"sent, {len(parts) - 1} answered")
+            as_sets = "\0".join(
+                "\n".join(sorted(p.splitlines())) for p in parts)
+            out[workload] = {
+                "statements": len(asked),
+                "rows": sum(p.count("\n") for p in parts),
+                "asked": _sha("\n".join(asked)),
+                "answered": _sha(as_sets),
+                "in_order": _sha(text),
+            }
+        inst.sql("TRUNCATE mysql.general_log")
+        return out
+
+    def _same_answers(self, arm, mine):
+        """Every arm of a run answers the benchmark's statements alike,
+        or the run stops: a faster wrong answer is not a result."""
+        for other, info in self.doc["arms"].items():
+            theirs = info.get("answers")
+            if other == arm or not theirs:
+                continue
+            for workload, a in mine.items():
+                b = theirs.get(workload)
+                if not b:
+                    continue
+                if a["asked"] != b["asked"]:
+                    sys.exit(f"{workload}: sysbench sent {arm} other "
+                             f"statements than {other}")
+                if a["answered"] != b["answered"]:
+                    sys.exit(f"{workload}: {arm} answers otherwise than "
+                             f"{other}: {a} against {b}")
+                if a["in_order"] != b["in_order"]:
+                    log(f"{workload}: {arm} and {other} answer with the "
+                        "same rows in another order")
+        log(f"{arm}: answers to " + ", ".join(
+            f"{v['statements']} of {k} ({v['rows']} rows)"
+            for k, v in mine.items()))
 
     def _cell(self, inst, arm, workload, threads):
         self.warm.add(workload)
@@ -447,6 +529,10 @@ def _fingerprint(inst, engine):
         return None
     return inst.sql("SELECT COUNT(*), SUM(id), SUM(k), SUM(CRC32(c)), "
                     "SUM(CRC32(pad)) FROM sbtest1", db="sbtest")[0]
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("latin1", "replace")).hexdigest()[:16]
 
 
 def _loader():

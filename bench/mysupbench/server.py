@@ -321,6 +321,17 @@ class Instance:
             raise RuntimeError(f"{self.name}: {query!r} failed: {r.stderr}")
         return [line.split("\t") for line in r.stdout.splitlines()]
 
+    def script(self, text, db=None):
+        """Send many statements through one client; what it printed."""
+        r = subprocess.run(self._client(db), input=text,
+                           capture_output=True, text=True,
+                           env=self.flavor.env())
+        if r.returncode != 0:
+            self.check()
+            raise RuntimeError(f"{self.name}: a script failed: "
+                               f"{r.stderr[-500:]}")
+        return r.stdout
+
     def sql_text(self, query, db=None):
         cmd = self._client(db)
         cmd.remove("-N")

@@ -279,5 +279,42 @@ class Quartiles(unittest.TestCase):
         self.assertGreater(report.quartiles(quiet + slow)[1], 100.8)
 
 
+class SameTableSameAnswers(unittest.TestCase):
+    """The two checks that stop a run whose arms are not comparable."""
+
+    class Stub:
+        def __init__(self, arms):
+            self.doc = {"arms": arms}
+
+    ANSWER = {"statements": 3, "rows": 3, "asked": "a", "answered": "b",
+              "in_order": "c"}
+
+    def test_arms_with_the_same_rows_pass(self):
+        from mysupbench.run import Run
+        stub = self.Stub({"innodb": {"load": {"fingerprint": ["1", "2"]}}})
+        Run._same_rows(stub, "mysup", {"fingerprint": ["1", "2"]})
+
+    def test_arms_with_other_rows_stop_the_run(self):
+        from mysupbench.run import Run
+        stub = self.Stub({"innodb": {"load": {"fingerprint": ["1", "2"]}}})
+        with self.assertRaises(SystemExit):
+            Run._same_rows(stub, "mysup", {"fingerprint": ["1", "3"]})
+
+    def test_another_answer_stops_the_run(self):
+        from mysupbench.run import Run
+        stub = self.Stub({"innodb": {"answers": {"w": self.ANSWER}}})
+        Run._same_answers(stub, "mysup", {"w": dict(self.ANSWER)})
+        with self.assertRaises(SystemExit):
+            Run._same_answers(stub, "mysup",
+                              {"w": dict(self.ANSWER, answered="x")})
+
+    def test_other_statements_stop_the_run(self):
+        from mysupbench.run import Run
+        stub = self.Stub({"innodb": {"answers": {"w": self.ANSWER}}})
+        with self.assertRaises(SystemExit):
+            Run._same_answers(stub, "mysup",
+                              {"w": dict(self.ANSWER, asked="x")})
+
+
 if __name__ == "__main__":
     unittest.main()
