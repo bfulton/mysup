@@ -209,12 +209,15 @@ MICRO = [("oltp_point_select", "Point select by primary key"),
 
 
 def cpu_table(cells, cond):
-    arms = [a for a in ("blackhole", "innodb", "myrocks", "myrocks-default")
+    arms = [a for a in ("blackhole", "innodb", "mysup", "myrocks",
+                        "myrocks-default")
             if (cond, a, "oltp_point_select", 1) in cells]
     head = ["Query"] + [plan.ARMS[a]["title"] for a in arms]
     extra = "blackhole" in arms and "innodb" in arms
     if extra:
         head += ["InnoDB over BLACKHOLE", "MyRocks ÷ InnoDB"]
+    if "mysup" in arms and "innodb" in arms:
+        head += ["MySup ÷ InnoDB"]
     rows = []
     for w, title in MICRO:
         cs = {a: cells.get((cond, a, w, 1)) for a in arms}
@@ -227,6 +230,8 @@ def cpu_table(cells, cond):
             row.append(f"{(i - b) / i:.0%}")
             row.append(f"{cs['myrocks'].cpu / i:.2f}×"
                        if "myrocks" in cs else "")
+        if "mysup" in cs and "innodb" in cs:
+            row.append(f"{cs['mysup'].cpu / cs['innodb'].cpu:.2f}×")
         rows.append(row)
     return table(head, rows)
 
@@ -238,7 +243,8 @@ def split_table(cells, cond, threads=1, workloads=None):
     workloads = workloads or MICRO
     rows = []
     for w, title in workloads:
-        for a in ("blackhole", "innodb", "myrocks", "myrocks-default"):
+        for a in ("blackhole", "innodb", "mysup", "myrocks",
+                  "myrocks-default"):
             c = cells.get((cond, a, w, threads))
             if not c or not c.n:
                 continue
@@ -286,6 +292,9 @@ def write_table(cells, cond):
 OWNERS = [("rocksdb_core", "RocksDB core"),
           ("rocksdb_txn", "RocksDB transaction utilities"),
           ("myrocks", "MyRocks"),
+          ("supdb", "supdb"),
+          ("mysup_core", "MySup's core"),
+          ("mysup_plugin", "MySup's plugin"),
           ("innodb", "InnoDB")]
 
 
@@ -411,22 +420,35 @@ def entry_table(profiles, cond):
 
 
 def throughput_table(cells, cond):
+    """The goal's table: every test, the rival's throughput, and beside it
+    each candidate measured with it and that candidate's ratio to the
+    rival's."""
+    rival = plan.BASELINE_ARMS[0]
+    others = [a for a in plan.CANDIDATE_ARMS
+              if any(c == cond and x == a for (c, x, _w, _t) in cells)]
     keys = sorted({(w, t) for (c, a, w, t) in cells if c == cond
                    and a in plan.BASELINE_ARMS},
                   key=lambda k: (list(plan.WORKLOADS).index(k[0]), k[1]))
     rows = []
     for w, t in keys:
         row = [w, t]
-        for a in plan.BASELINE_ARMS:
+        base = cells.get((cond, rival, w, t))
+        for a in list(plan.BASELINE_ARMS) + others:
             c = cells.get((cond, a, w, t))
             if c and c.n:
                 row.append(f"{c.rate:.0f} ({c.tps[1]:.0f})")
             else:
                 row.append("server died" if c and c.failed else "")
+            if a in others:
+                row.append(f"{c.rate / base.rate - 1:+.0%}"
+                           if c and c.n and base and base.n else "")
         rows.append(row)
-    return table(["Test", "Threads"] +
-                 [plan.ARMS[a]["title"] + " tps" for a in plan.BASELINE_ARMS],
-                 rows)
+    head = ["Test", "Threads"]
+    for a in list(plan.BASELINE_ARMS) + others:
+        head.append(plan.ARMS[a]["title"] + " tps")
+        if a in others:
+            head.append(f"against {plan.ARMS[rival]['title']}")
+    return table(head, rows)
 
 
 def detail_table(cells, cond):
@@ -589,13 +611,13 @@ def main_report(args):
                        "request is still open while its thread is on the "
                        "CPU sending and collecting it.\n")
             out.append(t + "\n")
-        for arm in ("innodb", "myrocks", "myrocks-default"):
+        for arm in ("innodb", "mysup", "myrocks", "myrocks-default"):
             t = profile_table(profiles, cond, arm)
             if t:
                 out.append(f"### Share of server CPU by owner, "
                            f"{plan.ARMS[arm]['title']}\n")
                 out.append(t + "\n")
-        for arm in ("innodb", "myrocks"):
+        for arm in ("innodb", "mysup", "myrocks"):
             extra = {k: v for k, v in profiles.items()
                      if k[2] not in dict(MICRO)}
             pt = profile_table_any(extra, cond, arm)
@@ -631,7 +653,7 @@ def main_report(args):
                            "on a CPU for.\n")
                 out.append(t + "\n")
             pn = profiles_of(docs, n)
-            for arm in ("innodb", "myrocks"):
+            for arm in ("innodb", "mysup", "myrocks"):
                 pt = profile_table_any(pn, cond, arm)
                 if pt:
                     out.append(f"### Share of server CPU by owner, "

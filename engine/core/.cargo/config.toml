@@ -1,0 +1,5 @@
+# Frame pointers, as the server's own build keeps them. `perf record -g`
+# walks them; without them a stack that is in supdb when it is sampled
+# stops there, and the sample is counted as the server's.
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]

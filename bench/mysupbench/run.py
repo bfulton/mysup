@@ -1,8 +1,9 @@
 """Load an arm, then measure it: the order of operations.
 
 Load (`prepare`):
-    a fresh data directory; sysbench's own prepare, one thread, fixed
-    seed, so every arm holds the same rows; the engine's deferred work
+    a fresh data directory; sysbench's own prepare with the seed applied
+    (lua/seeded_prepare.lua says why stock prepare ignores it), one
+    thread, so every arm holds the same rows; the engine's deferred work
     brought to rest (RocksDB flushed and compacted to one level, InnoDB
     shut down slowly); statistics analysed; the stopped data directory
     kept as the arm's snapshot.
@@ -16,6 +17,7 @@ Measure (`measure`):
 """
 
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -28,6 +30,9 @@ from .server import (Flavor, Instance, ServerDied, drop_page_cache,
                      tree_bytes)
 
 LOAD_SEED = 20261126
+LOADER = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "lua",
+    "seeded_prepare.lua"))
 
 
 def log(msg):
@@ -148,7 +153,9 @@ class Run:
             with open(marker) as f:
                 load = json.load(f)
             if load.get("cnf") == inst.cnf_text() and \
-                    load.get("rows") == self.cond["rows"]:
+                    load.get("rows") == self.cond["rows"] and \
+                    load.get("loader") == _loader() and \
+                    load.get("plugin") == _plugin_of(arm):
                 log(f"{arm}: loaded already")
                 return inst, load
         engine = plan.ARMS[arm]["engine"]
@@ -161,8 +168,9 @@ class Run:
             pid = inst.pid
             c0 = probes.proc_cpu_ns(pid)
             cmd = sysbench.command(
-                inst, "oltp_read_write", engine, rows,
-                ["--threads=1", f"--rand-seed={LOAD_SEED}", "prepare"])
+                inst, LOADER, engine, rows,
+                ["--threads=1", f"--rand-seed={LOAD_SEED}"]
+                + plan.ARMS[arm].get("prepare", []) + ["prepare"])
             _out, _client, wall = sysbench.run(cmd)
             t0 = time.monotonic()
             if engine == "rocksdb":
@@ -178,6 +186,9 @@ class Run:
                 "count": int(inst.sql("SELECT COUNT(*) FROM sbtest1",
                                       db="sbtest")[0][0])
                 if engine != "blackhole" else 0,
+                "fingerprint": _fingerprint(inst, engine),
+                "plugin": _plugin_of(arm),
+                "loader": _loader(),
             }
             if engine == "rocksdb":
                 load["sst"] = [
@@ -244,7 +255,16 @@ class Run:
         self.floors(f"pass {pass_no} before {arm}")
         self._start(inst, arm, restore=True)
         try:
+            if "fingerprint" not in load:
+                # A table loaded before rows were fingerprinted.
+                load["fingerprint"] = _fingerprint(inst, engine)
+                with open(os.path.join(inst.dir, "load.json"), "w") as f:
+                    json.dump(load, f, indent=1)
+            self._same_rows(arm, load)
             info["variables"] = _variables(inst)
+            if engine == "mysup":
+                info["mysup"] = dict(
+                    inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
             info["explain"] = {
                 k: inst.sql_text("EXPLAIN " + q, db="sbtest")
                 for k, q in plan.EXPLAINS.items()}
@@ -273,6 +293,16 @@ class Run:
             raise
         inst.stop()
         inst.cgroup.destroy()
+
+    def _same_rows(self, arm, load):
+        """Every arm of a run holds the same rows, or the run stops: an
+        engine that reads a different table is not being compared."""
+        mine = load.get("fingerprint")
+        for other, info in self.doc["arms"].items():
+            theirs = info["load"].get("fingerprint")
+            if other != arm and mine and theirs and mine != theirs:
+                sys.exit(f"{arm} holds other rows than {other}: "
+                         f"{mine} against {theirs}")
 
     def _cell(self, inst, arm, workload, threads):
         self.warm.add(workload)
@@ -403,9 +433,37 @@ def _sizes(datadir, engine):
     elif engine == "innodb":
         table = tree_bytes(datadir, lambda p: p.startswith("sbtest")
                            and p.endswith(".ibd"))
+    elif engine == "mysup":
+        table = tree_bytes(datadir, lambda p: p.startswith("sbtest")
+                           and ".supdb/" in p)
     else:
         table = 0
     return {"table": table, "datadir": tree_bytes(datadir)}
+
+
+def _fingerprint(inst, engine):
+    """What the table holds, as numbers any engine can be asked for."""
+    if engine == "blackhole":
+        return None
+    return inst.sql("SELECT COUNT(*), SUM(id), SUM(k), SUM(CRC32(c)), "
+                    "SUM(CRC32(pad)) FROM sbtest1", db="sbtest")[0]
+
+
+def _loader():
+    """What wrote the rows: a table loaded by another script or from
+    another seed is loaded again."""
+    with open(LOADER, "rb") as f:
+        return f"{hashlib.sha256(f.read()).hexdigest()[:16]} seed {LOAD_SEED}"
+
+
+def _plugin_of(arm):
+    """The build of an engine that is not the server's own, so that a
+    table loaded by another build is loaded again."""
+    if plan.ARMS[arm]["engine"] != "mysup":
+        return None
+    path = os.path.join(plan.ENGINE_BUILD, "ha_mysup.so")
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
 
 
 def main_run(args):

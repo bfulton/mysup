@@ -28,3 +28,10 @@ MARIADB_ADD_PLUGIN(mysup ha_mysup.cc
   AUTHOR "The MySup authors"
   DESCRIPTION "A storage engine built on supdb"
   LINK_LIBRARIES ${MYSUP_CORE} gcc_s util rt pthread m dl c)
+
+# Frame pointers, as the server's own build keeps them (its debug
+# information names -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer):
+# `perf record -g` walks them, and a stack that passes through a handler
+# call built without them stops there.
+target_compile_options(mysup PRIVATE
+  -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer)

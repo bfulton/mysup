@@ -18,6 +18,9 @@ server gives them. The owners:
                   utilities: a layer keeps these
     myrocks       the storage engine written against RocksDB
     innodb        InnoDB, where the server's debug symbols are installed
+    supdb         supdb, inside MySup's plugin
+    mysup_core    MySup's Rust half around supdb
+    mysup_plugin  MySup's C++ half: the handler
     server        everything else: parser, optimizer, protocol, executor
 
 Frames are recognised by C++ namespace in the plugin, which exports its
@@ -61,6 +64,14 @@ _NS = re.compile(r"\b(myrocks|rocksdb)::")
 # share reads as zero and its samples sit under `server`.
 _INNODB_ENTRY = re.compile(r"(?:ha_innobase::|ha_innopart::|innobase_|innodb_)")
 
+# MySup's plugin holds three owners. A Rust symbol names its own path
+# first and what it is generic over after, so the first of these names in
+# a symbol is whose function it is: supdb's scan given the core's closure
+# is supdb's.
+_MYSUP = re.compile(r"\b(supdb|mysup_core|ha_mysup)\b")
+_MYSUP_OWNER = {"supdb": "supdb", "mysup_core": "mysup_core",
+                "ha_mysup": "mysup_plugin"}
+
 _FRAME = re.compile(r"^\s*([0-9a-f]+) (.*) \(([^()]*)\)$")
 
 # Threads an engine starts for itself, by the name the kernel shows for
@@ -94,9 +105,18 @@ def record(pid, seconds, path, hz=1999):
 
 def script(path):
     # `-F dso,sym` alone prints blank lines; ip must be among the fields.
-    return subprocess.run(
+    # perf 6.8 leaves Rust's names as the linker has them
+    # (_RNvMs2B_NtCs..._5supdb2dbNtB6_6Reader5count); binutils reads them.
+    perf = subprocess.Popen(
         [perf_binary(), "script", "-i", path, "-F", "comm,ip,sym,dso"],
-        check=True, capture_output=True, text=True, errors="replace").stdout
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    filt = subprocess.run(["c++filt"], stdin=perf.stdout,
+                          capture_output=True, text=True, errors="replace")
+    perf.stdout.close()
+    if perf.wait() or filt.returncode:
+        raise RuntimeError(f"perf script | c++filt failed on {path}: "
+                           f"{filt.stderr[-500:]}")
+    return filt.stdout
 
 
 def samples(text):
@@ -135,6 +155,12 @@ def owner_of(symbol, dso):
         if m.group(1) == "myrocks":
             return "myrocks"
         return "rocksdb_txn" if _TXN.search(symbol) else "rocksdb_core"
+    if dso.endswith("ha_mysup.so"):
+        # The boundary's own functions are the core's, by their C names.
+        if symbol.startswith("mysup_"):
+            return "mysup_core"
+        m = _MYSUP.search(symbol)
+        return _MYSUP_OWNER[m.group(1)] if m else None
     if _INNODB_ENTRY.match(symbol) and dso.endswith(("mariadbd", "mysqld")):
         return "innodb"
     return None

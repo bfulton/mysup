@@ -6,8 +6,15 @@ here is a change to the benchmark and belongs in the same commit as the
 rows it produces.
 """
 
+import os
+
 MIB = 1 << 20
 GIB = 1 << 30
+
+# Where engine/build.sh leaves ha_mysup.so.
+ENGINE_BUILD = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "engine",
+    "build"))
 
 # -- conditions ----------------------------------------------------------
 #
@@ -122,6 +129,22 @@ ARMS = {
             ("rocksdb_flush_log_at_trx_commit", 1),
         ],
     },
+    # MySup, from engine/. It has no cache of its own to size: supdb maps
+    # its files and reads the memory it may use from the server's cgroup.
+    # sysbench is told to send each row's id, since the engine does not
+    # number rows itself yet; the rows are the same ones.
+    "mysup": {
+        "engine": "mysup",
+        "title": "MySup",
+        "settings": INNODB_IDLE + [
+            # In place of the server's own plugin directory: the last
+            # setting of a name wins.
+            ("plugin_dir", "{mysup}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+        ],
+        "prepare": ["--auto_inc=off"],
+    },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {
         "engine": "blackhole",
@@ -134,6 +157,11 @@ ARMS = {
 # test by test as a ratio to theirs, taken in the same run. InnoDB alone
 # since 2026-11-27; MyRocks was a second rival before that.
 BASELINE_ARMS = ("innodb",)
+
+# What is being tried against the goal. The goal's table shows these
+# beside the rival; the other arms are for reference and have tables of
+# their own.
+CANDIDATE_ARMS = ("mysup",)
 
 
 # Where MySQL names a thing differently, or ships it differently. MariaDB
@@ -154,7 +182,8 @@ def arm_settings(arm, cache, kind="mariadb"):
             if (k, v) in MYSQL_DROPS:
                 continue
             k = MYSQL_RENAMES.get(k, k)
-        out.append((k, cache if v == "{cache}" else v))
+        v = {"{cache}": cache, "{mysup}": ENGINE_BUILD}.get(v, v)
+        out.append((k, v))
     return out
 
 

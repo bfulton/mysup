@@ -94,6 +94,40 @@ class Attribution(unittest.TestCase):
                   ("ha_commit_trans(THD*, bool)", SERVER), ROOT))
         self.assertEqual(got, {"innodb": 2})
 
+    def test_mysup_s_three_owners_are_told_apart(self):
+        so = "/home/user/mysup/engine/build/ha_mysup.so"
+        got = self.owners(
+            # supdb's scan, generic over the core's closure: supdb's.
+            stack(("<supdb::db::Reader>::scan::<<mysup_core::Reader>::turn"
+                   "::{closure#0}>", so),
+                  ("<mysup_core::Reader>::turn", so),
+                  ("mysup_next", so),
+                  ("(anonymous namespace)::ha_mysup::next_entry("
+                   "unsigned char*)", so),
+                  ("handler::ha_index_next(unsigned char*)", SERVER), ROOT),
+            # A copy made by the core for the plugin, in libc.
+            stack(("__memmove_avx512_unaligned_erms", LIBC),
+                  ("mysup_core::Reader::get", so),
+                  ("mysup_get", so),
+                  ("(anonymous namespace)::ha_mysup::rnd_pos(unsigned char*, "
+                   "unsigned char*)", so), ROOT),
+            # The handler's own work.
+            stack(("(anonymous namespace)::ha_mysup::index_read_map("
+                   "unsigned char*, unsigned char const*, unsigned long, "
+                   "ha_rkey_function)", so),
+                  ("handler::ha_index_read_map(unsigned char*)", SERVER),
+                  ROOT),
+            # The standard library under supdb is supdb's.
+            stack(("core::slice::memchr::memchr_aligned", so),
+                  ("supdb::blob::Blob::read_all", so),
+                  ("mysup_get", so), ROOT),
+            # The boundary itself is the core's.
+            stack(("mysup_next", so),
+                  ("(anonymous namespace)::ha_mysup::next_entry("
+                   "unsigned char*)", so), ROOT))
+        self.assertEqual(got, {"supdb": 2, "mysup_core": 2,
+                               "mysup_plugin": 1})
+
     def test_no_engine_frame_is_the_server(self):
         text = stack(("entry_SYSCALL_64", "[kernel.kallsyms]"),
                      ("__send", LIBC),
@@ -162,6 +196,25 @@ class Plan(unittest.TestCase):
             for arm, lib in cond["malloc"].items():
                 self.assertIn(arm, plan.ARMS)
                 self.assertTrue(lib.startswith("lib"))
+
+    def test_rust_names_as_binutils_prints_them_have_owners(self):
+        so = "/home/user/mysup/engine/build/ha_mysup.so"
+        self.assertEqual(profile.owner_of(
+            "<supdb[b62426833290498e]::blob::Blob<supdb[b62426833290498e]"
+            "::bytes::MmapBytes>>::read_all_fixed_hashed::<<mysup_core"
+            "[bf2d7aaca3c755dd]::Reader>::get::{closure#0}>", so), "supdb")
+        self.assertEqual(profile.owner_of(
+            "<mysup_core[bf2d7aaca3c755dd]::Reader>::turn", so),
+            "mysup_core")
+        # A name perf could not read says nothing; the frame outside it
+        # decides.
+        self.assertIsNone(profile.owner_of(
+            "_RNvMs2B_NtCsfDx4oozTwLO_5supdb2dbNtB6_6Reader5count", so))
+
+    def test_mysup_is_pointed_at_its_build(self):
+        s = dict(plan.arm_settings("mysup", 123))
+        self.assertEqual(s["plugin_dir"], plan.ENGINE_BUILD)
+        self.assertTrue(s["plugin_dir"].endswith("engine/build"))
 
     def test_baselines_are_arms(self):
         for arm in plan.BASELINE_ARMS:

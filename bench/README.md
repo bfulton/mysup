@@ -26,6 +26,10 @@ python3 -m mysupbench run --condition limit --arms innodb --suite write --passes
 python3 -m mysupbench report --server mariadb-10.11.14 > ../docs/tables/mariadb-10.11.14.md
 ```
 
+The arm `mysup` is the engine under [`engine/`](../engine/), loaded from
+`engine/build`: build it first with `sh engine/build.sh`. A table loaded by
+another build of it is loaded again.
+
 The goal is against InnoDB, and `BASELINE_ARMS` in `plan.py` says so. The
 arms `myrocks` and `myrocks-default` remain from when MyRocks was a second
 rival, and the rows under `runs/` were taken with them beside InnoDB. Add
@@ -81,7 +85,12 @@ where perf looks, `/usr/lib/debug/.build-id/`:
 ## What a run does
 
 **Load, once per arm and condition.** A fresh data directory. sysbench's own
-`prepare` with one thread and a fixed seed, so every arm holds the same rows.
+`prepare` with one thread, run through
+[`lua/seeded_prepare.lua`](lua/seeded_prepare.lua), which applies the seed
+that stock `prepare` ignores. Every arm then holds the same rows, and a run
+stops if a sum over the rows of two of its arms differs. The rows under
+`runs/` dated before 2026-12-19 were loaded by stock `prepare`: each arm
+held its own draw of the same distribution.
 Then the engine's deferred work is brought to rest: RocksDB's memtable is
 flushed and the column family compacted into one level, InnoDB is shut down
 with `innodb_fast_shutdown=0`. `ANALYZE TABLE`. The stopped data directory is
@@ -171,6 +180,17 @@ Beyond those in the brief:
 - sysbench's `select_random_points` and `select_random_ranges` refuse more
   than one table, so every test here runs on one table, 16M rows under the
   limit where the brief had four of 4M.
+- sysbench 1.0.20 applies `--rand-seed` on `run` only. On `prepare` its
+  worker seeds itself from the C library's generator, which Ubuntu's LuaJIT
+  has seeded from a value that changes with every process, so two loads
+  from one seed hold different rows. On `run` the seed holds: one thread
+  sends the same statements each time, and at four threads each connection
+  sends one of the same four streams.
+- perf 6.8 prints Rust's symbols as the linker has them. `profile.py` passes
+  its text through `c++filt`, which reads them.
+- A stack is walked by frame pointers. The server is built with them; Rust
+  and CMake's own flags leave them out, and a sample taken below such code
+  stops there. `engine/` builds both halves of MySup with them.
 - `/usr/bin/perf` on Ubuntu is a wrapper that refuses a kernel its package
   does not match. The binary under `/usr/lib/linux-tools/` runs anyway.
 - In this VM `cpu-clock` samples taken with interrupts off land where they
