@@ -13,7 +13,10 @@ that is kept, the brief's tables are taken again, and the goal is fixed as a
 rule the harness can test. supdb has been measured alone on sysbench's
 rows: in memory its calls cost a fifth to a twelfth of InnoDB's own code,
 and under the memory limit it is level on rows by id, ahead on the
-secondary index and behind on ranges. Next: the server, and M1.
+secondary index and behind on ranges. The server is MariaDB 12.3.4 for now,
+and the engine's skeleton builds outside its source tree and loads: a table
+is created, scanned and dropped, and holds no rows yet. Next: M1, the read
+path.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.
@@ -25,6 +28,7 @@ rows and its arms in the harness stay as a reference.
 | [`docs/supdb-rows.md`](docs/supdb-rows.md) | supdb alone on sysbench's rows, against InnoDB's own code |
 | [`docs/tables/`](docs/tables/) | every table, drawn from the rows |
 | [`docs/servers.md`](docs/servers.md) | MySQL or MariaDB: what was read, with sources |
+| [`engine/`](engine/) | the engine: a C++ plugin for the server and a Rust core on supdb |
 | [`bench/`](bench/) | the harness, its rows under `bench/runs/`, and how a row becomes a number |
 | [`bench/supdbrows/`](bench/supdbrows/) | the program that measures supdb with no MySQL |
 

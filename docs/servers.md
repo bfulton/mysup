@@ -8,6 +8,8 @@ MyRocks stopped being a rival on 2026-11-27, so who ships it no longer
 bears on the choice. That table stays for the record. What still bears on
 it is the second half: how an engine is built for each server.
 
+The choice was made on 2026-12-19: MariaDB 12.3.4, for now.
+
 Everything below was read from the pages listed on 2026-11-26 by a research
 pass. Lines marked **checked here** were also seen on this host. The rest was
 not checked a second time.
@@ -66,6 +68,14 @@ The newest stable release is the rolling 13.1.
   repository.
 - **Checked here:** Ubuntu's `libmariadbd-dev` 10.11.14 has no
   `server/private/handler.h`.
+- **Checked here, 2026-12-19:** MariaDB's `libmariadb-dev` 12.3.4 for
+  Ubuntu 24.04 holds `server/private/handler.h`, the CMake package and
+  `libmysqlservices.a`, and can be used from wherever it is unpacked. A
+  storage engine built against it with `find_package(mariadb-plugin)` and
+  `MARIADB_ADD_PLUGIN(... STORAGE_ENGINE MODULE_ONLY ...)`, with no server
+  source, loads into the 12.3.4 server and serves a table
+  ([`engine/`](../engine/)). The package's own CMake file warns once about
+  a `while()` it writes; nothing follows from it.
 
 **MySQL 8.0, 8.4:** no supported route was found. The documentation
 describes only a plugin directory inside the source tree. The installed

@@ -437,8 +437,12 @@ that only appends does not pay that.
 
 ## Open decisions, with what M0 adds
 
-**Server.** Open again. I recommended MariaDB first because Oracle's MySQL
-ships no MyRocks, and that reason went with MyRocks.
+**Server.** Decided on 2026-12-19: MariaDB 12.3.4, for now, as the most
+convenient. The build route below has been tried since and works:
+[`engine/`](../engine/) builds outside the server's source tree and loads.
+What follows is how the choice stood when this was written. It was open
+again: I had recommended MariaDB first because Oracle's MySQL ships no
+MyRocks, and that reason went with MyRocks.
 
 - For MariaDB 12.3, from 12.3.4: a storage engine builds against the
   installed development package, with no server source tree, and the

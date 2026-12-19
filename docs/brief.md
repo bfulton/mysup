@@ -9,6 +9,10 @@ Date: 2026-11-26. Status: proposal, nothing built.
 > MyRocks bullets under "Decided", the engines in the benchmark plan, and
 > "both rivals" in M1. The rest stands as written. M0's results are in
 > [`baselines.md`](baselines.md).
+>
+> **Amended 2026-12-19 (Bright):** the server is MariaDB, 12.3.4, for now:
+> whichever is most convenient. That settles the second open decision
+> until there is a reason to look again.
 
 ## What it is
 

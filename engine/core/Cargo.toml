@@ -1,0 +1,24 @@
+[package]
+name = "mysup-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "MySup's side of the line: supdb, and everything that needs no MySQL header"
+
+# Linked into the engine's plugin, a C++ shared object the server loads.
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+# The commit of supdb the engine is built on. bench/supdbrows measures
+# the same one.
+supdb = { git = "https://github.com/bfulton/supdb", rev = "bbe924ffb6bca4faad9d91171db55bc74babf6c4" }
+
+# supdb's own release profile. Panics unwind, so that the boundary can
+# catch one and answer an error instead of taking the server down.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1
+panic = "unwind"
