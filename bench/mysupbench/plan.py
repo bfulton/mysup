@@ -166,6 +166,31 @@ ARMS = {
         # read under that limit until its files stop changing.
         "rest_under_limit": True,
     },
+    # MySup with one of supdb's options moved off its default, to price
+    # the option beside the default. The tables hold the same rows.
+    "mysup-prefetch": {
+        "engine": "mysup",
+        "title": "MySup, a range's bytes asked for ahead",
+        "settings": INNODB_IDLE + [
+            ("plugin_dir", "{mysup}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+            ("mysup_read_advice", "prefetch"),
+        ],
+        "prepare": ["--auto_inc=off"],
+        "rest_under_limit": True,
+    },
+    "mysup-always": {
+        "engine": "mysup",
+        "title": "MySup, the compact form always read",
+        "settings": INNODB_IDLE + [
+            ("plugin_dir", "{mysup}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+            ("mysup_zpages", "always"),
+        ],
+        "prepare": ["--auto_inc=off"],
+    },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {
         "engine": "blackhole",
@@ -182,7 +207,7 @@ BASELINE_ARMS = ("innodb",)
 # What is being tried against the goal. The goal's table shows these
 # beside the rival; the other arms are for reference and have tables of
 # their own.
-CANDIDATE_ARMS = ("mysup",)
+CANDIDATE_ARMS = ("mysup", "mysup-always", "mysup-prefetch", "innodb-nodive")
 
 
 # Where MySQL names a thing differently, or ships it differently. MariaDB

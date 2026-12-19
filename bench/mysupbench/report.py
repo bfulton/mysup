@@ -341,7 +341,8 @@ def parts_table(cells, profiles, cond, threads=1):
             kern = sum(p["kernel"].values())
             engine_k = (k_us * sum(v for o, v in p["kernel"].items()
                                    if o != "server") / kern) if kern else 0
-            store = owned_us(p, c, ["supdb"]) if a == "mysup" else None
+            store = (owned_us(p, c, ["supdb"])
+                     if plan.ARMS[a]["engine"] == "mysup" else None)
             rows.append([
                 w, plan.ARMS[a]["title"], us(c.cpu_us_total), us(engine),
                 us(store) if store is not None else "",
