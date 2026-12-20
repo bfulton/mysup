@@ -155,6 +155,21 @@ class Attribution(unittest.TestCase):
                          {"innodb": 2, "rocksdb_core": 1})
         self.assertEqual(got["by_thread"]["one_connection"], 1)
 
+    def test_a_thread_that_works_by_the_clock_is_counted_apart_too(self):
+        plugin = "/opt/mysup/ha_mysup.so"
+        tick = "<supdb[b6]::db::Maint>::z_tick"
+        text = ("supdb-maint \n\t1 xas_load ([kernel.kallsyms])\n\t2 "
+                + tick + " (" + plugin + ")\n\n"
+                "supdb-maint \n\t1 " + tick + " (" + plugin + ")\n\n"
+                # Another of supdb's threads: its own, and by the work.
+                "supdb-zbuild \n\t1 memcpy (" + LIBC + ")\n\n"
+                "one_connection \n\t1 mysup_get (" + plugin + ")\n")
+        got = profile.attribute(text)
+        self.assertEqual(got["owners"], {"supdb": 3, "mysup_core": 1})
+        self.assertEqual(got["own_threads"], {"supdb": 3})
+        self.assertEqual(got["by_clock"],
+                         {"owners": {"supdb": 2}, "kernel": {"supdb": 1}})
+
     def test_a_query_thread_decides_nothing(self):
         self.assertIsNone(profile.thread_owner("one_connection"))
         self.assertIsNone(profile.thread_owner("mariadbd"))
@@ -404,6 +419,95 @@ class Controller(unittest.TestCase):
     def test_no_table_without_supdb_s_gauges(self):
         doc = {"condition": "mem", "_file": "f.json", "rows": []}
         self.assertIsNone(report.controller_table([doc], "mem"))
+
+
+class WhoseCpu(unittest.TestCase):
+    """A query's CPU shared out by a profile's samples, with what a
+    thread working by the clock took in the cell set apart first."""
+
+    class Cell:
+        # 10,000 queries a second, each 100 µs of server CPU, 40 µs of
+        # it in the kernel.
+        queries, seconds = 200000, 20.0
+        cpu_us_total, sys_share = 100.0, 0.4
+        thread_cpu_s = {}
+
+    class Ticking(Cell):
+        # The same, 4 of its 20 CPU seconds the maintenance thread's:
+        # 20 µs a query. A thread of supdb's that works by the job is
+        # shared out with the rest.
+        thread_cpu_s = {"supdb-maint": 4.0, "supdb-zbuild": 9.0}
+
+    @staticmethod
+    def profile(clock=None):
+        # The query threads' samples are 20,000, half in the kernel, a
+        # quarter of each kind the engine's.
+        p = {"samples": 20000, "hz": 1000, "seconds": 20,
+             "owners": {"server": 15000, "supdb": 5000},
+             "kernel": {"server": 7500, "supdb": 2500}}
+        if clock:
+            n, k = clock
+            p["samples"] += n
+            p["owners"]["supdb"] += n
+            p["kernel"]["supdb"] += k
+            p["by_clock"] = {"owners": {"supdb": n}, "kernel": {"supdb": k}}
+        return p
+
+    def test_each_kind_of_sample_is_scaled_by_its_own_clock(self):
+        got = report.owned_us(self.profile(), self.Cell)
+        self.assertAlmostEqual(got, 60 * 0.25 + 40 * 0.25)
+        self.assertAlmostEqual(
+            report.owned_us(self.profile(), self.Cell, kernel=True), 10.0)
+        self.assertEqual(report.by_clock_us(self.profile(), self.Cell), 0.0)
+
+    def test_a_thread_by_the_clock_costs_what_the_cell_measured(self):
+        # However many samples the profile took of it: here twice what
+        # the cell's 4 seconds would give, three quarters in the kernel.
+        p = self.profile(clock=(8000, 6000))
+        self.assertAlmostEqual(report.by_clock_us(p, self.Ticking), 20.0)
+        self.assertAlmostEqual(
+            report.by_clock_us(p, self.Ticking, kernel=True), 15.0)
+        # What is left of each clock is shared out by the query
+        # threads' samples: a quarter of 55 µs of user time and of 25 µs
+        # of kernel time, and the thread's 20 µs on top.
+        self.assertAlmostEqual(report.owned_us(p, self.Ticking),
+                               55 * 0.25 + 25 * 0.25 + 20.0)
+        self.assertAlmostEqual(
+            report.owned_us(p, self.Ticking, kernel=True), 25 * 0.25 + 15.0)
+        # And the server keeps the rest: nothing is lost or made.
+        self.assertAlmostEqual(
+            report.owned_us(p, self.Ticking)
+            + report.owned_us(p, self.Ticking, ["server"]), 100.0)
+
+    def test_a_thread_busy_in_the_profile_and_idle_in_the_cell(self):
+        # The profile caught the thread at work; the cell it is laid
+        # beside ran before the thread had any. Its samples are out of
+        # the sharing and it costs the cell nothing.
+        p = self.profile(clock=(8000, 6000))
+        self.assertEqual(report.by_clock_us(p, self.Cell), 0.0)
+        self.assertAlmostEqual(report.owned_us(p, self.Cell),
+                               60 * 0.25 + 40 * 0.25)
+
+    def test_an_older_profile_has_the_thread_by_name_alone(self):
+        p = self.profile(clock=(4000, 3000))
+        del p["by_clock"]
+        p["by_thread"] = {"one_connection": 20000, "supdb-maint": 4000,
+                          "supdb-zbuild": 7}
+        # supdb's samples are 9,000, 5,500 of them in the kernel: the
+        # thread's 4,000 are taken to be in the kernel by that share.
+        self.assertAlmostEqual(report.by_clock_us(p, self.Ticking), 20.0)
+        self.assertAlmostEqual(
+            report.by_clock_us(p, self.Ticking, kernel=True),
+            20.0 * 5500 / 9000)
+        self.assertAlmostEqual(
+            report.owned_us(p, self.Ticking)
+            + report.owned_us(p, self.Ticking, ["server"]), 100.0)
+
+    def test_the_thread_s_part_is_its_owner_s_alone(self):
+        p = self.profile(clock=(4000, 3000))
+        self.assertEqual(report.by_clock_us(p, self.Ticking, ["server"]), 0.0)
+        self.assertAlmostEqual(report.owned_us(p, self.Ticking, ["server"]),
+                               55 * 0.75 + 25 * 0.75)
 
 
 if __name__ == "__main__":

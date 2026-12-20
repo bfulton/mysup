@@ -518,6 +518,7 @@ class Run:
         res = profile.attribute(profile.script(data))
         res.update(arm=arm, workload=workload, threads=threads,
                    **{"pass": self.pass_no},
+                   hz=profile.HZ, seconds=seconds,
                    window_wall_s=wall, window_server_cpu_s=cpu,
                    window_read_ms=blk["read_ms"],
                    window_read_ios=blk["read_ios"],

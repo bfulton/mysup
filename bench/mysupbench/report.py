@@ -30,7 +30,7 @@ import os
 import re
 import statistics
 
-from . import plan
+from . import plan, profile
 
 
 def load(runs, conditions):
@@ -96,6 +96,11 @@ class Cell:
         self.cpu_us = quartiles(cpu)
         self.tps_total = tx / secs
         self.cpu_us_total = sum(r["server"]["cpu_s"] for r in rs) / q * 1e6
+        # The server's CPU by thread name, over the threads that lived
+        # through a run: the engine's own.
+        self.thread_cpu_s = collections.Counter()
+        for r in rs:
+            self.thread_cpu_s.update(r["server"].get("threads", {}))
         self.writes = plan.WORKLOADS[rs[0]["workload"]]["writes"]
         if self.writes or not cpu:
             self.rate, self.cpu = self.tps_total, self.cpu_us_total
@@ -298,9 +303,69 @@ OWNERS = [("rocksdb_core", "RocksDB core"),
           ("innodb", "InnoDB")]
 
 
-def owned_us(p, c, owners=None):
+def clock_counts(p):
+    """A profile's samples in threads working by the clock
+    (profile.CLOCK_THREADS), by owner: all of them, and those in the
+    kernel.
+
+    A profile written before these were counted apart still has its
+    samples by thread name. Such a thread's are then its owner's, and as
+    many of them in the kernel as of that owner's samples altogether: of
+    supdb's under a memory limit 96% are, nearly all of them this
+    thread's own."""
+    bc = p.get("by_clock")
+    if bc is not None:
+        return bc["owners"], bc["kernel"]
+    owners, kernel = {}, {}
+    for name, n in p.get("by_thread", {}).items():
+        o = profile.thread_owner(name)
+        if not o or not profile.CLOCK_THREADS.match(name):
+            continue
+        mine = p["owners"].get(o, 0)
+        owners[o] = owners.get(o, 0) + n
+        kernel[o] = kernel.get(o, 0.0) + (
+            n * p["kernel"].get(o, 0) / mine if mine else 0.0)
+    return owners, kernel
+
+
+def by_clock_us(p, c, owners=None, kernel=False):
+    """CPU per query of the cell that `owners` took in threads working
+    by the clock: of all of it, or of the part in the kernel.
+
+    The cell measured it: every run reads the server's CPU by thread at
+    both ends. A profile cannot say it. Such a thread does the same work
+    each second whatever the queries do, and a profile slows the
+    queries; and what the thread does depends on the state the store is
+    in, which at the end of a pass, where the profiles are taken, is not
+    the state every cell ran in. The profile says only how much of the
+    thread's time is in the kernel; with no sample of it there, the
+    share of its owner's samples that are."""
+    if not c.queries:
+        return 0.0
+    if owners is None:
+        owners = [o for o in p["owners"] if o != "server"]
+    total = 0.0
+    counts, in_kernel = clock_counts(p)
+    for name, cpu_s in getattr(c, "thread_cpu_s", {}).items():
+        o = profile.thread_owner(name)
+        if o not in owners or not profile.CLOCK_THREADS.match(name):
+            continue
+        part = cpu_s / c.queries * 1e6
+        if kernel:
+            if counts.get(o):
+                part *= in_kernel.get(o, 0) / counts[o]
+            elif p["owners"].get(o):
+                part *= p["kernel"].get(o, 0) / p["owners"][o]
+            else:
+                part = 0.0
+        total += part
+    return total
+
+
+def owned_us(p, c, owners=None, kernel=False):
     """Server CPU per query that a profile gives to `owners`, every owner
     but the server by default: the engine's own code and what it called.
+    With `kernel`, the part of it spent in the kernel.
 
     The profile says what share of the samples in user code were theirs,
     and what share of the samples in the kernel. The clock says how much
@@ -308,28 +373,54 @@ def owned_us(p, c, owners=None):
     scaled by its own clock, because sampling adds kernel time: of a
     four-thread point select's samples 41% are in the kernel, and of its
     CPU by the clock 26%. One share over all samples would dilute the
-    engine by that."""
+    engine by that.
+
+    What a thread working by the clock took is set apart first, as the
+    cell measured it (by_clock_us): it comes off both clocks and the
+    thread's samples off both counts, the rest is shared out as above,
+    and it is added back to whoever owns the thread."""
     if owners is None:
         owners = [o for o in p["owners"] if o != "server"]
-    kern = sum(p["kernel"].values())
-    user = p["samples"] - kern
-    mine_k = sum(p["kernel"].get(o, 0) for o in owners)
-    mine_u = sum(p["owners"].get(o, 0) for o in owners) - mine_k
-    k_us = c.cpu_us_total * c.sys_share
-    u_us = c.cpu_us_total - k_us
-    return ((u_us * mine_u / user if user else 0.0)
-            + (k_us * mine_k / kern if kern else 0.0))
+    everyone = list(p["owners"])
+    clock, clock_kernel = clock_counts(p)
+
+    def count(of, who):
+        return sum(of.get(o, 0) for o in who)
+
+    ck_all = count(clock_kernel, everyone)
+    cu_all = count(clock, everyone) - ck_all
+    kern = sum(p["kernel"].values()) - ck_all
+    user = p["samples"] - sum(p["kernel"].values()) - cu_all
+    mine_ck = count(clock_kernel, owners)
+    mine_cu = count(clock, owners) - mine_ck
+    mine_k = count(p["kernel"], owners) - mine_ck
+    mine_u = (count(p["owners"], owners) - count(p["kernel"], owners)
+              - mine_cu)
+    clock_k = by_clock_us(p, c, everyone, kernel=True)
+    clock_u = by_clock_us(p, c, everyone) - clock_k
+    k_us = max(0.0, c.cpu_us_total * c.sys_share - clock_k)
+    u_us = max(0.0, c.cpu_us_total * (1 - c.sys_share) - clock_u)
+    mine_clock_k = by_clock_us(p, c, owners, kernel=True)
+    in_kernel = (k_us * mine_k / kern if kern else 0.0) + mine_clock_k
+    if kernel:
+        return in_kernel
+    return ((u_us * mine_u / user if user else 0.0) + in_kernel
+            + by_clock_us(p, c, owners) - mine_clock_k)
 
 
 def parts_table(cells, profiles, cond, threads=1):
     """Each arm's server CPU per query in three parts: the engine's, the
     server's own user code, and the server's time in the kernel. Where a
-    candidate is faster, this says which part got smaller."""
+    candidate is faster, this says which part got smaller. Of the
+    engine's part, what a thread of its that works by the clock took in
+    the cell is shown beside it: no query waits for that, and it is the
+    engine's all the same."""
     arms = [a for a in list(plan.BASELINE_ARMS) + list(plan.CANDIDATE_ARMS)
             if any(c == cond and x == a for (c, x, _w) in profiles)]
     if not any(a in plan.CANDIDATE_ARMS for a in arms):
         return None
     rows = []
+    clocked = False
     for w in plan.WORKLOADS:
         for a in arms:
             p = profiles.get((cond, a, w))
@@ -337,21 +428,26 @@ def parts_table(cells, profiles, cond, threads=1):
             if not p or not c or not c.n:
                 continue
             engine = owned_us(p, c)
+            engine_k = owned_us(p, c, kernel=True)
             k_us = c.cpu_us_total * c.sys_share
-            kern = sum(p["kernel"].values())
-            engine_k = (k_us * sum(v for o, v in p["kernel"].items()
-                                   if o != "server") / kern) if kern else 0
-            store = (owned_us(p, c, ["supdb"])
-                     if plan.ARMS[a]["engine"] == "mysup" else None)
+            mysup = plan.ARMS[a]["engine"] == "mysup"
+            store = owned_us(p, c, ["supdb"]) if mysup else None
+            behind = by_clock_us(p, c)
+            clocked = clocked or behind > 0
             rows.append([
                 w, plan.ARMS[a]["title"], us(c.cpu_us_total), us(engine),
                 us(store) if store is not None else "",
+                us(behind) if mysup else "",
                 us(c.cpu_us_total - k_us - (engine - engine_k)),
                 us(k_us - engine_k), us(c.wall_us)])
-    return table(["Test", "Arm", "Server CPU per query", "The engine's",
-                  "of it supdb", "The server's own user code",
-                  "The server's time in the kernel",
-                  "Thread time per query"], rows)
+    head = ["Test", "Arm", "Server CPU per query", "The engine's",
+            "of it supdb", "of it supdb's thread that works by the clock",
+            "The server's own user code",
+            "The server's time in the kernel", "Thread time per query"]
+    if not clocked:
+        rows = [r[:5] + r[6:] for r in rows]
+        head = head[:5] + head[6:]
+    return table(head, rows)
 
 
 def profile_table(profiles, cond, arm):

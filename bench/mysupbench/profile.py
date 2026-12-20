@@ -11,7 +11,11 @@ So time in libc or the kernel is charged to whichever engine code called
 it, and an engine's callbacks into the server (field packing, say) are
 charged to the engine frame they return to. An engine's own threads, the
 ones that flush and purge behind the queries, are known by the names the
-server gives them. The owners:
+server gives them. One of them works by the clock and not by the query
+(CLOCK_THREADS); its samples are counted apart as well, because they are
+no measure of what it costs a query: a profile slows the queries without
+slowing the clock. The cells measure that thread's CPU themselves, and
+the report takes its samples out before it shares the rest. The owners:
 
     rocksdb_core  RocksDB proper: what a RocksDB-compatible layer replaces
     rocksdb_txn   RocksDB's transaction and write-batch-with-index
@@ -83,7 +87,21 @@ _OWN_THREADS = (
     (re.compile(r"^(?:ib_|page_cleaner$|io_uring_wait$)"), "innodb"),
     (re.compile(r"^rocksdb:"), "rocksdb_core"),
     (re.compile(r"^myrocks-"), "myrocks"),
+    (re.compile(r"^supdb-"), "supdb"),
 )
+
+# Threads whose work is set by the clock and not by the queries. supdb's
+# maintenance thread wakes ten times a second and, with a controller to
+# feed, asks the kernel which of the store's pages are in memory: the
+# same work each time whether one query ran since the last or a thousand.
+# Under a profile the queries run at about half their speed and this
+# thread at all of its own, so its share of the samples is no share of a
+# query's CPU. And how much it does depends on the store's state: under a
+# memory limit it took a hundredth of a CPU while supdb kept its compact
+# form's files and a fifth once it had deleted them, which in a pass of
+# twelve cells was from the tenth on, and the profiles come after the
+# twelfth.
+CLOCK_THREADS = re.compile(r"^supdb-maint$")
 
 
 def perf_binary():
@@ -96,7 +114,10 @@ def perf_binary():
     return "perf"
 
 
-def record(pid, seconds, path, hz=1999):
+HZ = 1999
+
+
+def record(pid, seconds, path, hz=HZ):
     subprocess.run(
         [perf_binary(), "record", "-F", str(hz), "-e", "cpu-clock", "-g",
          "-p", str(pid), "-o", path, "--", "sleep", str(seconds)],
@@ -177,6 +198,8 @@ def attribute(text, top=25):
     owner_frames = collections.defaultdict(collections.Counter)
     threads = collections.Counter()
     own = collections.Counter()
+    clock = collections.Counter()
+    clock_kernel = collections.Counter()
     rooted = 0
     total = 0
     for thread, frames in samples(text):
@@ -201,6 +224,10 @@ def attribute(text, top=25):
         leaf_sym, leaf_dso = frames[0]
         if is_kernel(leaf_dso):
             kernel[who] += 1
+        if thread and CLOCK_THREADS.match(thread):
+            clock[who] += 1
+            if is_kernel(leaf_dso):
+                clock_kernel[who] += 1
         self_syms[who][leaf_sym] += 1
         if via:
             owner_frames[who][via] += 1
@@ -218,6 +245,9 @@ def attribute(text, top=25):
         # threads by engine.
         "by_thread": dict(threads.most_common(top)),
         "own_threads": dict(own),
+        # Of `owners` and of `kernel`, the samples taken in threads that
+        # work by the clock.
+        "by_clock": {"owners": dict(clock), "kernel": dict(clock_kernel)},
         "top_self": {o: c.most_common(top) for o, c in self_syms.items()},
         "top_owner_frames": {o: c.most_common(top)
                              for o, c in owner_frames.items()},

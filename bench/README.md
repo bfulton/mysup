@@ -221,6 +221,19 @@ a time. It has no hardware counters to count instructions instead. So:
   the user CPU the clock counted with nothing sampling, its share of the
   kernel samples to the kernel CPU, and the two are added (`owned_us` in
   `report.py`). A table that shows shares of samples says so.
+- **A thread that works by the clock** is set apart before that. supdb's
+  maintenance thread wakes ten times a second and does the same work
+  whatever the queries do, and a profile slows the queries to about half
+  their speed without slowing it; and how much it does depends on the
+  state of the store, which where the profiles are taken, after a pass's
+  last cell, is not the state every cell ran in. So its CPU is the cell's
+  own measurement, the server's CPU by thread read at both ends of every
+  run (`by_clock_us`). It comes off the two clocks, and its samples out of
+  the profile, before the rest is shared out, and it is shown in a column
+  of its own beside its engine's part. The profile says only how much of
+  it is kernel time. A profile written before 2026-12-20 02:45 UTC has
+  that thread's samples by name alone: as many of them are taken to be in
+  the kernel as of supdb's samples altogether (`clock_counts`).
 - Arms set side by side come from one run file. Rows from different files
   are never pooled, and two servers, each measured in its own run, are
   compared only to within a few percent.
