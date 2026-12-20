@@ -197,6 +197,7 @@ def main():
         variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
         check("supdb's options are at its defaults",
               variables == {"mysup_read_advice": "adaptive",
+                            "mysup_scan_prefetch": "off",
                             "mysup_zpages": "auto"}, variables)
 
         # sysbench's table, three ways: InnoDB, MySup with its index
@@ -300,12 +301,34 @@ def main():
         variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
         check("supdb's options are the server's to set",
               variables == {"mysup_read_advice": "prefetch",
+                            "mysup_scan_prefetch": "off",
                             "mysup_zpages": "always"}, variables)
         inst.sql("ANALYZE TABLE d.m, d.moved, d.wm")
         same(inst, check, QUERIES, tables,
              "asking ahead, with the compact form")
         same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
              "other keys, asking ahead, with the compact form")
+        status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup_z%'"))
+        print("       " + ", ".join(
+            f"{k[8:]} {v}" for k, v in sorted(status.items()) if v != "0"))
+
+        # supdb's experiment for a range read from the compact form, which
+        # asks for the pages the range will cross: the same answers. These
+        # tables are too small for supdb to build that form of, so nothing
+        # is asked here; the bench's table shows the asks.
+        inst.stop()
+        inst.write_cnf(settings(build, [("mysup_zpages", "always"),
+                                        ("mysup_scan_prefetch", "on")]))
+        inst.start()
+        variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
+        check("asking ahead through the compact form is the server's to set",
+              variables == {"mysup_read_advice": "adaptive",
+                            "mysup_scan_prefetch": "on",
+                            "mysup_zpages": "always"}, variables)
+        inst.sql("ANALYZE TABLE d.m, d.moved, d.wm")
+        same(inst, check, QUERIES, tables, "with that set")
+        same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
+             "other keys, with that set")
         status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup_z%'"))
         print("       " + ", ".join(
             f"{k[8:]} {v}" for k, v in sorted(status.items()) if v != "0"))

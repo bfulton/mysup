@@ -63,20 +63,22 @@ scan knows where it will end before it starts.
 
 ## What supdb is told, and what it tells
 
-Two of supdb's options are the server's to set at its start. Everything
+Three of supdb's options are the server's to set at its start. Everything
 else is supdb's default.
 
 | Variable | Values | |
 |---|---|---|
 | `mysup_read_advice` | `adaptive`, `random`, `normal`, `prefetch` | How supdb advises the kernel about a table's files (`supdb::ReadAdvice`). |
 | `mysup_zpages` | `auto`, `off`, `always` | supdb's compact form of a table (`supdb::ZPages`): built and read when reads wait on the device, never, or built at `ANALYZE TABLE` and always read. |
+| `mysup_scan_prefetch` | `off`, `on` | An experiment of supdb's, off by default (`Options::zpages_scan_prefetch`): a range read from the compact form asks the kernel for the pages it will cross before reading the first. |
 
 `SHOW GLOBAL STATUS LIKE 'Mysup_z%'` shows what supdb counts about that
 compact form and the reads around it, summed over the tables open: which
 form answered (`Mysup_z_reads`, `Mysup_z_counts` against
 `Mysup_z_rawserves`), the files built and attached, and where its
 controller stands (`Mysup_z_gate`, `Mysup_z_phase`, `Mysup_z_sel_exit_e3`
-and the rest). The names are supdb's own, from a structure it keeps for its
+and the rest), and what the controller's census of the reads measured
+(`Mysup_z_census_*`). The names are supdb's own, from a structure it keeps for its
 tests. The bench harness keeps them with every measured row.
 
 ## Building and trying it
@@ -105,8 +107,8 @@ orders, and other key shapes (signed, unsigned, two columns). Every answer
 must be InnoDB's, and the optimizer's plan for sysbench's five statements
 must be InnoDB's too. It asks again after `ANALYZE`, after an index added
 to a loaded table, after 25,000 rows written by one statement, after a
-rename and a restart, and with `mysup_read_advice=prefetch` and
-`mysup_zpages=always`. It checks that each thing in the list above is
+rename and a restart, with `mysup_read_advice=prefetch` and
+`mysup_zpages=always`, and with `mysup_scan_prefetch=on`. It checks that each thing in the list above is
 refused with an error.
 
 The bench harness checks the same on the table it measures: a run stops if

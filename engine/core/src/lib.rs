@@ -18,7 +18,7 @@ const FOUND: c_int = 1;
 const DUPLICATE: c_int = 2;
 const ABI_VERSION: u32 = 4;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
-const SUPDB_REV: &str = "bbe924ffb6bca4faad9d91171db55bc74babf6c4\0";
+const SUPDB_REV: &str = "1605f2c9e6db59d63cd5f9b186469cb6a48a9aa2\0";
 
 /// Where a table's counts are kept in its store: a key no index's tag
 /// reaches, since a table has far fewer than 254 indexes.
@@ -92,12 +92,17 @@ unsafe fn path_of(ptr: *const c_char, len: usize) -> Res<PathBuf> {
 struct Settings {
     read_advice: ReadAdvice,
     zpages: ZPages,
+    scan_prefetch: bool,
 }
 
 fn settings() -> &'static RwLock<Settings> {
     static SETTINGS: OnceLock<RwLock<Settings>> = OnceLock::new();
     SETTINGS.get_or_init(|| {
-        RwLock::new(Settings { read_advice: ReadAdvice::default(), zpages: ZPages::default() })
+        RwLock::new(Settings {
+            read_advice: ReadAdvice::default(),
+            zpages: ZPages::default(),
+            scan_prefetch: false,
+        })
     })
 }
 
@@ -111,6 +116,8 @@ fn set_option(name: &str, value: &str) -> Res<()> {
         ("zpages", "auto") => s.zpages = ZPages::Auto,
         ("zpages", "off") => s.zpages = ZPages::Off,
         ("zpages", "always") => s.zpages = ZPages::Always,
+        ("scan_prefetch", "off") => s.scan_prefetch = false,
+        ("scan_prefetch", "on") => s.scan_prefetch = true,
         _ => return Err(format!("no option {name} with the value {value}")),
     }
     Ok(())
@@ -124,6 +131,9 @@ fn options() -> Res<Options> {
     o.sync = SyncPolicy::Explicit;
     o.read_advice = s.read_advice;
     o.zpages = s.zpages;
+    // supdb's experiment: a scan through the compact form asks the kernel
+    // for the pages it will cross. Off is supdb's default.
+    o.zpages_scan_prefetch = s.scan_prefetch;
     Ok(o)
 }
 
@@ -516,6 +526,20 @@ const STATS: &[Stat] = &[
     ("z_census_read_faults\0", |c| c.census_read_faults),
     ("z_census_scans\0", |c| c.census_scans),
     ("z_census_scan_faults\0", |c| c.census_scan_faults),
+    ("z_census_windows\0", |c| c.census_windows),
+    ("z_census_mixed\0", |c| c.census_mixed),
+    ("z_census_moved\0", |c| c.census_moved),
+    ("z_census_stamped\0", |c| c.census_stamped),
+    ("z_census_busy_ns\0", |c| c.census_busy_ns),
+    ("z_census_cpu_ns\0", |c| c.census_cpu_ns),
+    ("z_census_t_f_ns\0", |c| c.census_t_f_ns),
+    ("z_census_t_hit_ns\0", |c| c.census_t_hit_ns),
+    ("z_census_t_hit_scan_ns\0", |c| c.census_t_hit_scan_ns),
+    ("z_census_t_z_ns\0", |c| c.census_t_z_ns),
+    ("z_census_t_z_scan_ns\0", |c| c.census_t_z_scan_ns),
+    ("z_sel_t_hit_scan_ns\0", |c| c.sel_t_hit_scan_ns),
+    ("z_sel_t_z_scan_ns\0", |c| c.sel_t_z_scan_ns),
+    ("z_cover_looks\0", |c| c.cover_looks),
 ];
 
 fn stats(out: &mut [u64]) -> Res<()> {

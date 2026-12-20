@@ -733,9 +733,20 @@ MYSQL_SYSVAR_ENUM(zpages, zpages, PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
                   "always builds it at ANALYZE TABLE and reads it",
                   nullptr, nullptr, 0, &zpages_typelib);
 
+const char *scan_prefetch_names[]= {"off", "on", NullS};
+TYPELIB scan_prefetch_typelib= CREATE_TYPELIB_FOR(scan_prefetch_names);
+ulong scan_prefetch;
+MYSQL_SYSVAR_ENUM(scan_prefetch, scan_prefetch,
+                  PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                  "supdb's experiment for a range read from the compact "
+                  "form: on asks the kernel for the pages the range will "
+                  "cross before reading them",
+                  nullptr, nullptr, 0, &scan_prefetch_typelib);
+
 struct st_mysql_sys_var *mysup_variables[]= {
   MYSQL_SYSVAR(read_advice),
   MYSQL_SYSVAR(zpages),
+  MYSQL_SYSVAR(scan_prefetch),
   nullptr
 };
 
@@ -771,7 +782,9 @@ int mysup_init(void *p)
   }
   supdb_commit= mysup_supdb_rev();
   if (mysup_option("read_advice", read_advice_names[read_advice]) != MYSUP_OK ||
-      mysup_option("zpages", zpages_names[zpages]) != MYSUP_OK)
+      mysup_option("zpages", zpages_names[zpages]) != MYSUP_OK ||
+      mysup_option("scan_prefetch", scan_prefetch_names[scan_prefetch]) !=
+          MYSUP_OK)
   {
     char why[256];
     mysup_last_error(why, sizeof why);
