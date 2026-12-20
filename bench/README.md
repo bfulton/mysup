@@ -54,6 +54,11 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup-off,
 python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup,mysup-always \
         --cells oltp_point_select:1,sum100:1,select_random_points:1,select_random_points:4 \
         --passes 2 --reps 2 --out runs/m1-forms
+# supdb's prefetch advice under the limit (runs/m1-prefetch)
+python3 -m mysupbench run --server $S --condition limit \
+        --arms innodb,mysup-prefetch,mysup-always-prefetch \
+        --cells oltp_point_select:1,sum100:1,range100:1,oltp_read_only:1,select_random_points:1,select_random_ranges:1 \
+        --passes 2 --reps 2 --warmup 30 --out runs/m1-prefetch
 ```
 
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
