@@ -327,7 +327,8 @@ class OneTableManySettings(unittest.TestCase):
 
     def test_under_a_limit_the_option_arms_open_the_default_s_table(self):
         from mysupbench.run import Run
-        for arm in ("mysup-off", "mysup-always", "mysup-prefetch"):
+        for arm in ("mysup-off", "mysup-always", "mysup-prefetch",
+                    "mysup-always-prefetch"):
             self.assertEqual(Run._table_arm(self.Stub(2**30), arm), "mysup")
             self.assertEqual(Run._table_arm(self.Stub(None), arm), arm)
 

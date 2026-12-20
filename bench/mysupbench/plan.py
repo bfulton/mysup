@@ -209,6 +209,20 @@ ARMS = {
         "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
+    "mysup-always-prefetch": {
+        "engine": "mysup",
+        "title": "MySup, the compact form always read and a range asked "
+                 "for ahead",
+        "settings": INNODB_IDLE + [
+            ("plugin_dir", "{mysup}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+            ("mysup_zpages", "always"),
+            ("mysup_read_advice", "prefetch"),
+        ],
+        "prepare": ["--auto_inc=off"],
+        "rested_table_of": "mysup",
+    },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {
         "engine": "blackhole",
@@ -226,7 +240,7 @@ BASELINE_ARMS = ("innodb",)
 # beside the rival; the other arms are for reference and have tables of
 # their own.
 CANDIDATE_ARMS = ("mysup", "mysup-off", "mysup-always", "mysup-prefetch",
-                  "innodb-nodive")
+                  "mysup-always-prefetch", "innodb-nodive")
 
 
 # Where MySQL names a thing differently, or ships it differently. MariaDB
