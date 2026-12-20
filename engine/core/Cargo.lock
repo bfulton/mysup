@@ -36,7 +36,7 @@ dependencies = [
 [[package]]
 name = "supdb"
 version = "0.1.0"
-source = "git+https://github.com/bfulton/supdb?rev=1605f2c9e6db59d63cd5f9b186469cb6a48a9aa2#1605f2c9e6db59d63cd5f9b186469cb6a48a9aa2"
+source = "git+https://github.com/bfulton/supdb?rev=408af78f288c729543845529884776688e75b1dc#408af78f288c729543845529884776688e75b1dc"
 dependencies = [
  "libc",
  "lz4_flex",

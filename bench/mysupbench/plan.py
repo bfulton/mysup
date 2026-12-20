@@ -223,10 +223,12 @@ ARMS = {
         "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
-    # supdb's experiment for a range read from the compact form
+    # A range read from the compact form asked for ahead at every range
     # (`Options::zpages_scan_prefetch`): the pages the range will cross
     # are asked for before the first is read. Beside supdb's own choice
-    # of form, and with the compact form always read.
+    # of form, and with the compact form always read. Without it supdb
+    # asks by its own count of the ranges' faults, from its `7f3cbb8` on,
+    # and asked nothing before.
     "mysup-scanahead": {
         "engine": "mysup",
         "title": "MySup, a range through the compact form asked for ahead",

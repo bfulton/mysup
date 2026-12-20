@@ -738,9 +738,11 @@ TYPELIB scan_prefetch_typelib= CREATE_TYPELIB_FOR(scan_prefetch_names);
 ulong scan_prefetch;
 MYSQL_SYSVAR_ENUM(scan_prefetch, scan_prefetch,
                   PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
-                  "supdb's experiment for a range read from the compact "
-                  "form: on asks the kernel for the pages the range will "
-                  "cross before reading them",
+                  "whether a range read from the compact form asks the "
+                  "kernel for the pages it will cross before reading "
+                  "them: off leaves it to supdb, which asks while the "
+                  "handle's ranges wait on the device, and on asks at "
+                  "every range",
                   nullptr, nullptr, 0, &scan_prefetch_typelib);
 
 struct st_mysql_sys_var *mysup_variables[]= {
