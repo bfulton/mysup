@@ -140,8 +140,16 @@ class Run:
         }
         self.save()
 
+    def _table_arm(self, arm):
+        """The arm whose loaded table this arm reads: its own, or under a
+        limit the one it names as loaded and rested for it."""
+        if self.cond["limit"]:
+            return plan.ARMS[arm].get("rested_table_of", arm)
+        return arm
+
     def instance(self, arm):
-        d = os.path.join(self.workdir, self.tag, f"{self.condition}-{arm}")
+        d = os.path.join(self.workdir, self.tag,
+                         f"{self.condition}-{self._table_arm(arm)}")
         os.makedirs(d, exist_ok=True)
         inst = Instance(self.flavor, d, f"{self.condition}-{arm}",
                         preload=self.cond["malloc"].get(arm))
@@ -152,6 +160,12 @@ class Run:
     # -- load -----------------------------------------------------------
 
     def prepare(self, arm, force=False):
+        owner = self._table_arm(arm)
+        if owner != arm:
+            _inst, load = self.prepare(owner, force)
+            log(f"{arm}: opens the table {owner} loaded")
+            # The same directory, with this arm's settings written to it.
+            return self.instance(arm), dict(load, table_of=owner)
         inst = self.instance(arm)
         marker = os.path.join(inst.dir, "load.json")
         if inst.has_snapshot() and os.path.exists(marker) and not force:

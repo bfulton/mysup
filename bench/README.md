@@ -28,7 +28,31 @@ python3 -m mysupbench report --server mariadb-10.11.14 > ../docs/tables/mariadb-
 
 The arm `mysup` is the engine under [`engine/`](../engine/), loaded from
 `engine/build`: build it first with `sh engine/build.sh`. A table loaded by
-another build of it is loaded again.
+another build of it is loaded again. M1's rows, under `runs/m1*/`, are
+from:
+
+```sh
+S=/opt/mysup-servers/mariadb-12.3.4
+P=oltp_point_select,sum100,range100,oltp_read_only,select_random_points,select_random_ranges
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
+        --suite micro,read --passes 3 --reps 2 --profile $P --out runs/m1
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
+        --suite micro4 --passes 3 --reps 2 --out runs/m1
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
+        --suite none --profile $P --profile-threads 4 --out runs/m1
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --suite micro,micro4,read --passes 3 --reps 2 --warmup 30 --profile $P --out runs/m1
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m1 > ../docs/tables/m1.md
+```
+
+`mysup-always` and `mysup-prefetch` are MySup with one of supdb's options
+moved off its default, and `innodb-nodive` is InnoDB with
+`eq_range_index_dive_limit=5`. Their rows go to a directory of their own
+with `--out`, because the report sets side by side only arms measured in
+one run.
+
+`--cells workload:threads,...` measures exactly those cells in that order
+in place of a suite's, and a cell may come twice.
 
 The goal is against InnoDB, and `BASELINE_ARMS` in `plan.py` says so. The
 arms `myrocks` and `myrocks-default` remain from when MyRocks was a second
@@ -96,6 +120,15 @@ flushed and the column family compacted into one level, InnoDB is shut down
 with `innodb_fast_shutdown=0`. `ANALYZE TABLE`. The stopped data directory is
 kept as the arm's snapshot.
 
+Under a memory limit MySup's table is first brought to rest under that
+limit. supdb builds its compact form of a table when it sees reads wait on
+the device, and a load sees none. So the loaded table is opened under the
+limit and read by id until its files have not changed for 15 seconds, and
+the snapshot is taken after that. Without the step every start of the
+server spent its first half minute building 3.5 GB, in the warm-up and the
+first cells. The arms that differ from `mysup` by one option open that
+same rested table under a limit, so the option is the only difference.
+
 One level is the best shape a RocksDB tree has for reads, and it puts every
 row under the last level's compression. Both favour MyRocks; a baseline
 should.
@@ -106,6 +139,12 @@ limit. Where the table fits in the cache it is read through once on each
 index. Then, per workload: a warm-up run of the workload itself, and `--reps`
 measured runs of `--time` seconds. A workload that writes starts from the
 snapshot again, so each write test sees the table as loaded.
+
+The read cells of a pass share one server start, in the suite's order. A
+cell is measured on the cache the cells before it left, and on whatever
+else the engine learned from them: supdb's controller chooses the form it
+reads from by what it has measured so far. Each row says where its cell
+came in the pass (`seq`).
 
 **Answers.** Before an arm is measured, sysbench runs 300 events of each
 read workload at one thread from one seed with the server's statement log
@@ -146,6 +185,7 @@ before and after:
 | bytes the server read and wrote | `/proc/<pid>/io` |
 | memory peak, OOM kills | the cgroup's `memory.max_usage_in_bytes`, `memory.oom_control` |
 | engine counters | `SHOW GLOBAL STATUS`, the difference across the run |
+| supdb's counters as they stood at the end | `SHOW GLOBAL STATUS LIKE 'Mysup_z%'`: the form its controller reads from, the costs it holds, the times it has left the compact form |
 
 The file also holds each arm's `my.cnf` as written, its InnoDB and RocksDB
 variables as the server reports them, the plan `EXPLAIN` gives for each

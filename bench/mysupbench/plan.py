@@ -167,7 +167,12 @@ ARMS = {
         "rest_under_limit": True,
     },
     # MySup with one of supdb's options moved off its default, to price
-    # the option beside the default. The tables hold the same rows.
+    # the option beside the default. The tables hold the same rows. Under
+    # a limit they are the same files: these arms open the table the
+    # default arm loaded and brought to rest there, with their one setting
+    # changed, so that the option is the only difference. In memory each
+    # loads its own, since no compact form is built there unless the
+    # arm's own setting builds it.
     "mysup-prefetch": {
         "engine": "mysup",
         "title": "MySup, a range's bytes asked for ahead",
@@ -178,7 +183,7 @@ ARMS = {
             ("mysup_read_advice", "prefetch"),
         ],
         "prepare": ["--auto_inc=off"],
-        "rest_under_limit": True,
+        "rested_table_of": "mysup",
     },
     "mysup-always": {
         "engine": "mysup",
@@ -190,6 +195,7 @@ ARMS = {
             ("mysup_zpages", "always"),
         ],
         "prepare": ["--auto_inc=off"],
+        "rested_table_of": "mysup",
     },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {

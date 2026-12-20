@@ -316,6 +316,36 @@ class SameTableSameAnswers(unittest.TestCase):
                               {"w": dict(self.ANSWER, asked="x")})
 
 
+class OneTableManySettings(unittest.TestCase):
+    """An arm that differs from MySup's default by one of supdb's options
+    opens the default arm's table under a limit, so the option is the only
+    difference; in memory it loads its own."""
+
+    class Stub:
+        def __init__(self, limit):
+            self.cond = {"limit": limit}
+
+    def test_under_a_limit_the_option_arms_open_the_default_s_table(self):
+        from mysupbench.run import Run
+        for arm in ("mysup-always", "mysup-prefetch"):
+            self.assertEqual(Run._table_arm(self.Stub(2**30), arm), "mysup")
+            self.assertEqual(Run._table_arm(self.Stub(None), arm), arm)
+
+    def test_every_other_arm_reads_its_own_table(self):
+        from mysupbench.run import Run
+        for arm in ("innodb", "innodb-nodive", "mysup"):
+            self.assertEqual(Run._table_arm(self.Stub(2**30), arm), arm)
+
+    def test_a_table_is_borrowed_from_an_arm_that_rests_it(self):
+        for arm, a in plan.ARMS.items():
+            owner = a.get("rested_table_of")
+            if owner:
+                self.assertTrue(plan.ARMS[owner].get("rest_under_limit"))
+                self.assertEqual(a["engine"], plan.ARMS[owner]["engine"])
+                self.assertEqual(a.get("prepare"),
+                                 plan.ARMS[owner].get("prepare"))
+
+
 class CellsInOrder(unittest.TestCase):
     """A server carries what one cell left into the next, so the order of
     the cells is part of what was measured."""
