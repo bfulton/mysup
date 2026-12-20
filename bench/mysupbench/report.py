@@ -507,6 +507,35 @@ def throughput_table(cells, cond):
     return table(head, rows)
 
 
+def passes_table(cells, cond):
+    """Each candidate's ratio to the rival, pass by pass: a pass measures
+    every arm once, one after another, so a ratio within a pass is of
+    measurements minutes apart."""
+    rival = plan.BASELINE_ARMS[0]
+    rows, most = [], 0
+    for (c, a, w, t), cell in sorted(
+            cells.items(), key=lambda kv: (
+                list(plan.WORKLOADS).index(kv[0][2]), kv[0][3],
+                list(plan.ARMS).index(kv[0][1]))):
+        base = cells.get((cond, rival, w, t))
+        if c != cond or a not in plan.CANDIDATE_ARMS or not cell.n \
+                or not base or not base.n:
+            continue
+        both = [p for p in cell.passes if p in base.rate_by_pass]
+        if len(both) < 2:
+            continue
+        most = max(most, len(both))
+        rows.append([w, t, plan.ARMS[a]["title"],
+                     f"{cell.rate / base.rate - 1:+.0%}"]
+                    + [f"{cell.rate_by_pass[p] / base.rate_by_pass[p] - 1:+.0%}"
+                       for p in both])
+    if not rows:
+        return None
+    rows = [r + [""] * (4 + most - len(r)) for r in rows]
+    return table(["Test", "Threads", "Arm", "All passes"]
+                 + [f"Pass {i + 1}" for i in range(most)], rows)
+
+
 def detail_table(cells, cond):
     rows = []
     for (c, a, w, t), cell in sorted(
@@ -751,6 +780,14 @@ def main_report(args):
                    "measured seconds, median in brackets. Writes: the "
                    "whole run's mean, median second in brackets.\n")
         out.append(throughput_table(cells, cond) + "\n")
+        t = passes_table(cells, cond)
+        if t:
+            out.append(f"### Against {plan.ARMS[plan.BASELINE_ARMS[0]]['title']}"
+                       ", pass by pass\n")
+            out.append("Throughput against the rival's in the same pass. "
+                       "A pass measures each arm once, one after the "
+                       "other.\n")
+            out.append(t + "\n")
         t = write_table(cells, cond)
         if t:
             out.append("### Where a write's time goes\n")
