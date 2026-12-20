@@ -61,6 +61,17 @@ python3 -m mysupbench run --server $S --condition limit \
         --passes 2 --reps 2 --warmup 30 --out runs/m1-prefetch
 ```
 
+M2's first rows, on supdb's branch with its first two fixes
+(`runs/m2-first`, [`docs/m2.md`](../docs/m2.md)):
+
+```sh
+python3 -m mysupbench run --server $S --condition limit \
+        --arms innodb,mysup,mysup-scanahead,mysup-always-scanahead \
+        --cells oltp_point_select:1,sum100:1,range100:1,oltp_read_only:1,select_random_points:1,select_random_ranges:1 \
+        --passes 1 --reps 2 --warmup 30 --out runs/m2-first
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-first > ../docs/tables/m2-first.md
+```
+
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
 write (commit `1de159f`): one run of the twelve read cells in memory,
 `--suite micro,micro4,read --passes 3 --reps 2 --profile $P`.
