@@ -43,7 +43,22 @@ python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
 python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
         --suite micro,micro4,read --passes 3 --reps 2 --warmup 30 --profile $P --out runs/m1
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m1 > ../docs/tables/m1.md
+
+# InnoDB without its index dives (runs/m1-nodive; its run predates
+# --cells and measured these two cells)
+python3 -m mysupbench run --server $S --condition mem --arms innodb,innodb-nodive,mysup \
+        --cells select_random_points:1,select_random_points:4 --passes 3 --reps 2 --out runs/m1-nodive
+# supdb's forms pinned, under the limit and in memory (runs/m1-forms)
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup-off,mysup-always \
+        --suite micro,micro4,read --passes 2 --reps 2 --warmup 30 --out runs/m1-forms
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup,mysup-always \
+        --cells oltp_point_select:1,sum100:1,select_random_points:1,select_random_points:4 \
+        --passes 2 --reps 2 --out runs/m1-forms
 ```
+
+`runs/m1-first` is the engine before it committed every 10,000 rows of a
+write (commit `1de159f`): one run of the twelve read cells in memory,
+`--suite micro,micro4,read --passes 3 --reps 2 --profile $P`.
 
 `mysup-off`, `mysup-always`, `mysup-prefetch` and `mysup-always-prefetch`
 are MySup with supdb's options moved off their defaults, and
