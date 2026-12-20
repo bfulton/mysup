@@ -185,6 +185,18 @@ ARMS = {
         "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
+    "mysup-off": {
+        "engine": "mysup",
+        "title": "MySup, the raw form alone",
+        "settings": INNODB_IDLE + [
+            ("plugin_dir", "{mysup}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+            ("mysup_zpages", "off"),
+        ],
+        "prepare": ["--auto_inc=off"],
+        "rested_table_of": "mysup",
+    },
     "mysup-always": {
         "engine": "mysup",
         "title": "MySup, the compact form always read",
@@ -213,7 +225,8 @@ BASELINE_ARMS = ("innodb",)
 # What is being tried against the goal. The goal's table shows these
 # beside the rival; the other arms are for reference and have tables of
 # their own.
-CANDIDATE_ARMS = ("mysup", "mysup-always", "mysup-prefetch", "innodb-nodive")
+CANDIDATE_ARMS = ("mysup", "mysup-off", "mysup-always", "mysup-prefetch",
+                  "innodb-nodive")
 
 
 # Where MySQL names a thing differently, or ships it differently. MariaDB

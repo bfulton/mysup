@@ -45,8 +45,8 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m1 > ../docs/tables/m1.md
 ```
 
-`mysup-always` and `mysup-prefetch` are MySup with one of supdb's options
-moved off its default, and `innodb-nodive` is InnoDB with
+`mysup-off`, `mysup-always` and `mysup-prefetch` are MySup with one of
+supdb's options moved off its default, and `innodb-nodive` is InnoDB with
 `eq_range_index_dive_limit=5`. Their rows go to a directory of their own
 with `--out`, because the report sets side by side only arms measured in
 one run.
