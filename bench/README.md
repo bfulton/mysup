@@ -83,6 +83,19 @@ python3 -m mysupbench run --server $S --condition limit \
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-ahead > ../docs/tables/m2-ahead.md
 ```
 
+M2's twelve read cells under the limit at supdb's defaults (`runs/m2`),
+and `oltp_read_only` at four threads as the first cell after a server
+start (`runs/m2-cold`):
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --suite micro,micro4,read --passes 3 --reps 2 --warmup 30 --out runs/m2
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2 > ../docs/tables/m2.md
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,mysup-scanahead \
+        --cells oltp_read_only:4 --passes 3 --reps 2 --warmup 30 --out runs/m2-cold
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-cold > ../docs/tables/m2-cold.md
+```
+
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
 write (commit `1de159f`): one run of the twelve read cells in memory,
 `--suite micro,micro4,read --passes 3 --reps 2 --profile $P`.
