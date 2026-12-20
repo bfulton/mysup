@@ -143,7 +143,10 @@ that a different engine could replace.
 - With memory short, supdb's CPU per call rises well above its in-memory
   figure even where it reads nothing from disk: ten counts cost 17 µs
   against 2.8 µs, and the index scans 32 µs against 5 µs. I did not find
-  out where that goes.
+  out where that goes. *Added 2026-12-20, from M1:* with memory short
+  supdb reads through its compact form, and a read through it costs about
+  0.8 µs more CPU than one through the raw form with every page in memory
+  ([`m1.md`](m1.md)). That is part of this; how much was not traced.
 
 The same store under other settings, one thread:
 

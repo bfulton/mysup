@@ -8,15 +8,18 @@ engine can make them, on the same server and host.
 
 ## Status
 
-No engine yet. M0, the baselines, is done: InnoDB is measured by a harness
-that is kept, the brief's tables are taken again, and the goal is fixed as a
-rule the harness can test. supdb has been measured alone on sysbench's
-rows: in memory its calls cost a fifth to a twelfth of InnoDB's own code,
-and under the memory limit it is level on rows by id, ahead on the
-secondary index and behind on ranges. The server is MariaDB 12.3.4 for now,
-and the engine's skeleton builds outside its source tree and loads: a table
-is created, scanned and dropped, and holds no rows yet. Next: M1, the read
-path.
+M1, the read path, is built and measured. MySup reads a table the server
+loads into it: a row by its primary key, a range of them, a secondary
+index on an integer column; it does not transact or write durably yet. In
+memory it is ahead of InnoDB on every sysbench read test, by double digits
+in ten of twelve cells, because the engine's part of a query costs MySup a
+third to an eighth of what it costs InnoDB. Under the memory limit each
+test is decided by the disk reads a query makes, and supdb at its defaults
+chooses how to read its table on the server's CPU rather than its own:
+MySup is ahead on ranges and behind on `oltp_read_only` and
+`select_random_points`. [`docs/m1.md`](docs/m1.md) has the numbers, the
+gate's answer and what supdb needs, which is M2. The server is MariaDB
+12.3.4 for now.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.
@@ -26,6 +29,7 @@ rows and its arms in the harness stay as a reference.
 | [`docs/brief.md`](docs/brief.md) | the project brief: what is decided, what is open, the design, the milestones |
 | [`docs/baselines.md`](docs/baselines.md) | M0: the goal as registered, what InnoDB measures, what that changes in the brief |
 | [`docs/supdb-rows.md`](docs/supdb-rows.md) | supdb alone on sysbench's rows, against InnoDB's own code |
+| [`docs/m1.md`](docs/m1.md) | M1: the read path against InnoDB, in memory and under the limit, and what supdb needs |
 | [`docs/tables/`](docs/tables/) | every table, drawn from the rows |
 | [`docs/servers.md`](docs/servers.md) | MySQL or MariaDB: what was read, with sources |
 | [`engine/`](engine/) | the engine: a C++ plugin for the server and a Rust core on supdb |
