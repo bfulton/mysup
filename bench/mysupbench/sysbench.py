@@ -87,7 +87,8 @@ def run(cmd, tick=None):
     return text, client, wall
 
 
-_STATUS_PREFIXES = ("Innodb_", "Rocksdb_", "Mysup_z_", "Handler_", "Com_",
+_SUPDB = "Mysup_z_"
+_STATUS_PREFIXES = ("Innodb_", "Rocksdb_", _SUPDB, "Handler_", "Com_",
                     "Select_", "Sort_", "Created_tmp", "Questions", "Queries",
                     "Bytes_", "Table_locks", "Opened_")
 
@@ -159,4 +160,11 @@ def measured(inst, dev, cmd):
     row["cgroup"] = cg
     row["status"] = {k: st1[k] - st0[k] for k in st1
                      if k in st0 and st1[k] != st0[k]}
+    # supdb's counters as they stood at the end. Some are gauges (the form
+    # its controller serves from, the costs it holds), which a difference
+    # says nothing of.
+    held = {k[len(_SUPDB):]: v for k, v in st1.items()
+            if k.startswith(_SUPDB)}
+    if held:
+        row["supdb"] = held
     return row

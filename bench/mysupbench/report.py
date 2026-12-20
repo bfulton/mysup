@@ -536,6 +536,73 @@ def passes_table(cells, cond):
                  + [f"Pass {i + 1}" for i in range(most)], rows)
 
 
+# supdb's name for each phase of its controller, by the number it shows.
+PHASES = ["FITS", "SUSPECT", "building", "COMPACT", "trial"]
+# The gate it publishes to its readers: which form a point read goes to.
+GATES = ["raw", "raw, counted", "compact"]
+
+
+def controller_table(docs, cond):
+    """What supdb's controller did, cell by cell in the order the cells
+    ran. The cells of a pass share one server start, so the controller
+    comes to each with what the cells before it taught it. The counts are
+    of the measured runs; the form, the exits and the costs are as they
+    stood when the cell's last run ended."""
+    rows = []
+    several = sum(1 for d in docs if d["condition"] == cond
+                  and any("supdb" in r for r in d["rows"])) > 1
+    for doc in docs:
+        if doc["condition"] != cond:
+            continue
+        groups, order = {}, []
+        for r in doc["rows"]:
+            if "supdb" not in r or "failed" in r:
+                continue
+            key = (r["arm"], r.get("pass", 0), r.get("seq", 0),
+                   r["workload"], r["threads"])
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(r)
+        order.sort(key=lambda k: (list(plan.ARMS).index(k[0]), k[1]))
+        for key in order:
+            arm, p, _seq, w, t = key
+            rs = groups[key]
+            q = sum(r["queries"] for r in rs)
+
+            def per_query(*names):
+                return sum(r["status"].get("Mysup_z_" + n, 0)
+                           for r in rs for n in names) / q
+            end = rs[-1]["supdb"]
+
+            def ns(name):
+                v = end.get(name, 0)
+                if not v:
+                    return "none"
+                return f"{v} ns" if v < 1000 else f"{v / 1000:.1f} µs"
+            row = [plan.ARMS[arm]["title"], p + 1, w, t,
+                   f"{sum(r['transactions'] for r in rs) / sum(r['seconds'] for r in rs):.0f}",
+                   f"{sum(r['block']['read_ios'] for r in rs) / q:.2f}",
+                   f"{per_query('reads', 'counts'):.2f}",
+                   f"{per_query('scans'):.2f}",
+                   f"{PHASES[end['phase']]}: {GATES[end['gate']]}",
+                   "{sel_exit_e1}, {sel_exit_e2}, {sel_exit_e3}".format(**end),
+                   ns("sel_t_f_ns"), ns("sel_t_hit_ns"), ns("sel_t_z_ns")]
+            rows.append(([doc["_file"]] if several else []) + row)
+    if not rows:
+        return None
+    return table((["Run"] if several else [])
+                 + ["Arm", "Pass", "Test", "Threads", "tps",
+                    "Disk reads per query",
+                    "Point reads and counts the compact form answered, "
+                    "per query",
+                    "Scans it served, per query",
+                    "Phase and form at the end",
+                    "Times it has left the compact form: E1, E2, E3",
+                    "A fault, as it prices one", "A read that hits",
+                    "A read through the compact form"], rows)
+
+
 def detail_table(cells, cond):
     rows = []
     for (c, a, w, t), cell in sorted(
@@ -787,6 +854,19 @@ def main_report(args):
             out.append("Throughput against the rival's in the same pass. "
                        "A pass measures each arm once, one after the "
                        "other.\n")
+            out.append(t + "\n")
+        t = controller_table(docs, cond)
+        if t:
+            out.append("### What supdb's controller did, cell by cell\n")
+            out.append("In the order the cells ran. The cells of a pass "
+                       "share one server start, so the controller comes to "
+                       "each with what the cells before it left. tps and "
+                       "the per-query counts are of the cell's measured "
+                       "runs together. The phase, the exits and the three "
+                       "costs are as they stood when its last run ended: "
+                       "E1 is the model saying the store fits, E2 a trial "
+                       "of the raw form that found it fits, E3 the form "
+                       "not repaying its CPU.\n")
             out.append(t + "\n")
         t = write_table(cells, cond)
         if t:

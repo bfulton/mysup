@@ -17,6 +17,10 @@ def main():
                    help="comma-separated: " + ", ".join(plan.ARMS))
     r.add_argument("--suite", default="micro",
                    help="comma-separated: " + ", ".join(plan.SUITES))
+    r.add_argument("--cells",
+                   help="the cells to measure in place of a suite's, in "
+                        "this order: workload:threads, comma-separated. "
+                        "One may come more than once")
     r.add_argument("--workloads", help="keep only these workloads")
     r.add_argument("--threads", help="keep only these thread counts")
     r.add_argument("--profile",

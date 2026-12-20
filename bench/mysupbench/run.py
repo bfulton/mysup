@@ -322,13 +322,13 @@ class Run:
                 for k, q in plan.EXPLAINS.items()}
             self.save()
             fresh = True
-            for workload, threads in cells:
+            for seq, (workload, threads) in enumerate(cells):
                 writes = plan.WORKLOADS[workload]["writes"]
                 if writes and not fresh:
                     inst.stop()
                     self._start(inst, arm, restore=True)
                 fresh = not writes
-                if not self._cell(inst, arm, workload, threads):
+                if not self._cell(inst, arm, workload, threads, seq):
                     # The server is gone. Say so in the rows and go on
                     # with the next cell from the snapshot.
                     inst.kill()
@@ -430,11 +430,14 @@ class Run:
             f"{v['statements']} of {k} ({v['rows']} rows)"
             for k, v in mine.items()))
 
-    def _cell(self, inst, arm, workload, threads):
+    def _cell(self, inst, arm, workload, threads, seq=0):
         self.warm.add(workload)
         tag = f"{self.condition} {arm} {workload} x{threads}"
         ident = dict(arm=arm, workload=workload, threads=threads)
         ident["pass"] = self.pass_no
+        # Where the cell came in its pass. Read cells share one server
+        # start, so a cell is measured on what the cells before it left.
+        ident["seq"] = seq
         warm = self.cond["warmup"]
         for rep in range(-1 if warm else 0, self.reps):
             # rep -1 is the warm-up: the same command, not kept.
@@ -610,12 +613,27 @@ def _plugin_of(arm):
         return hashlib.sha256(f.read()).hexdigest()[:16]
 
 
+def cells_named(text):
+    """The cells of `--cells`, in the order given: a server carries what
+    one cell left into the next, and an order is how that is measured."""
+    cells = []
+    for item in text.split(","):
+        workload, _, threads = item.partition(":")
+        if workload not in plan.WORKLOADS or not threads.isdigit() \
+                or int(threads) < 1:
+            sys.exit(f"--cells: {item!r} is not workload:threads")
+        cells.append((workload, int(threads)))
+    return cells
+
+
 def main_run(args):
     cells = []
     for suite in args.suite.split(","):
         for cell in plan.SUITES[suite]:
             if cell not in cells:
                 cells.append(cell)
+    if args.cells:
+        cells = cells_named(args.cells)
     if args.threads:
         want = {int(t) for t in args.threads.split(",")}
         cells = [c for c in cells if c[1] in want]

@@ -316,5 +316,64 @@ class SameTableSameAnswers(unittest.TestCase):
                               {"w": dict(self.ANSWER, asked="x")})
 
 
+class CellsInOrder(unittest.TestCase):
+    """A server carries what one cell left into the next, so the order of
+    the cells is part of what was measured."""
+
+    def test_cells_are_taken_in_the_order_given_and_may_repeat(self):
+        from mysupbench.run import cells_named
+        self.assertEqual(
+            cells_named("select_random_points:4,oltp_point_select:1,"
+                        "select_random_points:4"),
+            [("select_random_points", 4), ("oltp_point_select", 1),
+             ("select_random_points", 4)])
+
+    def test_a_cell_that_names_no_workload_stops_the_run(self):
+        from mysupbench.run import cells_named
+        for bad in ("nothing:1", "oltp_point_select", "oltp_point_select:0",
+                    "oltp_point_select:x"):
+            with self.assertRaises(SystemExit):
+                cells_named(bad)
+
+
+class Controller(unittest.TestCase):
+    """The table of what supdb's controller did: counts per query from the
+    measured runs, the gauges as the cell's last run left them."""
+
+    @staticmethod
+    def row(seq, workload, rep, queries, reads, held, p=0):
+        return {"arm": "mysup", "workload": workload, "threads": 1,
+                "pass": p, "seq": seq, "rep": rep, "queries": queries,
+                "transactions": queries, "seconds": 20.0,
+                "block": {"read_ios": queries // 2},
+                "status": {"Mysup_z_reads": reads}, "supdb": held}
+
+    def test_a_cell_is_its_runs_together_and_its_last_run_s_gauges(self):
+        z = {"phase": 3, "gate": 2, "sel_exit_e1": 0, "sel_exit_e2": 0,
+             "sel_exit_e3": 0, "sel_t_f_ns": 250, "sel_t_hit_ns": 61000,
+             "sel_t_z_ns": 0}
+        raw = dict(z, phase=1, gate=1, sel_exit_e3=1)
+        doc = {"condition": "limit", "_file": "f.json", "rows": [
+            self.row(0, "oltp_point_select", 0, 1000, 1000, z),
+            self.row(0, "oltp_point_select", 1, 3000, 1000, raw),
+            self.row(1, "select_random_points", 0, 100, 0, raw),
+            # A row of an engine that is not supdb's has no gauges.
+            {"arm": "innodb", "workload": "oltp_point_select", "threads": 1,
+             "pass": 0, "queries": 5, "transactions": 5, "seconds": 20.0,
+             "block": {"read_ios": 1}, "status": {}}]}
+        lines = report.controller_table([doc], "limit").splitlines()
+        self.assertEqual(len(lines), 4)
+        first = [c.strip() for c in lines[2].strip("|").split("|")]
+        self.assertEqual(first[:8], ["MySup", "1", "oltp_point_select", "1",
+                                     "100", "0.50", "0.50", "0.00"])
+        self.assertEqual(first[8:], ["SUSPECT: raw, counted", "0, 0, 1",
+                                     "250 ns", "61.0 µs", "none"])
+        self.assertIn("select_random_points", lines[3])
+
+    def test_no_table_without_supdb_s_gauges(self):
+        doc = {"condition": "mem", "_file": "f.json", "rows": []}
+        self.assertIsNone(report.controller_table([doc], "mem"))
+
+
 if __name__ == "__main__":
     unittest.main()
