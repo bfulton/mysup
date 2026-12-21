@@ -1,0 +1,2676 @@
+{
+ "arms": {
+  "innodb": {
+   "answers": {},
+   "cnf": "[mariadbd]\ndatadir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/data\nsocket=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/mysqld.sock\npid-file=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/mysqld.pid\nlog-error=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/error.log\ntmpdir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/tmp\nuser=root\nbasedir=/opt/mysup-servers/mariadb-12.3.4/usr\nplugin_dir=/opt/mysup-servers/mariadb-12.3.4/usr/lib/mysql/plugin\nskip-networking\ncharacter-set-server=latin1\ncollation-server=latin1_swedish_ci\nmax_connections=256\ninnodb_buffer_pool_load_at_startup=OFF\ninnodb_buffer_pool_dump_at_shutdown=OFF\ninnodb_buffer_pool_size=671088640\ninnodb_flush_method=O_DIRECT\ninnodb_log_file_size=1073741824\ninnodb_flush_log_at_trx_commit=1\n",
+   "explain": {
+    "distinct100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where; Using temporary; Using filesort\n",
+    "oltp_point_select": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\tconst\tPRIMARY\tPRIMARY\t4\tconst\t1\t\n",
+    "order100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where; Using filesort\n",
+    "range100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where\n",
+    "select_random_points": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tk_1\tk_1\t4\tNULL\t16\tUsing index condition\n",
+    "select_random_ranges": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tk_1\tk_1\t4\tNULL\t79\tUsing where; Using index\n",
+    "sum100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where\n"
+   },
+   "load": {
+    "bytes": {
+     "datadir": 4955037696,
+     "table": 3831259136
+    },
+    "cnf": "[mariadbd]\ndatadir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/data\nsocket=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/mysqld.sock\npid-file=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/mysqld.pid\nlog-error=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/error.log\ntmpdir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-innodb/tmp\nuser=root\nbasedir=/opt/mysup-servers/mariadb-12.3.4/usr\nplugin_dir=/opt/mysup-servers/mariadb-12.3.4/usr/lib/mysql/plugin\nskip-networking\ncharacter-set-server=latin1\ncollation-server=latin1_swedish_ci\nmax_connections=256\ninnodb_buffer_pool_load_at_startup=OFF\ninnodb_buffer_pool_dump_at_shutdown=OFF\ninnodb_buffer_pool_size=671088640\ninnodb_flush_method=O_DIRECT\ninnodb_log_file_size=1073741824\ninnodb_flush_log_at_trx_commit=1\n",
+    "count": 16000000,
+    "fingerprint": [
+     "16000000",
+     "128000008000000",
+     "127961883109055",
+     "34357737428444173",
+     "34357976429567494"
+    ],
+    "insert_wall_s": 154.0733618180002,
+    "loader": "74c7fb51fe06f784 seed 20261126",
+    "plugin": null,
+    "rows": 16000000,
+    "server_cpu_s": 127.077902635,
+    "settle_wall_s": 0.05053903700172668
+   },
+   "malloc": "the C library's",
+   "variables": {
+    "character_set_server": "latin1",
+    "collation_server": "latin1_swedish_ci",
+    "innodb_adaptive_flushing": "ON",
+    "innodb_adaptive_flushing_lwm": "10.000000",
+    "innodb_adaptive_hash_index": "OFF",
+    "innodb_adaptive_hash_index_cells": "166147",
+    "innodb_adaptive_hash_index_parts": "8",
+    "innodb_alter_copy_bulk": "ON",
+    "innodb_autoextend_increment": "64",
+    "innodb_autoinc_lock_mode": "1",
+    "innodb_binlog_state_interval": "2097152",
+    "innodb_buf_dump_status_frequency": "0",
+    "innodb_buffer_pool_chunk_size": "0",
+    "innodb_buffer_pool_dump_at_shutdown": "OFF",
+    "innodb_buffer_pool_dump_now": "OFF",
+    "innodb_buffer_pool_dump_pct": "25",
+    "innodb_buffer_pool_filename": "ib_buffer_pool",
+    "innodb_buffer_pool_in_core_dump": "OFF",
+    "innodb_buffer_pool_load_abort": "OFF",
+    "innodb_buffer_pool_load_at_startup": "OFF",
+    "innodb_buffer_pool_load_now": "OFF",
+    "innodb_buffer_pool_size": "671088640",
+    "innodb_buffer_pool_size_auto_min": "8796093022208",
+    "innodb_buffer_pool_size_max": "8796093022208",
+    "innodb_checksum_algorithm": "full_crc32",
+    "innodb_cmp_per_index_enabled": "OFF",
+    "innodb_compression_algorithm": "zlib",
+    "innodb_compression_default": "OFF",
+    "innodb_compression_failure_threshold_pct": "5",
+    "innodb_compression_level": "6",
+    "innodb_compression_pad_pct_max": "50",
+    "innodb_data_file_buffering": "OFF",
+    "innodb_data_file_path": "ibdata1:12M:autoextend",
+    "innodb_data_file_write_through": "OFF",
+    "innodb_data_home_dir": "",
+    "innodb_deadlock_detect": "ON",
+    "innodb_deadlock_report": "full",
+    "innodb_default_encryption_key_id": "1",
+    "innodb_default_row_format": "dynamic",
+    "innodb_disable_sort_file_cache": "OFF",
+    "innodb_doublewrite": "ON",
+    "innodb_encrypt_log": "OFF",
+    "innodb_encrypt_tables": "OFF",
+    "innodb_encrypt_temporary_tables": "OFF",
+    "innodb_encryption_rotate_key_age": "1",
+    "innodb_encryption_rotation_iops": "100",
+    "innodb_encryption_threads": "0",
+    "innodb_fast_shutdown": "1",
+    "innodb_fatal_semaphore_wait_threshold": "600",
+    "innodb_file_per_table": "ON",
+    "innodb_fill_factor": "100",
+    "innodb_flush_log_at_timeout": "1",
+    "innodb_flush_log_at_trx_commit": "1",
+    "innodb_flush_method": "O_DIRECT",
+    "innodb_flush_neighbors": "1",
+    "innodb_flush_sync": "ON",
+    "innodb_flushing_avg_loops": "30",
+    "innodb_force_primary_key": "OFF",
+    "innodb_force_recovery": "0",
+    "innodb_ft_aux_table": "",
+    "innodb_ft_cache_size": "8000000",
+    "innodb_ft_enable_diag_print": "OFF",
+    "innodb_ft_enable_stopword": "ON",
+    "innodb_ft_max_token_size": "84",
+    "innodb_ft_min_token_size": "3",
+    "innodb_ft_num_word_optimize": "2000",
+    "innodb_ft_result_cache_limit": "2000000000",
+    "innodb_ft_server_stopword_table": "",
+    "innodb_ft_sort_pll_degree": "2",
+    "innodb_ft_total_cache_size": "640000000",
+    "innodb_ft_user_stopword_table": "",
+    "innodb_immediate_scrub_data_uncompressed": "OFF",
+    "innodb_index_shrink": "ON",
+    "innodb_instant_alter_column_allowed": "add_drop_reorder",
+    "innodb_io_capacity": "200",
+    "innodb_io_capacity_max": "2000",
+    "innodb_linux_aio": "auto",
+    "innodb_lock_wait_timeout": "50",
+    "innodb_log_buffer_size": "16777216",
+    "innodb_log_checkpoint_now": "OFF",
+    "innodb_log_file_buffering": "OFF",
+    "innodb_log_file_mmap": "OFF",
+    "innodb_log_file_size": "1073741824",
+    "innodb_log_file_write_through": "OFF",
+    "innodb_log_group_home_dir": "./",
+    "innodb_log_spin_wait_delay": "0",
+    "innodb_log_write_ahead_size": "4096",
+    "innodb_lru_flush_size": "0",
+    "innodb_lru_scan_depth": "1536",
+    "innodb_max_dirty_pages_pct": "90.000000",
+    "innodb_max_dirty_pages_pct_lwm": "0.000000",
+    "innodb_max_purge_lag": "0",
+    "innodb_max_purge_lag_delay": "0",
+    "innodb_max_purge_lag_wait": "4294967295",
+    "innodb_max_undo_log_size": "10485760",
+    "innodb_monitor_disable": "",
+    "innodb_monitor_enable": "",
+    "innodb_monitor_reset": "",
+    "innodb_monitor_reset_all": "",
+    "innodb_old_blocks_pct": "37",
+    "innodb_old_blocks_time": "1000",
+    "innodb_online_alter_log_max_size": "134217728",
+    "innodb_open_files": "2000",
+    "innodb_optimize_fulltext_only": "OFF",
+    "innodb_page_size": "16384",
+    "innodb_prefix_index_cluster_optimization": "OFF",
+    "innodb_print_all_deadlocks": "OFF",
+    "innodb_purge_batch_size": "127",
+    "innodb_purge_rseg_truncate_frequency": "128",
+    "innodb_purge_threads": "4",
+    "innodb_random_read_ahead": "OFF",
+    "innodb_read_ahead_threshold": "56",
+    "innodb_read_io_threads": "4",
+    "innodb_read_only": "OFF",
+    "innodb_read_only_compressed": "OFF",
+    "innodb_rollback_on_timeout": "OFF",
+    "innodb_snapshot_isolation": "ON",
+    "innodb_sort_buffer_size": "1048576",
+    "innodb_spin_wait_delay": "4",
+    "innodb_stats_auto_recalc": "ON",
+    "innodb_stats_include_delete_marked": "OFF",
+    "innodb_stats_method": "nulls_equal",
+    "innodb_stats_modified_counter": "0",
+    "innodb_stats_on_metadata": "OFF",
+    "innodb_stats_persistent": "ON",
+    "innodb_stats_persistent_sample_pages": "20",
+    "innodb_stats_traditional": "ON",
+    "innodb_stats_transient_sample_pages": "8",
+    "innodb_status_output": "OFF",
+    "innodb_status_output_locks": "OFF",
+    "innodb_strict_mode": "ON",
+    "innodb_sync_spin_loops": "30",
+    "innodb_table_locks": "ON",
+    "innodb_temp_data_file_path": "ibtmp1:12M:autoextend",
+    "innodb_tmpdir": "",
+    "innodb_truncate_temporary_tablespace_now": "OFF",
+    "innodb_undo_directory": "./",
+    "innodb_undo_log_truncate": "OFF",
+    "innodb_undo_tablespaces": "3",
+    "innodb_use_atomic_writes": "ON",
+    "innodb_use_native_aio": "ON",
+    "innodb_write_io_threads": "4",
+    "join_cache_level": "2",
+    "log_bin": "OFF",
+    "max_connections": "256",
+    "optimizer_switch": "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,index_merge_sort_intersection=off,index_condition_pushdown=on,derived_merge=on,derived_with_keys=on,firstmatch=on,loosescan=on,duplicateweedout=on,materialization=on,in_to_exists=on,semijoin=on,partial_match_rowid_merge=on,partial_match_table_scan=on,subquery_cache=on,mrr=off,mrr_cost_based=off,mrr_sort_keys=off,outer_join_with_cache=on,semijoin_with_cache=on,join_cache_incremental=on,join_cache_hashed=on,join_cache_bka=on,optimize_join_buffer_size=on,table_elimination=on,extended_keys=on,exists_to_in=on,orderby_uses_equalities=on,condition_pushdown_for_derived=on,split_materialized=on,condition_pushdown_for_subquery=on,rowid_filter=on,condition_pushdown_from_having=on,not_null_range_scan=off,hash_join_cardinality=on,cset_narrowing=on,sargable_casefold=on,reorder_outer_joins=off",
+    "performance_schema": "OFF",
+    "query_cache_size": "1048576",
+    "query_cache_type": "OFF",
+    "sync_binlog": "0",
+    "table_open_cache": "2000",
+    "thread_handling": "one-thread-per-connection",
+    "transaction_isolation": "REPEATABLE-READ",
+    "tx_isolation": "REPEATABLE-READ",
+    "version": "12.3.4-MariaDB-ubu2404",
+    "version_comment": "mariadb.org binary distribution"
+   }
+  },
+  "mysup": {
+   "answers": {},
+   "cnf": "[mariadbd]\ndatadir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/data\nsocket=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/mysqld.sock\npid-file=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/mysqld.pid\nlog-error=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/error.log\ntmpdir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/tmp\nuser=root\nbasedir=/opt/mysup-servers/mariadb-12.3.4/usr\nplugin_dir=/opt/mysup-servers/mariadb-12.3.4/usr/lib/mysql/plugin\nskip-networking\ncharacter-set-server=latin1\ncollation-server=latin1_swedish_ci\nmax_connections=256\ninnodb_buffer_pool_load_at_startup=OFF\ninnodb_buffer_pool_dump_at_shutdown=OFF\ninnodb_buffer_pool_size=33554432\nplugin_dir=/home/user/mysup/engine/build\nplugin_maturity=experimental\nplugin-load-add=ha_mysup.so\n",
+   "explain": {
+    "distinct100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where; Using temporary; Using filesort\n",
+    "oltp_point_select": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\tconst\tPRIMARY\tPRIMARY\t4\tconst\t1\t\n",
+    "order100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where; Using filesort\n",
+    "range100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where\n",
+    "select_random_points": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tk_1\tk_1\t4\tNULL\t16\tUsing where\n",
+    "select_random_ranges": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tk_1\tk_1\t4\tNULL\t90\tUsing where; Using index\n",
+    "sum100": "id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra\n1\tSIMPLE\tsbtest1\trange\tPRIMARY\tPRIMARY\t4\tNULL\t100\tUsing where\n"
+   },
+   "load": {
+    "bytes": {
+     "datadir": 7997644800,
+     "table": 7846952960
+    },
+    "cnf": "[mariadbd]\ndatadir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/data\nsocket=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/mysqld.sock\npid-file=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/mysqld.pid\nlog-error=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/error.log\ntmpdir=/var/tmp/mysup-bench/mariadb-12.3.4/limit-mysup/tmp\nuser=root\nbasedir=/opt/mysup-servers/mariadb-12.3.4/usr\nplugin_dir=/opt/mysup-servers/mariadb-12.3.4/usr/lib/mysql/plugin\nskip-networking\ncharacter-set-server=latin1\ncollation-server=latin1_swedish_ci\nmax_connections=256\ninnodb_buffer_pool_load_at_startup=OFF\ninnodb_buffer_pool_dump_at_shutdown=OFF\ninnodb_buffer_pool_size=33554432\nplugin_dir=/home/user/mysup/engine/build\nplugin_maturity=experimental\nplugin-load-add=ha_mysup.so\n",
+    "count": 16000000,
+    "fingerprint": [
+     "16000000",
+     "128000008000000",
+     "127961883109055",
+     "34357737428444173",
+     "34357976429567494"
+    ],
+    "insert_wall_s": 138.559174623,
+    "loader": "74c7fb51fe06f784 seed 20261126",
+    "plugin": "791ebd354102d2a6",
+    "rest": {
+     "table": 7846952960,
+     "table_before": 4360769536,
+     "wall_s": 32.06646823799997
+    },
+    "rows": 16000000,
+    "server_cpu_s": 153.658882643,
+    "settle_wall_s": 2.2189051129998916
+   },
+   "malloc": "the C library's",
+   "mysup": {
+    "Mysup_core_abi": "4",
+    "Mysup_supdb_commit": "da58b00c823a6d706c0e280cc0fb026b14b6aa46",
+    "Mysup_z_attached": "0",
+    "Mysup_z_auto_inert": "0",
+    "Mysup_z_block_willneeds": "0",
+    "Mysup_z_build_bytes": "0",
+    "Mysup_z_build_wall_us": "0",
+    "Mysup_z_builds": "0",
+    "Mysup_z_census_busy_ns": "0",
+    "Mysup_z_census_cpu_ns": "0",
+    "Mysup_z_census_mixed": "0",
+    "Mysup_z_census_moved": "0",
+    "Mysup_z_census_read_faults": "0",
+    "Mysup_z_census_reads": "0",
+    "Mysup_z_census_scan_faults": "0",
+    "Mysup_z_census_scans": "0",
+    "Mysup_z_census_stamped": "0",
+    "Mysup_z_census_t_f_ns": "0",
+    "Mysup_z_census_t_hit_ns": "0",
+    "Mysup_z_census_t_hit_scan_ns": "0",
+    "Mysup_z_census_t_z_ns": "0",
+    "Mysup_z_census_t_z_scan_ns": "0",
+    "Mysup_z_census_windows": "0",
+    "Mysup_z_counts": "0",
+    "Mysup_z_cover_looks": "0",
+    "Mysup_z_fallbacks": "0",
+    "Mysup_z_file_bytes": "0",
+    "Mysup_z_footprint_bytes": "0",
+    "Mysup_z_form_files": "0",
+    "Mysup_z_gate": "0",
+    "Mysup_z_hot_back": "0",
+    "Mysup_z_hot_raw": "0",
+    "Mysup_z_hot_raw_now": "0",
+    "Mysup_z_model_hash_bytes": "0",
+    "Mysup_z_model_record_bytes": "0",
+    "Mysup_z_model_whole_bytes": "0",
+    "Mysup_z_nopage_reads": "0",
+    "Mysup_z_partitions": "0",
+    "Mysup_z_phase": "0",
+    "Mysup_z_prefetches": "0",
+    "Mysup_z_raw_dropped": "0",
+    "Mysup_z_raw_scans": "0",
+    "Mysup_z_rawserves": "0",
+    "Mysup_z_reads": "0",
+    "Mysup_z_resident_bytes": "0",
+    "Mysup_z_scans": "0",
+    "Mysup_z_sel_exit_e1": "0",
+    "Mysup_z_sel_exit_e2": "0",
+    "Mysup_z_sel_exit_e3": "0",
+    "Mysup_z_sel_installs": "0",
+    "Mysup_z_sel_switches": "0",
+    "Mysup_z_sel_t_f_ns": "0",
+    "Mysup_z_sel_t_hit_ns": "0",
+    "Mysup_z_sel_t_hit_scan_ns": "0",
+    "Mysup_z_sel_t_z_ns": "0",
+    "Mysup_z_sel_t_z_scan_ns": "0",
+    "Mysup_z_sel_threads": "0",
+    "Mysup_z_sel_trials": "0",
+    "Mysup_z_sel_trials_back": "0",
+    "Mysup_z_willneed_asks": "0"
+   },
+   "variables": {
+    "character_set_server": "latin1",
+    "collation_server": "latin1_swedish_ci",
+    "innodb_adaptive_flushing": "ON",
+    "innodb_adaptive_flushing_lwm": "10.000000",
+    "innodb_adaptive_hash_index": "OFF",
+    "innodb_adaptive_hash_index_cells": "16381",
+    "innodb_adaptive_hash_index_parts": "8",
+    "innodb_alter_copy_bulk": "ON",
+    "innodb_autoextend_increment": "64",
+    "innodb_autoinc_lock_mode": "1",
+    "innodb_binlog_state_interval": "2097152",
+    "innodb_buf_dump_status_frequency": "0",
+    "innodb_buffer_pool_chunk_size": "0",
+    "innodb_buffer_pool_dump_at_shutdown": "OFF",
+    "innodb_buffer_pool_dump_now": "OFF",
+    "innodb_buffer_pool_dump_pct": "25",
+    "innodb_buffer_pool_filename": "ib_buffer_pool",
+    "innodb_buffer_pool_in_core_dump": "OFF",
+    "innodb_buffer_pool_load_abort": "OFF",
+    "innodb_buffer_pool_load_at_startup": "OFF",
+    "innodb_buffer_pool_load_now": "OFF",
+    "innodb_buffer_pool_size": "33554432",
+    "innodb_buffer_pool_size_auto_min": "8796093022208",
+    "innodb_buffer_pool_size_max": "8796093022208",
+    "innodb_checksum_algorithm": "full_crc32",
+    "innodb_cmp_per_index_enabled": "OFF",
+    "innodb_compression_algorithm": "zlib",
+    "innodb_compression_default": "OFF",
+    "innodb_compression_failure_threshold_pct": "5",
+    "innodb_compression_level": "6",
+    "innodb_compression_pad_pct_max": "50",
+    "innodb_data_file_buffering": "OFF",
+    "innodb_data_file_path": "ibdata1:12M:autoextend",
+    "innodb_data_file_write_through": "OFF",
+    "innodb_data_home_dir": "",
+    "innodb_deadlock_detect": "ON",
+    "innodb_deadlock_report": "full",
+    "innodb_default_encryption_key_id": "1",
+    "innodb_default_row_format": "dynamic",
+    "innodb_disable_sort_file_cache": "OFF",
+    "innodb_doublewrite": "ON",
+    "innodb_encrypt_log": "OFF",
+    "innodb_encrypt_tables": "OFF",
+    "innodb_encrypt_temporary_tables": "OFF",
+    "innodb_encryption_rotate_key_age": "1",
+    "innodb_encryption_rotation_iops": "100",
+    "innodb_encryption_threads": "0",
+    "innodb_fast_shutdown": "1",
+    "innodb_fatal_semaphore_wait_threshold": "600",
+    "innodb_file_per_table": "ON",
+    "innodb_fill_factor": "100",
+    "innodb_flush_log_at_timeout": "1",
+    "innodb_flush_log_at_trx_commit": "1",
+    "innodb_flush_method": "O_DIRECT",
+    "innodb_flush_neighbors": "1",
+    "innodb_flush_sync": "ON",
+    "innodb_flushing_avg_loops": "30",
+    "innodb_force_primary_key": "OFF",
+    "innodb_force_recovery": "0",
+    "innodb_ft_aux_table": "",
+    "innodb_ft_cache_size": "8000000",
+    "innodb_ft_enable_diag_print": "OFF",
+    "innodb_ft_enable_stopword": "ON",
+    "innodb_ft_max_token_size": "84",
+    "innodb_ft_min_token_size": "3",
+    "innodb_ft_num_word_optimize": "2000",
+    "innodb_ft_result_cache_limit": "2000000000",
+    "innodb_ft_server_stopword_table": "",
+    "innodb_ft_sort_pll_degree": "2",
+    "innodb_ft_total_cache_size": "640000000",
+    "innodb_ft_user_stopword_table": "",
+    "innodb_immediate_scrub_data_uncompressed": "OFF",
+    "innodb_index_shrink": "ON",
+    "innodb_instant_alter_column_allowed": "add_drop_reorder",
+    "innodb_io_capacity": "200",
+    "innodb_io_capacity_max": "2000",
+    "innodb_linux_aio": "auto",
+    "innodb_lock_wait_timeout": "50",
+    "innodb_log_buffer_size": "16777216",
+    "innodb_log_checkpoint_now": "OFF",
+    "innodb_log_file_buffering": "OFF",
+    "innodb_log_file_mmap": "OFF",
+    "innodb_log_file_size": "100663296",
+    "innodb_log_file_write_through": "OFF",
+    "innodb_log_group_home_dir": "./",
+    "innodb_log_spin_wait_delay": "0",
+    "innodb_log_write_ahead_size": "4096",
+    "innodb_lru_flush_size": "0",
+    "innodb_lru_scan_depth": "1536",
+    "innodb_max_dirty_pages_pct": "90.000000",
+    "innodb_max_dirty_pages_pct_lwm": "0.000000",
+    "innodb_max_purge_lag": "0",
+    "innodb_max_purge_lag_delay": "0",
+    "innodb_max_purge_lag_wait": "4294967295",
+    "innodb_max_undo_log_size": "10485760",
+    "innodb_monitor_disable": "",
+    "innodb_monitor_enable": "",
+    "innodb_monitor_reset": "",
+    "innodb_monitor_reset_all": "",
+    "innodb_old_blocks_pct": "37",
+    "innodb_old_blocks_time": "1000",
+    "innodb_online_alter_log_max_size": "134217728",
+    "innodb_open_files": "2000",
+    "innodb_optimize_fulltext_only": "OFF",
+    "innodb_page_size": "16384",
+    "innodb_prefix_index_cluster_optimization": "OFF",
+    "innodb_print_all_deadlocks": "OFF",
+    "innodb_purge_batch_size": "127",
+    "innodb_purge_rseg_truncate_frequency": "128",
+    "innodb_purge_threads": "4",
+    "innodb_random_read_ahead": "OFF",
+    "innodb_read_ahead_threshold": "56",
+    "innodb_read_io_threads": "4",
+    "innodb_read_only": "OFF",
+    "innodb_read_only_compressed": "OFF",
+    "innodb_rollback_on_timeout": "OFF",
+    "innodb_snapshot_isolation": "ON",
+    "innodb_sort_buffer_size": "1048576",
+    "innodb_spin_wait_delay": "4",
+    "innodb_stats_auto_recalc": "ON",
+    "innodb_stats_include_delete_marked": "OFF",
+    "innodb_stats_method": "nulls_equal",
+    "innodb_stats_modified_counter": "0",
+    "innodb_stats_on_metadata": "OFF",
+    "innodb_stats_persistent": "ON",
+    "innodb_stats_persistent_sample_pages": "20",
+    "innodb_stats_traditional": "ON",
+    "innodb_stats_transient_sample_pages": "8",
+    "innodb_status_output": "OFF",
+    "innodb_status_output_locks": "OFF",
+    "innodb_strict_mode": "ON",
+    "innodb_sync_spin_loops": "30",
+    "innodb_table_locks": "ON",
+    "innodb_temp_data_file_path": "ibtmp1:12M:autoextend",
+    "innodb_tmpdir": "",
+    "innodb_truncate_temporary_tablespace_now": "OFF",
+    "innodb_undo_directory": "./",
+    "innodb_undo_log_truncate": "OFF",
+    "innodb_undo_tablespaces": "3",
+    "innodb_use_atomic_writes": "ON",
+    "innodb_use_native_aio": "ON",
+    "innodb_write_io_threads": "4",
+    "join_cache_level": "2",
+    "log_bin": "OFF",
+    "max_connections": "256",
+    "optimizer_switch": "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,index_merge_sort_intersection=off,index_condition_pushdown=on,derived_merge=on,derived_with_keys=on,firstmatch=on,loosescan=on,duplicateweedout=on,materialization=on,in_to_exists=on,semijoin=on,partial_match_rowid_merge=on,partial_match_table_scan=on,subquery_cache=on,mrr=off,mrr_cost_based=off,mrr_sort_keys=off,outer_join_with_cache=on,semijoin_with_cache=on,join_cache_incremental=on,join_cache_hashed=on,join_cache_bka=on,optimize_join_buffer_size=on,table_elimination=on,extended_keys=on,exists_to_in=on,orderby_uses_equalities=on,condition_pushdown_for_derived=on,split_materialized=on,condition_pushdown_for_subquery=on,rowid_filter=on,condition_pushdown_from_having=on,not_null_range_scan=off,hash_join_cardinality=on,cset_narrowing=on,sargable_casefold=on,reorder_outer_joins=off",
+    "performance_schema": "OFF",
+    "query_cache_size": "1048576",
+    "query_cache_type": "OFF",
+    "sync_binlog": "0",
+    "table_open_cache": "2000",
+    "thread_handling": "one-thread-per-connection",
+    "transaction_isolation": "REPEATABLE-READ",
+    "tx_isolation": "REPEATABLE-READ",
+    "version": "12.3.4-MariaDB-ubu2404",
+    "version_comment": "mariadb.org binary distribution"
+   }
+  }
+ },
+ "condition": "limit",
+ "condition_def": {
+  "cache": 671088640,
+  "limit": 1073741824,
+  "malloc": {
+   "myrocks": "libjemalloc.so.2"
+  },
+  "preload": false,
+  "rows": 16000000,
+  "warmup": 30
+ },
+ "floors": {
+  "end": {
+   "cpu": {
+    "cpu_over_wall": 0.9920090236643769,
+    "iters_per_cpu_s": 9081267.986056514
+   },
+   "disk_read_16k": {
+    "block_bytes": 16384,
+    "mean_us": 44.410044500000005,
+    "p50_us": 41.661,
+    "p99_us": 84.85,
+    "reads": 2000
+   }
+  },
+  "pass 0 before innodb": {
+   "cpu": {
+    "cpu_over_wall": 0.9955470379534989,
+    "iters_per_cpu_s": 9670197.551140722
+   },
+   "disk_read_16k": {
+    "block_bytes": 16384,
+    "mean_us": 55.0728525,
+    "p50_us": 48.005,
+    "p99_us": 207.04,
+    "reads": 2000
+   }
+  },
+  "pass 0 before mysup": {
+   "cpu": {
+    "cpu_over_wall": 0.9896361903274336,
+    "iters_per_cpu_s": 9081487.063369546
+   },
+   "disk_read_16k": {
+    "block_bytes": 16384,
+    "mean_us": 50.866027,
+    "p50_us": 43.566,
+    "p99_us": 190.692,
+    "reads": 2000
+   }
+  }
+ },
+ "host": {
+  "block_device": "/sys/devices/pci0000:00/0000:00:02.0/virtio1/block/vda",
+  "cpu_model": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "kernel": "6.18.44-fc-v3140",
+  "mem_bytes": 16868478976,
+  "os": "Ubuntu 24.04.5 LTS",
+  "vcpus": 4
+ },
+ "passes": 1,
+ "profiles": [
+  {
+   "arm": "innodb",
+   "by_clock": {
+    "kernel": {},
+    "owners": {}
+   },
+   "by_thread": {
+    "one_connection": 80301,
+    "page_cleaner": 461,
+    "statement_timer": 1
+   },
+   "hz": 1999,
+   "kernel": {
+    "innodb": 23279,
+    "server": 18655
+   },
+   "own_threads": {
+    "innodb": 461
+   },
+   "owners": {
+    "innodb": 38389,
+    "server": 42374
+   },
+   "pass": 0,
+   "rooted": 80763,
+   "samples": 80763,
+   "seconds": 20,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.29,
+    "lat_max_ms": 5.48,
+    "lat_min_ms": 0.04,
+    "lat_p99_ms": 0.7,
+    "other": 0,
+    "qps_by_second": [
+     16220.28,
+     15891.54,
+     15127.96,
+     12881.78,
+     13271.45,
+     12880.74,
+     13379.15,
+     13637.47,
+     13212.59,
+     13423.55,
+     13422.3,
+     13248.33,
+     13038.39,
+     12869.57,
+     13325.46,
+     13385.48,
+     13063.21,
+     13445.1,
+     13534.06,
+     13203.94,
+     13350.53,
+     12854.92,
+     13425.05,
+     16835.02
+    ],
+    "queries": 328955,
+    "reads": 328955,
+    "reconnects": 0,
+    "seconds": 24.0021,
+    "tps_by_second": [
+     16220.28,
+     15891.54,
+     15127.96,
+     12881.78,
+     13271.45,
+     12880.74,
+     13379.15,
+     13637.47,
+     13212.59,
+     13423.55,
+     13422.3,
+     13248.33,
+     13038.39,
+     12869.57,
+     13325.46,
+     13385.48,
+     13063.21,
+     13445.1,
+     13534.06,
+     13203.94,
+     13350.53,
+     12854.92,
+     13425.05,
+     16835.02
+    ],
+    "transactions": 328955,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      27752
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      6859
+     ],
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      1384
+     ],
+     [
+      "ha_innobase::multi_range_read_info_const(unsigned int, st_range_seq_if*, void*, unsigned int, unsigned int*, unsigned int*, unsigned long long, Cost_estimate*)",
+      511
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      234
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      150
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      130
+     ],
+     [
+      "ha_innobase::multi_range_read_next(void**)",
+      120
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      113
+     ],
+     [
+      "ha_innobase::index_next(unsigned char*)",
+      108
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      90
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      67
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      66
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      64
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      52
+     ],
+     [
+      "ha_innobase::index_flags(unsigned int, unsigned int, bool) const",
+      38
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      28
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      27
+     ],
+     [
+      "ha_innobase::index_end()",
+      26
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      22
+     ],
+     [
+      "ha_innobase::reset()",
+      21
+     ],
+     [
+      "ha_innobase::multi_range_read_init(st_range_seq_if*, void*, unsigned int, unsigned int, st_handler_buffer*)",
+      14
+     ],
+     [
+      "ha_innobase::index_init(unsigned int, bool)",
+      13
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      12
+     ],
+     [
+      "ha_innobase::unlock_row()",
+      11
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "finish_task_switch.isra.0",
+      7426
+     ],
+     [
+      "iowrite16",
+      5782
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      2082
+     ],
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      1615
+     ],
+     [
+      "handle_softirqs",
+      1107
+     ],
+     [
+      "crc32_avx512(unsigned int, char const*, unsigned long, crc32_tab const&)",
+      966
+     ],
+     [
+      "gup_fast_fallback",
+      884
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      811
+     ],
+     [
+      "page_rec_get_n_recs_before(unsigned char const*)",
+      777
+     ],
+     [
+      "row_sel_field_store_in_mysql_format_func(unsigned char*, mysql_row_templ_t const*, unsigned char const*, unsigned long)",
+      687
+     ],
+     [
+      "__memcmp_evex_movbe",
+      633
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      529
+     ],
+     [
+      "void rec_init_offsets_comp_ordinary<false, false>(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, dict_col_t::def_t const*, rec_leaf_format)",
+      521
+     ],
+     [
+      "row_sel_store_mysql_field(unsigned char*, row_prebuilt_t*, unsigned char const*, dict_index_t const*, unsigned short const*, unsigned long, mysql_row_templ_t const*)",
+      468
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      433
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      432
+     ],
+     [
+      "row_sel_store_mysql_rec(unsigned char*, row_prebuilt_t*, unsigned char const*, dtuple_t const*, bool, dict_index_t const*, unsigned short const*)",
+      375
+     ],
+     [
+      "__iomap_dio_rw",
+      338
+     ],
+     [
+      "mod_delayed_work_on",
+      330
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      297
+     ],
+     [
+      "ha_innobase::general_fetch(unsigned char*, unsigned int, unsigned int)",
+      281
+     ],
+     [
+      "blk_mq_dispatch_list",
+      278
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      277
+     ],
+     [
+      "row_sel_clust_sees(unsigned char const*, dict_index_t const&, unsigned short const*, ReadView const&)",
+      239
+     ],
+     [
+      "rec_get_offsets_func(unsigned char const*, dict_index_t const*, unsigned short*, unsigned long, unsigned long, mem_block_info_t**)",
+      228
+     ]
+    ],
+    "server": [
+     [
+      "_raw_spin_unlock_irqrestore",
+      8596
+     ],
+     [
+      "finish_task_switch.isra.0",
+      4191
+     ],
+     [
+      "handle_softirqs",
+      1702
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      983
+     ],
+     [
+      "ull2dec.part.0.lto_priv.0",
+      960
+     ],
+     [
+      "do_add.lto_priv.0",
+      576
+     ],
+     [
+      "evaluate_join_record(JOIN*, st_join_table*, int) [clone .lto_priv.0]",
+      548
+     ],
+     [
+      "end_send_group(JOIN*, st_join_table*, bool)",
+      503
+     ],
+     [
+      "Item_func_between::val_int_cmp_int()",
+      402
+     ],
+     [
+      "Item_param::PValue::val_int(Type_std_attributes const*) const",
+      380
+     ],
+     [
+      "handler::ha_index_next(unsigned char*)",
+      363
+     ],
+     [
+      "Item_field::val_decimal(my_decimal*)",
+      304
+     ],
+     [
+      "Item_field::val_int()",
+      302
+     ],
+     [
+      "Aggregator_simple::arg_val_decimal(my_decimal*)",
+      297
+     ],
+     [
+      "Aggregator_simple::arg_is_null(bool)",
+      294
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      274
+     ],
+     [
+      "Item_sum_sum::add_helper(bool)",
+      259
+     ],
+     [
+      "Type_handler_fbt<UUID<false>, Type_collection_uuid>::Field_fbt::key_type() const",
+      259
+     ],
+     [
+      "Item_param::val_int()",
+      246
+     ],
+     [
+      "QUICK_RANGE_SELECT::get_next()",
+      244
+     ],
+     [
+      "rr_quick(READ_RECORD*)",
+      239
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      233
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      211
+     ],
+     [
+      "do_syscall_64",
+      209
+     ],
+     [
+      "Mrr_simple_index_reader::get_next(void**)",
+      209
+     ]
+    ]
+   },
+   "window_read_ios": 583327,
+   "window_read_ms": 29269,
+   "window_server_cpu_s": 44.332089844,
+   "window_wall_s": 21.84842846400079,
+   "workload": "sum100"
+  },
+  {
+   "arm": "innodb",
+   "by_clock": {
+    "kernel": {},
+    "owners": {}
+   },
+   "by_thread": {
+    "one_connection": 74088,
+    "page_cleaner": 364
+   },
+   "hz": 1999,
+   "kernel": {
+    "innodb": 17918,
+    "server": 28287
+   },
+   "own_threads": {
+    "innodb": 364
+   },
+   "owners": {
+    "innodb": 25944,
+    "server": 48508
+   },
+   "pass": 0,
+   "rooted": 74452,
+   "samples": 74452,
+   "seconds": 20,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.17,
+    "lat_max_ms": 6.57,
+    "lat_min_ms": 0.02,
+    "lat_p99_ms": 0.49,
+    "other": 0,
+    "qps_by_second": [
+     30131.06,
+     32755.57,
+     27364.33,
+     23296.68,
+     24106.52,
+     22359.16,
+     23485.36,
+     21279.32,
+     21512.38,
+     22160.2,
+     23573.82,
+     22814.3,
+     21781.41,
+     21803.26,
+     19750.37,
+     21545.06,
+     22762.94,
+     22058.25,
+     21514.57,
+     22272.65,
+     23117.56,
+     21524.79,
+     29260.92,
+     31784.38
+    ],
+    "queries": 574069,
+    "reads": 574069,
+    "reconnects": 0,
+    "seconds": 24.0022,
+    "tps_by_second": [
+     30131.06,
+     32755.57,
+     27364.33,
+     23296.68,
+     24106.52,
+     22359.16,
+     23485.36,
+     21279.32,
+     21512.38,
+     22160.2,
+     23573.82,
+     22814.3,
+     21781.41,
+     21803.26,
+     19750.37,
+     21545.06,
+     22762.94,
+     22058.25,
+     21514.57,
+     22272.65,
+     23117.56,
+     21524.79,
+     29260.92,
+     31784.38
+    ],
+    "transactions": 574069,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "innodb": [
+     [
+      "ha_innobase::index_read(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      23728
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      414
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      238
+     ],
+     [
+      "innobase_commit_ordered_2(trx_t*, THD*)",
+      187
+     ],
+     [
+      "ha_innobase::change_active_index(unsigned int)",
+      155
+     ],
+     [
+      "ha_innobase::info_low(unsigned int, bool)",
+      147
+     ],
+     [
+      "ha_innobase::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      137
+     ],
+     [
+      "ha_innobase::extra(ha_extra_function)",
+      100
+     ],
+     [
+      "innobase_commit(THD*, bool) [clone .lto_priv.0]",
+      99
+     ],
+     [
+      "innobase_trx_init(THD*, trx_t*) [clone .lto_priv.0]",
+      91
+     ],
+     [
+      "ha_innobase::index_end()",
+      89
+     ],
+     [
+      "ha_innobase::column_bitmaps_signal(bool)",
+      48
+     ],
+     [
+      "ha_innobase::table_flags() const",
+      46
+     ],
+     [
+      "ha_innobase::reset()",
+      29
+     ],
+     [
+      "ha_innobase::info(unsigned int)",
+      27
+     ],
+     [
+      "ha_innobase::innobase_get_index(unsigned int)",
+      26
+     ],
+     [
+      "innobase_commit_low(trx_t*)",
+      9
+     ],
+     [
+      "ha_innobase::index_init(unsigned int, bool)",
+      8
+     ],
+     [
+      "ha_innobase::statistics_init(dict_table_t*, bool)",
+      2
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "finish_task_switch.isra.0",
+      5932
+     ],
+     [
+      "iowrite16",
+      5099
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      1166
+     ],
+     [
+      "crc32_avx512(unsigned int, char const*, unsigned long, crc32_tab const&)",
+      879
+     ],
+     [
+      "handle_softirqs",
+      667
+     ],
+     [
+      "buf_page_get_gen(page_id_t, unsigned long, rw_lock_type_t, buf_block_t*, unsigned long, mtr_t*, dberr_t*)",
+      597
+     ],
+     [
+      "gup_fast_fallback",
+      559
+     ],
+     [
+      "int page_cur_dtuple_cmp<false>(dtuple_t const&, unsigned char const*, dict_index_t const&, unsigned short*, unsigned long) [clone .lto_priv.0]",
+      535
+     ],
+     [
+      "__memcmp_evex_movbe",
+      457
+     ],
+     [
+      "btr_cur_t::search_leaf(dtuple_t const*, page_cur_mode_t, btr_latch_mode, mtr_t*)",
+      457
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      409
+     ],
+     [
+      "__iomap_dio_rw",
+      307
+     ],
+     [
+      "page_cur_search_with_match(dtuple_t const*, page_cur_mode_t, unsigned short*, unsigned short*, page_cur_t*, rtr_info*) [clone .constprop.0]",
+      271
+     ],
+     [
+      "mod_delayed_work_on",
+      244
+     ],
+     [
+      "row_search_mvcc(unsigned char*, page_cur_mode_t, row_prebuilt_t*, unsigned long, unsigned long)",
+      239
+     ],
+     [
+      "cmp_dtuple_rec_bytes(unsigned char const*, dict_index_t const&, dtuple_t const&, int*, unsigned long) [clone .lto_priv.0]",
+      212
+     ],
+     [
+      "buf_page_decrypt_after_read(buf_page_t*, fil_node_t const&) [clone .lto_priv.0]",
+      183
+     ],
+     [
+      "blk_mq_dispatch_list",
+      162
+     ],
+     [
+      "__libc_pread",
+      158
+     ],
+     [
+      "cmp_data(unsigned long, unsigned long, bool, unsigned char const*, unsigned long, unsigned char const*, unsigned long)",
+      156
+     ],
+     [
+      "ha_innobase::external_lock(THD*, int)",
+      153
+     ],
+     [
+      "iomap_dio_complete",
+      133
+     ],
+     [
+      "mtr_memo_slot_t::release() const",
+      128
+     ],
+     [
+      "ha_innobase::build_template(bool)",
+      126
+     ],
+     [
+      "trx_t::commit_cleanup()",
+      122
+     ]
+    ],
+    "server": [
+     [
+      "_raw_spin_unlock_irqrestore",
+      12443
+     ],
+     [
+      "finish_task_switch.isra.0",
+      8054
+     ],
+     [
+      "handle_softirqs",
+      1684
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      1292
+     ],
+     [
+      "do_syscall_64",
+      387
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      355
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      331
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      323
+     ],
+     [
+      "pthread_mutex_lock@@GLIBC_2.2.5",
+      299
+     ],
+     [
+      "__vdso_clock_gettime",
+      275
+     ],
+     [
+      "alloc_root",
+      267
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      261
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      245
+     ],
+     [
+      "__send",
+      240
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      234
+     ],
+     [
+      "__memcg_slab_free_hook",
+      220
+     ],
+     [
+      "JOIN::optimize_inner()",
+      218
+     ],
+     [
+      "__libc_recv",
+      216
+     ],
+     [
+      "l_find(LF_SLIST**, charset_info_st const*, unsigned int, unsigned char const*, unsigned long, CURSOR*, LF_PINS*, char (*)(void*, void*))",
+      215
+     ],
+     [
+      "__GI___pthread_disable_asynccancel",
+      212
+     ],
+     [
+      "Item_field::used_tables() const",
+      210
+     ],
+     [
+      "_raw_spin_lock",
+      205
+     ],
+     [
+      "JOIN::prepare(TABLE_LIST*, Item*, unsigned int, st_order*, bool, st_order*, Item*, st_order*, st_select_lex*, st_select_lex_unit*)",
+      198
+     ],
+     [
+      "st_join_table::save_explain_data(Explain_table_access*, unsigned long long, bool, st_join_table*)",
+      198
+     ],
+     [
+      "Prepared_statement::execute(String*, bool, select_result*, Server_side_cursor**)",
+      176
+     ]
+    ]
+   },
+   "window_read_ios": 409785,
+   "window_read_ms": 23413,
+   "window_server_cpu_s": 39.297670986,
+   "window_wall_s": 21.202900309000142,
+   "workload": "oltp_point_select"
+  },
+  {
+   "arm": "mysup",
+   "by_clock": {
+    "kernel": {
+     "supdb": 158
+    },
+    "owners": {
+     "supdb": 370
+    }
+   },
+   "by_thread": {
+    "ib_tpool_worker": 1,
+    "one_connection": 86321,
+    "statement_timer": 1,
+    "supdb-maint": 370
+   },
+   "hz": 1999,
+   "kernel": {
+    "innodb": 1,
+    "mysup_core": 138,
+    "mysup_plugin": 108,
+    "server": 19858,
+    "supdb": 29658
+   },
+   "own_threads": {
+    "innodb": 1,
+    "supdb": 370
+   },
+   "owners": {
+    "innodb": 1,
+    "mysup_core": 1186,
+    "mysup_plugin": 1015,
+    "server": 43436,
+    "supdb": 41055
+   },
+   "pass": 0,
+   "rooted": 86693,
+   "samples": 86693,
+   "seconds": 20,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.31,
+    "lat_max_ms": 5.95,
+    "lat_min_ms": 0.05,
+    "lat_p99_ms": 0.84,
+    "other": 0,
+    "qps_by_second": [
+     14810.88,
+     14905.88,
+     12569.03,
+     12496.9,
+     12778.84,
+     12675.23,
+     12439.09,
+     12589.3,
+     12946.47,
+     12227.86,
+     12416.09,
+     12123.99,
+     12553.6,
+     12400.42,
+     12135.59,
+     12007.0,
+     11162.76,
+     12645.27,
+     12398.74,
+     12246.25,
+     12842.23,
+     12274.92,
+     14095.13,
+     14442.21
+    ],
+    "queries": 306217,
+    "reads": 306217,
+    "reconnects": 0,
+    "seconds": 24.003,
+    "tps_by_second": [
+     14810.88,
+     14905.88,
+     12569.03,
+     12496.9,
+     12778.84,
+     12675.23,
+     12439.09,
+     12589.3,
+     12946.47,
+     12227.86,
+     12416.09,
+     12123.99,
+     12553.6,
+     12400.42,
+     12135.59,
+     12007.0,
+     11162.76,
+     12645.27,
+     12398.74,
+     12246.25,
+     12842.23,
+     12274.92,
+     14095.13,
+     14442.21
+    ],
+    "transactions": 306217,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "mysup_core": [
+     [
+      "<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}",
+      574
+     ],
+     [
+      "mysup_next",
+      295
+     ],
+     [
+      "mysup_counts",
+      107
+     ],
+     [
+      "mysup_begin",
+      94
+     ],
+     [
+      "mysup_seek",
+      62
+     ],
+     [
+      "mysup_next@plt",
+      27
+     ],
+     [
+      "mysup_end",
+      17
+     ],
+     [
+      "mysup_begin@plt",
+      7
+     ],
+     [
+      "mysup_counts@plt",
+      2
+     ],
+     [
+      "mysup_end@plt",
+      1
+     ]
+    ],
+    "mysup_plugin": [
+     [
+      "(anonymous namespace)::ha_mysup::next_entry(unsigned char*)",
+      292
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::read_range_first(st_key_range const*, st_key_range const*, bool, bool)",
+      257
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::index_next(unsigned char*)",
+      194
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::index_read_map(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      84
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      78
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::external_lock(THD*, int)",
+      38
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::index_flags(unsigned int, unsigned int, bool) const",
+      28
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::info(unsigned int)",
+      23
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::reset()",
+      8
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      8
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::table_flags() const",
+      5
+     ]
+    ],
+    "supdb": [
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zpages::view_with",
+      15698
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::scan_at_block::<<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}>",
+      14273
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::flat_loop_avx512",
+      3422
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::holds",
+      1062
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::fast_turn",
+      812
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::zcensus_end",
+      586
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::scan_blocks::<<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}>",
+      526
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::open_group_with",
+      489
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::scan::<<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}>",
+      444
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zpages::ZFence>::entry_of",
+      430
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::zcensus_begin_slow",
+      426
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::seek",
+      402
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::wild_copy::<32: usize>",
+      341
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::touch",
+      219
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::leave_slow",
+      199
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::ask_next_group",
+      165
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::admit",
+      157
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zfile::read_budget",
+      115
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zpages::decode_group_with::<supdb[1f46cd4fd930b5e8]::db::zpages::Dec>",
+      87
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::Memo>::recycle",
+      80
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::zmemo_take",
+      79
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zselect::model_populations",
+      77
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::decompress_in_flat",
+      69
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::near_copy",
+      69
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::cache_seek_exact",
+      66
+     ]
+    ]
+   },
+   "top_self": {
+    "innodb": [
+     [
+      "handle_softirqs",
+      1
+     ]
+    ],
+    "mysup_core": [
+     [
+      "<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}",
+      519
+     ],
+     [
+      "mysup_next",
+      220
+     ],
+     [
+      "mysup_begin",
+      86
+     ],
+     [
+      "mysup_counts",
+      80
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      43
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      36
+     ],
+     [
+      "mysup_seek",
+      33
+     ],
+     [
+      "cfree@GLIBC_2.2.5",
+      33
+     ],
+     [
+      "handle_softirqs",
+      33
+     ],
+     [
+      "mysup_next@plt",
+      23
+     ],
+     [
+      "finish_task_switch.isra.0",
+      19
+     ],
+     [
+      "malloc",
+      18
+     ],
+     [
+      "mysup_end",
+      15
+     ],
+     [
+      "mysup_begin@plt",
+      6
+     ],
+     [
+      "_int_free",
+      4
+     ],
+     [
+      "<std[c60ef17cbf7de79f]::hash::random::RandomState as core[62e902411887be45]::hash::BuildHasher>::hash_one::<&u8>",
+      4
+     ],
+     [
+      "<std[c60ef17cbf7de79f]::hash::random::DefaultHasher as core[62e902411887be45]::hash::Hasher>::write",
+      4
+     ],
+     [
+      "__read_end_io",
+      3
+     ],
+     [
+      "mysup_counts@plt",
+      2
+     ],
+     [
+      "sbitmap_queue_clear",
+      1
+     ],
+     [
+      "dd_finish_request",
+      1
+     ],
+     [
+      "mysup_end@plt",
+      1
+     ],
+     [
+      "__schedule",
+      1
+     ],
+     [
+      "blk_update_request",
+      1
+     ]
+    ],
+    "mysup_plugin": [
+     [
+      "(anonymous namespace)::ha_mysup::next_entry(unsigned char*)",
+      247
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::index_next(unsigned char*)",
+      173
+     ],
+     [
+      "handler::ha_index_read_map(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      84
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::index_read_map(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      45
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::records_in_range(unsigned int, st_key_range const*, st_key_range const*, st_page_range*)",
+      42
+     ],
+     [
+      "handle_softirqs",
+      36
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::read_range_first(st_key_range const*, st_key_range const*, bool, bool)",
+      35
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::external_lock(THD*, int)",
+      34
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      31
+     ],
+     [
+      "Field_long::cmp(unsigned char const*, unsigned char const*) const",
+      28
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::index_flags(unsigned int, unsigned int, bool) const",
+      24
+     ],
+     [
+      "key_cmp(st_key_part_info*, unsigned char const*, unsigned int)",
+      24
+     ],
+     [
+      "(anonymous namespace)::tuple_value(st_key_part_info const&, unsigned char const*) [clone .isra.0]",
+      23
+     ],
+     [
+      "Field::key_cmp(unsigned char const*, unsigned int) const",
+      22
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      22
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      21
+     ],
+     [
+      "handler::read_range_first(st_key_range const*, st_key_range const*, bool, bool)",
+      21
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::info(unsigned int)",
+      18
+     ],
+     [
+      "handler::set_end_range(st_key_range const*, handler::enum_range_scan_direction)",
+      15
+     ],
+     [
+      "finish_task_switch.isra.0",
+      14
+     ],
+     [
+      "(anonymous namespace)::keys_between(st_key const&, st_key_range const*, st_key_range const*) [clone .part.0] [clone .isra.0]",
+      13
+     ],
+     [
+      "cfree@GLIBC_2.2.5",
+      10
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::reset()",
+      7
+     ],
+     [
+      "malloc",
+      6
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      6
+     ]
+    ],
+    "server": [
+     [
+      "_raw_spin_unlock_irqrestore",
+      8301
+     ],
+     [
+      "finish_task_switch.isra.0",
+      4251
+     ],
+     [
+      "handle_softirqs",
+      1606
+     ],
+     [
+      "ull2dec.part.0.lto_priv.0",
+      903
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      854
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      535
+     ],
+     [
+      "smp_call_function_many_cond",
+      519
+     ],
+     [
+      "do_add.lto_priv.0",
+      505
+     ],
+     [
+      "evaluate_join_record(JOIN*, st_join_table*, int) [clone .lto_priv.0]",
+      468
+     ],
+     [
+      "end_send_group(JOIN*, st_join_table*, bool)",
+      444
+     ],
+     [
+      "Item_func_between::val_int_cmp_int()",
+      367
+     ],
+     [
+      "_raw_spin_unlock_irq",
+      364
+     ],
+     [
+      "Item_param::PValue::val_int(Type_std_attributes const*) const",
+      350
+     ],
+     [
+      "Aggregator_simple::arg_val_decimal(my_decimal*)",
+      273
+     ],
+     [
+      "Item_field::val_int()",
+      271
+     ],
+     [
+      "handler::ha_index_next(unsigned char*)",
+      268
+     ],
+     [
+      "Aggregator_simple::arg_is_null(bool)",
+      266
+     ],
+     [
+      "Type_handler_fbt<UUID<false>, Type_collection_uuid>::Field_fbt::key_type() const",
+      255
+     ],
+     [
+      "Item_field::val_decimal(my_decimal*)",
+      243
+     ],
+     [
+      "Item_sum_sum::add_helper(bool)",
+      239
+     ],
+     [
+      "Aggregator_simple::add()",
+      237
+     ],
+     [
+      "rr_quick(READ_RECORD*)",
+      226
+     ],
+     [
+      "do_syscall_64",
+      224
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      218
+     ],
+     [
+      "QUICK_RANGE_SELECT::get_next()",
+      208
+     ]
+    ],
+    "supdb": [
+     [
+      "finish_task_switch.isra.0",
+      6679
+     ],
+     [
+      "iowrite16",
+      5219
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::flat_loop_avx512",
+      3036
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      2420
+     ],
+     [
+      "smp_call_function_many_cond",
+      1382
+     ],
+     [
+      "_raw_spin_unlock_irq",
+      1370
+     ],
+     [
+      "handle_softirqs",
+      1184
+     ],
+     [
+      "__memcmp_evex_movbe",
+      1097
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::holds",
+      921
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::fast_turn",
+      723
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::scan_at_block::<<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}>",
+      707
+     ],
+     [
+      "next_uptodate_folio",
+      622
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zpages::view_with",
+      618
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      471
+     ],
+     [
+      "native_write_msr",
+      460
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      420
+     ],
+     [
+      "__send_ipi_mask",
+      413
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zpages::ZFence>::entry_of",
+      390
+     ],
+     [
+      "exc_page_fault",
+      384
+     ],
+     [
+      "xas_load",
+      365
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::scan_blocks::<<mysup_core[8de3689c32e6aab2]::Reader>::turn::{closure#0}>",
+      361
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::open_group_with",
+      312
+     ],
+     [
+      "up_read",
+      311
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::wild_copy::<32: usize>",
+      304
+     ],
+     [
+      "filemap_map_pages",
+      259
+     ]
+    ]
+   },
+   "window_read_ios": 461408,
+   "window_read_ms": 25358,
+   "window_server_cpu_s": 46.017692161,
+   "window_wall_s": 21.323688944000423,
+   "workload": "sum100"
+  },
+  {
+   "arm": "mysup",
+   "by_clock": {
+    "kernel": {
+     "supdb": 155
+    },
+    "owners": {
+     "supdb": 356
+    }
+   },
+   "by_thread": {
+    "one_connection": 79356,
+    "supdb-maint": 356
+   },
+   "hz": 1999,
+   "kernel": {
+    "mysup_core": 512,
+    "mysup_plugin": 29,
+    "server": 30544,
+    "supdb": 21947
+   },
+   "own_threads": {
+    "supdb": 356
+   },
+   "owners": {
+    "mysup_core": 1182,
+    "mysup_plugin": 298,
+    "server": 51647,
+    "supdb": 26585
+   },
+   "pass": 0,
+   "rooted": 79712,
+   "samples": 79712,
+   "seconds": 20,
+   "sysbench": {
+    "ignored_errors": 0,
+    "lat_avg_ms": 0.15,
+    "lat_max_ms": 7.89,
+    "lat_min_ms": 0.02,
+    "lat_p99_ms": 0.45,
+    "other": 0,
+    "qps_by_second": [
+     31825.04,
+     31204.28,
+     23881.19,
+     22411.73,
+     24823.98,
+     26177.91,
+     25115.06,
+     24354.48,
+     26475.48,
+     29002.1,
+     26414.02,
+     26313.11,
+     21379.2,
+     23917.35,
+     30156.51,
+     23006.29,
+     25878.5,
+     26174.05,
+     26492.49,
+     25889.15,
+     25480.21,
+     22799.66,
+     26157.43,
+     33139.68
+    ],
+    "queries": 628528,
+    "reads": 628528,
+    "reconnects": 0,
+    "seconds": 24.0025,
+    "tps_by_second": [
+     31825.04,
+     31204.28,
+     23881.19,
+     22411.73,
+     24823.98,
+     26177.91,
+     25115.06,
+     24354.48,
+     26475.48,
+     29001.1,
+     26415.02,
+     26313.11,
+     21379.2,
+     23917.35,
+     30156.51,
+     23006.29,
+     25878.5,
+     26174.05,
+     26492.49,
+     25889.15,
+     25480.21,
+     22799.66,
+     26157.43,
+     33139.68
+    ],
+    "transactions": 628528,
+    "writes": 0
+   },
+   "threads": 4,
+   "top_owner_frames": {
+    "mysup_core": [
+     [
+      "mysup_get",
+      794
+     ],
+     [
+      "mysup_counts",
+      180
+     ],
+     [
+      "mysup_begin",
+      176
+     ],
+     [
+      "mysup_end",
+      26
+     ],
+     [
+      "mysup_end@plt",
+      4
+     ],
+     [
+      "mysup_begin@plt",
+      1
+     ],
+     [
+      "mysup_counts@plt",
+      1
+     ]
+    ],
+    "mysup_plugin": [
+     [
+      "(anonymous namespace)::ha_mysup::index_read_map(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      120
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::external_lock(THD*, int)",
+      82
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::info(unsigned int)",
+      50
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      25
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::reset()",
+      18
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::table_flags() const",
+      3
+     ]
+    ],
+    "supdb": [
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zpages::view_with",
+      19341
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::zcensus_end",
+      1737
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::zcensus_begin_slow",
+      814
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::locate",
+      779
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zpages::ZFence>::entry_of",
+      629
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::leave_slow",
+      527
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::flat_loop_avx512",
+      509
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::read_sources::<<mysup_core[8de3689c32e6aab2]::Reader>::get::{closure#0}>",
+      337
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::touch",
+      336
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::holds",
+      166
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::part_read_z::<<mysup_core[8de3689c32e6aab2]::Reader>::get::{closure#0}, <supdb[1f46cd4fd930b5e8]::db::Reader>::read_sources<<mysup_core[8de3689c32e6aab2]::Reader>::get::{closure#0}>::{closure#4}>",
+      160
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zpages::seek_group_partly_with",
+      145
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zfile::read_budget",
+      122
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::wild_copy::<32: usize>",
+      102
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::release",
+      83
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::fast_turn",
+      81
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zselect::model_populations",
+      73
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::zmemo_take",
+      72
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::locate::{closure#0}",
+      63
+     ],
+     [
+      "std[c60ef17cbf7de79f]::sys::backtrace::__rust_begin_short_backtrace::<<supdb[1f46cd4fd930b5e8]::db::Db>::go_away::{closure#0}, ()>",
+      60
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::decompress_more_flat",
+      51
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::blob::Blob<supdb[1f46cd4fd930b5e8]::bytes::MmapBytes>>::read_exts::<&mut <mysup_core[8de3689c32e6aab2]::Reader>::get::{closure#0}>",
+      50
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::leave",
+      34
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::admit",
+      29
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Maint>::z_tick",
+      29
+     ]
+    ]
+   },
+   "top_self": {
+    "mysup_core": [
+     [
+      "mysup_begin",
+      162
+     ],
+     [
+      "mysup_counts",
+      153
+     ],
+     [
+      "mysup_get",
+      131
+     ],
+     [
+      "finish_task_switch.isra.0",
+      109
+     ],
+     [
+      "__memcmp_evex_movbe",
+      92
+     ],
+     [
+      "do_syscall_64",
+      86
+     ],
+     [
+      "__getrusage",
+      55
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      55
+     ],
+     [
+      "handle_softirqs",
+      49
+     ],
+     [
+      "_raw_spin_lock",
+      38
+     ],
+     [
+      "get_task_mm",
+      38
+     ],
+     [
+      "_copy_to_user",
+      29
+     ],
+     [
+      "mysup_end",
+      26
+     ],
+     [
+      "clock_gettime@@GLIBC_2.17",
+      23
+     ],
+     [
+      "task_cputime_adjusted",
+      20
+     ],
+     [
+      "getrusage",
+      18
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      17
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      14
+     ],
+     [
+      "mmput",
+      12
+     ],
+     [
+      "__do_sys_getrusage",
+      6
+     ],
+     [
+      "__raw_callee_save___pv_queued_spin_unlock",
+      6
+     ],
+     [
+      "x64_sys_call",
+      6
+     ],
+     [
+      "<std[c60ef17cbf7de79f]::hash::random::RandomState as core[62e902411887be45]::hash::BuildHasher>::hash_one::<&u8>",
+      5
+     ],
+     [
+      "schedule",
+      4
+     ],
+     [
+      "exit_to_user_mode_loop",
+      4
+     ]
+    ],
+    "mysup_plugin": [
+     [
+      "(anonymous namespace)::ha_mysup::index_read_map(unsigned char*, unsigned char const*, unsigned int, ha_rkey_function)",
+      106
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::external_lock(THD*, int)",
+      79
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::info(unsigned int)",
+      41
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::store_lock(THD*, st_thr_lock_data**, thr_lock_type)",
+      21
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::reset()",
+      18
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      9
+     ],
+     [
+      "handle_softirqs",
+      9
+     ],
+     [
+      "finish_task_switch.isra.0",
+      4
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      3
+     ],
+     [
+      "(anonymous namespace)::ha_mysup::table_flags() const",
+      3
+     ],
+     [
+      "<std[c60ef17cbf7de79f]::hash::random::RandomState as core[62e902411887be45]::hash::BuildHasher>::hash_one::<&u8>",
+      1
+     ],
+     [
+      "__blk_mq_end_request",
+      1
+     ],
+     [
+      "kmem_cache_free",
+      1
+     ],
+     [
+      "blk_mq_end_request",
+      1
+     ],
+     [
+      "__schedule",
+      1
+     ]
+    ],
+    "server": [
+     [
+      "_raw_spin_unlock_irqrestore",
+      12004
+     ],
+     [
+      "finish_task_switch.isra.0",
+      9149
+     ],
+     [
+      "handle_softirqs",
+      1800
+     ],
+     [
+      "irqentry_exit_to_user_mode",
+      814
+     ],
+     [
+      "_raw_spin_unlock_irq",
+      541
+     ],
+     [
+      "smp_call_function_many_cond",
+      502
+     ],
+     [
+      "do_syscall_64",
+      405
+     ],
+     [
+      "pthread_mutex_unlock@@GLIBC_2.2.5",
+      379
+     ],
+     [
+      "pthread_mutex_lock@@GLIBC_2.2.5",
+      377
+     ],
+     [
+      "make_join_statistics(JOIN*, List<TABLE_LIST>&, st_dynamic_array*)",
+      366
+     ],
+     [
+      "__memmove_avx512_unaligned_erms",
+      343
+     ],
+     [
+      "__vdso_clock_gettime",
+      274
+     ],
+     [
+      "__send",
+      266
+     ],
+     [
+      "dispatch_command(enum_server_command, THD*, char*, unsigned int, bool)",
+      263
+     ],
+     [
+      "Item_field::used_tables() const",
+      261
+     ],
+     [
+      "alloc_root",
+      246
+     ],
+     [
+      "_raw_spin_lock",
+      235
+     ],
+     [
+      "mysql_execute_command(THD*, bool)",
+      234
+     ],
+     [
+      "JOIN::optimize_stage2()",
+      233
+     ],
+     [
+      "handler::ha_index_read_idx_map(unsigned char*, unsigned int, unsigned char const*, unsigned int, ha_rkey_function)",
+      231
+     ],
+     [
+      "l_find(LF_SLIST**, charset_info_st const*, unsigned int, unsigned char const*, unsigned long, CURSOR*, LF_PINS*, char (*)(void*, void*))",
+      222
+     ],
+     [
+      "__libc_recv",
+      217
+     ],
+     [
+      "__memcg_slab_free_hook",
+      210
+     ],
+     [
+      "JOIN::optimize_inner()",
+      209
+     ],
+     [
+      "tc_acquire_table(THD*, TDC_element*)",
+      197
+     ]
+    ],
+    "supdb": [
+     [
+      "finish_task_switch.isra.0",
+      5905
+     ],
+     [
+      "iowrite16",
+      5113
+     ],
+     [
+      "_raw_spin_unlock_irqrestore",
+      2524
+     ],
+     [
+      "handle_softirqs",
+      736
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZFile>::locate",
+      635
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zpages::ZFence>::entry_of",
+      595
+     ],
+     [
+      "next_uptodate_folio",
+      581
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zlz4::flat_loop_avx512",
+      474
+     ],
+     [
+      "_raw_spin_unlock_irq",
+      424
+     ],
+     [
+      "supdb[1f46cd4fd930b5e8]::db::zpages::view_with",
+      385
+     ],
+     [
+      "xas_load",
+      357
+     ],
+     [
+      "exc_page_fault",
+      350
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::touch",
+      310
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::Reader>::read_sources::<<mysup_core[8de3689c32e6aab2]::Reader>::get::{closure#0}>",
+      300
+     ],
+     [
+      "filemap_map_pages",
+      247
+     ],
+     [
+      "__vdso_clock_gettime",
+      242
+     ],
+     [
+      "do_syscall_64",
+      236
+     ],
+     [
+      "blk_mq_dispatch_list",
+      194
+     ],
+     [
+      "mod_delayed_work_on",
+      187
+     ],
+     [
+      "ext4_sb_block_valid",
+      161
+     ],
+     [
+      "smp_call_function_many_cond",
+      161
+     ],
+     [
+      "<supdb[1f46cd4fd930b5e8]::db::zfile::ZMemo>::holds",
+      152
+     ],
+     [
+      "_raw_spin_lock",
+      147
+     ],
+     [
+      "__raw_callee_save___pv_queued_spin_unlock",
+      131
+     ],
+     [
+      "filemap_read_folio",
+      126
+     ]
+    ]
+   },
+   "window_read_ios": 413978,
+   "window_read_ms": 19768,
+   "window_server_cpu_s": 42.077936703,
+   "window_wall_s": 21.20268113400016,
+   "workload": "oltp_point_select"
+  }
+ ],
+ "reps": 3,
+ "rows": [],
+ "seconds": 20,
+ "server": "/opt/mysup-servers/mariadb-12.3.4/usr/sbin/mariadbd  Ver 12.3.4-MariaDB-ubu2404 for debian-linux-gnu on x86_64 (mariadb.org binary distribution)",
+ "server_tag": "mariadb-12.3.4",
+ "sha": "88c656d",
+ "started": "20261221T133106Z",
+ "sysbench": "sysbench 1.0.20"
+}
