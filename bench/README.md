@@ -96,6 +96,15 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,mysu
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-cold > ../docs/tables/m2-cold.md
 ```
 
+The same cold cell with supdb reading each operation's own faults
+(`runs/m2-op-cold`):
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,mysup-scanahead \
+        --cells oltp_read_only:4 --passes 3 --reps 2 --warmup 30 --out runs/m2-op-cold
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-op-cold > ../docs/tables/m2-op-cold.md
+```
+
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
 write (commit `1de159f`): one run of the twelve read cells in memory,
 `--suite micro,micro4,read --passes 3 --reps 2 --profile $P`.
