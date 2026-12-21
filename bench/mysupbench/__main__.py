@@ -27,6 +27,9 @@ def main():
                    help="workloads to profile with perf after measuring")
     r.add_argument("--profile-threads", type=int, default=1,
                    help="client threads while profiling")
+    r.add_argument("--profile-keep", metavar="DIR",
+                   help="keep each profile's perf.data in DIR, for "
+                   "reading its call chains with perf report")
     r.add_argument("--passes", type=int, default=2,
                    help="times to go round the arms; the host's speed "
                         "drifts, and a pass apart shows it")

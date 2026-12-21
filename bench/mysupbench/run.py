@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -94,6 +95,7 @@ class Run:
         self.reps = reps
         self.seconds = seconds
         self.profile_threads = 1
+        self.profile_keep = None
         self.flavor = Flavor(server_root)
         self.tag = self.flavor.tag()
         self.dev = probes.block_device_of(workdir)
@@ -525,7 +527,15 @@ class Run:
                    sysbench=sysbench.parse(out))
         self.doc["profiles"].append(res)
         self.save()
-        os.unlink(data)
+        if self.profile_keep:
+            os.makedirs(self.profile_keep, exist_ok=True)
+            kept = os.path.join(
+                self.profile_keep,
+                f"{self.condition}-{arm}-{workload}-x{threads}.data")
+            shutil.move(data, kept)
+            log(f"{tag} perf data kept: {kept}")
+        else:
+            os.unlink(data)
         n = res["samples"] or 1
         shares = ", ".join(f"{k} {v / n:.1%}"
                            for k, v in sorted(res["owners"].items()))
@@ -667,6 +677,7 @@ def main_run(args):
             sys.exit(f"unknown arm {arm}")
     run.doc["passes"] = args.passes
     run.profile_threads = args.profile_threads
+    run.profile_keep = args.profile_keep
     for pass_no in range(args.passes):
         last = pass_no == args.passes - 1
         for arm in args.arms.split(","):

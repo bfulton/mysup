@@ -129,6 +129,9 @@ them to `--arms` to measure them again.
 
 `--suite none --profile <workloads> --profile-threads 4` profiles without
 measuring, at a thread count of its own.
+`--profile-keep DIR` keeps each profile's `perf.data` in DIR, named by
+condition, arm, workload and threads, for `perf report -i` to read its
+call chains; without it the data is deleted once attributed.
 
 It needs root: it drops the page cache, makes a cgroup, and attaches perf
 to the server. It needs the cgroup v1 memory controller, which is where the
