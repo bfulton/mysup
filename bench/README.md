@@ -108,6 +108,15 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-op > ../docs/tables/m2-op.md
 ```
 
+The twelve cells again with the engine at supdb's review commit
+`da58b00c` (`runs/m2-review`), the same command:
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --suite micro,micro4,read --passes 3 --reps 2 --warmup 30 --out runs/m2-review
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-review > ../docs/tables/m2-review.md
+```
+
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
 write (commit `1de159f`): one run of the twelve read cells in memory,
 `--suite micro,micro4,read --passes 3 --reps 2 --profile $P`.
