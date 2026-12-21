@@ -11,10 +11,10 @@ crate-type = ["staticlib"]
 
 [dependencies]
 # The commit of supdb the engine is built on: the head of supdb's branch
-# `claude/mysup-project-brief-plqwd7`, main at 4e65e9f with M2's first
-# fixes and the census's per-operation fault readings, not merged yet.
-# bench/supdbrows measured bbe924f.
-supdb = { git = "https://github.com/bfulton/supdb", rev = "1450fb56156d263d67ffc5d249081e3d0d566211" }
+# `claude/pensive-brown-tcugcg`, which holds M2's census changes (its
+# branch `claude/mysup-project-brief-plqwd7` at 1450fb5) merged with the
+# review's, not merged into main yet. bench/supdbrows measured bbe924f.
+supdb = { git = "https://github.com/bfulton/supdb", rev = "da58b00c823a6d706c0e280cc0fb026b14b6aa46" }
 
 # supdb's own release profile. Panics unwind, so that the boundary can
 # catch one and answer an error instead of taking the server down.
