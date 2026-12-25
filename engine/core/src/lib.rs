@@ -18,7 +18,7 @@ const FOUND: c_int = 1;
 const DUPLICATE: c_int = 2;
 const ABI_VERSION: u32 = 4;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
-const SUPDB_REV: &str = "0b5f9c7ffc450688895ec5c2e4ab26b56a7c6f58\0";
+const SUPDB_REV: &str = "f8353ebc9e3c5e6365f33f548783af7f8a515efd\0";
 
 /// Where a table's counts are kept in its store: a key no index's tag
 /// reaches, since a table has far fewer than 254 indexes.
