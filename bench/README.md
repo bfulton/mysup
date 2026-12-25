@@ -117,6 +117,27 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-review > ../docs/tables/m2-review.md
 ```
 
+The twelve cells with supdb's scans asking for their pages, on its branch at
+`0b5f9c7f` (`runs/m2-asks`), and the cells the asks bear on read through three
+commits of supdb over one table in one run (`runs/m2-asks-beside`):
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --suite micro,micro4,read --passes 3 --reps 2 --warmup 30 --out runs/m2-asks
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-asks > ../docs/tables/m2-asks.md
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,mysup-main,mysup-review \
+        --cells sum100:1,range100:1,oltp_read_only:1,select_random_ranges:1,sum100:4,range100:4,oltp_read_only:4,select_random_ranges:4 \
+        --passes 3 --reps 1 --warmup 30 --out runs/m2-asks-beside
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-asks-beside > ../docs/tables/m2-asks-beside.md
+```
+
+`mysup-main` and `mysup-review` read the table `mysup` loaded through a
+plugin over another commit of supdb: its main at `60ed0fcf`, which the branch
+is on and which has no asks, and `da58b00c`. Each is `engine/` in a directory
+of its own with that commit in `core/Cargo.toml`, `core/Cargo.lock` and
+`SUPDB_REV`, built by its own `build.sh` into `engine/build-main` or
+`engine/build-review` here.
+
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
 write (commit `1de159f`): one run of the twelve read cells in memory,
 `--suite micro,micro4,read --passes 3 --reps 2 --profile $P`.

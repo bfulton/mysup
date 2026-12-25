@@ -11,10 +11,14 @@ import os
 MIB = 1 << 20
 GIB = 1 << 30
 
-# Where engine/build.sh leaves ha_mysup.so.
+# Where engine/build.sh leaves ha_mysup.so, and where the builds over other
+# commits of supdb are kept for the arms that read through them.
 ENGINE_BUILD = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "engine",
     "build"))
+ENGINE_BUILDS = {"{mysup}": ENGINE_BUILD,
+                 "{mysup-main}": ENGINE_BUILD + "-main",
+                 "{mysup-review}": ENGINE_BUILD + "-review"}
 
 # -- conditions ----------------------------------------------------------
 #
@@ -255,6 +259,32 @@ ARMS = {
         "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
+    # MySup over another commit of supdb, reading the same table in the same
+    # run, so that what a change of supdb's is worth is not read off two runs
+    # on a host whose speed moved between them. bench/README.md says how the
+    # two are built.
+    "mysup-main": {
+        "engine": "mysup",
+        "title": "MySup on supdb's main, no asks",
+        "settings": INNODB_IDLE + [
+            ("plugin_dir", "{mysup-main}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+        ],
+        "prepare": ["--auto_inc=off"],
+        "rested_table_of": "mysup",
+    },
+    "mysup-review": {
+        "engine": "mysup",
+        "title": "MySup on supdb's review commit",
+        "settings": INNODB_IDLE + [
+            ("plugin_dir", "{mysup-review}"),
+            ("plugin_maturity", "experimental"),
+            ("plugin-load-add", "ha_mysup.so"),
+        ],
+        "prepare": ["--auto_inc=off"],
+        "rested_table_of": "mysup",
+    },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {
         "engine": "blackhole",
@@ -273,7 +303,8 @@ BASELINE_ARMS = ("innodb",)
 # their own.
 CANDIDATE_ARMS = ("mysup", "mysup-off", "mysup-always", "mysup-prefetch",
                   "mysup-always-prefetch", "mysup-scanahead",
-                  "mysup-always-scanahead", "innodb-nodive")
+                  "mysup-always-scanahead", "mysup-main", "mysup-review",
+                  "innodb-nodive")
 
 
 # Where MySQL names a thing differently, or ships it differently. MariaDB
@@ -294,7 +325,7 @@ def arm_settings(arm, cache, kind="mariadb"):
             if (k, v) in MYSQL_DROPS:
                 continue
             k = MYSQL_RENAMES.get(k, k)
-        v = {"{cache}": cache, "{mysup}": ENGINE_BUILD}.get(v, v)
+        v = {"{cache}": cache, **ENGINE_BUILDS}.get(v, v)
         out.append((k, v))
     return out
 

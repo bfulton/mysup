@@ -1,3 +1,4 @@
 build/
+build-*/
 # Written into the source directory by MariaDB's CMake package at configure.
 plugin/mariadb-plugin-*.yml
