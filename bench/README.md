@@ -145,13 +145,15 @@ together, five seconds of each a round:
 python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,mysup-main \
         --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 10 --out runs/m2-turns
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-turns > ../docs/tables/m2-turns.md
+python3 -m mysupbench run --server $S --condition limit --arms mysup,mysup-main \
+        --cells sum100:4,range100:4,sum100:1,range100:1 --turns 16 --passes 2 --time 3 --warmup 10 --out runs/m2-turns-ranges
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-turns-ranges > ../docs/tables/m2-turns-ranges.md
 ```
 
 **Quote a difference of a few percent from turns and from nothing else.** In
 `runs/m2-asks-beside` the arms of a pass are ten minutes apart, and the host
-moved by more than they differ: it has the asks at -5% to +2% of the build
-without them, where turns have the same two builds at 0% to +5%. Arms over
-one table have a copy of it each, so a second such arm needs the table's size
+moved by more than they differ: it has the build with the asks at -5% to +2%
+of the one on supdb's main, and turns find no loss. Arms over one table have a copy of it each, so a second such arm needs the table's size
 again on the disk (`limit-mysup-copy1`, 7 GB).
 
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
