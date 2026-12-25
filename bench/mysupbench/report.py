@@ -19,6 +19,12 @@ How a cell's samples become one number:
     plain mean. An engine that stalls to flush or compact has spent that
     time, and trimming its slow seconds would hide it.
 
+    By turns. Where a run kept its arms' servers up together and measured
+    them by turns (`run --turns`), a cell has a second reading that needs
+    no best tenth: the ratio of two arms within a round, seconds apart,
+    and its geometric mean over the rounds with a 95% interval. That is
+    the number to quote for a difference of a few percent.
+
     Counts (disk reads, their duration) are totals over the cell divided
     by its queries: they are sums, and a sum has no outliers to resist.
 """
@@ -26,6 +32,7 @@ How a cell's samples become one number:
 import collections
 import glob
 import json
+import math
 import os
 import re
 import statistics
@@ -632,6 +639,87 @@ def passes_table(cells, cond):
                  + [f"Pass {i + 1}" for i in range(most)], rows)
 
 
+def interval(ratios):
+    """The geometric mean of the ratios and its 95% interval, by Student's
+    t on their logarithms."""
+    logs = [math.log(r) for r in ratios]
+    n, mid = len(logs), statistics.fmean(logs)
+    z, f = statistics.NormalDist().inv_cdf(0.975), n - 1
+    # Student's quantile from the normal's (Abramowitz and Stegun
+    # 26.7.5): within 0.01 of the tables from five degrees of freedom on.
+    t = (z + (z**3 + z) / (4 * f) + (5 * z**5 + 16 * z**3 + 3 * z)
+         / (96 * f**2) + (3 * z**7 + 19 * z**5 + 17 * z**3 - 15 * z)
+         / (384 * f**3))
+    half = t * statistics.stdev(logs) / math.sqrt(n)
+    return math.exp(mid), math.exp(mid - half), math.exp(mid + half)
+
+
+def turns_of(docs, cond):
+    """The newest run by turns under the condition, as (its arms, {(workload,
+    threads): [{arm: row} a round]}), rounds an arm is missing from left
+    out; or None."""
+    docs = [d for d in docs if d["condition"] == cond and d.get("turns")]
+    if not docs:
+        return None
+    doc = docs[-1]
+    arms, cells = doc["turns"]["arms"], {}
+    for r in doc["rows"]:
+        if "failed" not in r:
+            cells.setdefault((r["workload"], r["threads"]), {}).setdefault(
+                (r["seq"], r["pass"], r["rep"]), {})[r["arm"]] = r
+    return arms, {key: [x for x in rounds.values() if len(x) == len(arms)]
+                  for key, rounds in cells.items()}
+
+
+def turns_table(turns):
+    """MySup beside each arm it took turns with, or the first arm where
+    MySup's default is not among them."""
+    arms, cells = turns
+    one = "mysup" if "mysup" in arms else arms[0]
+    others = [a for a in arms if a != one]
+    title = {a: plan.ARMS[a]["title"] for a in arms}
+
+    def tps(r):
+        return r["transactions"] / r["seconds"]
+    rows = []
+    for (w, t), rounds in cells.items():
+        if len(rounds) < 3:
+            continue
+        row = [w, t, len(rounds)]
+        row += [f"{statistics.fmean(tps(x[a]) for x in rounds):.0f}"
+                for a in [one] + others]
+        for a in others:
+            mid, lo, hi = interval([tps(x[one]) / tps(x[a])
+                                    for x in rounds])
+            row.append(f"{mid - 1:+.1%} [{lo - 1:+.1%}, {hi - 1:+.1%}]")
+        rows.append(row)
+    if not rows:
+        return None
+    return table(["Test", "Threads", "Rounds"]
+                 + [f"{title[a]} tps" for a in [one] + others]
+                 + [f"{title[one]} against {title[a]}" for a in others],
+                 rows)
+
+
+def turns_split_table(turns, doc=None):
+    arms, cells = turns
+    rows = []
+    for (w, t), rounds in cells.items():
+        for a in arms:
+            if not rounds:
+                continue
+            c = Cell(doc, [x[a] for x in rounds])
+            srv = c.cpu_us_total
+            rows.append([
+                w, t, plan.ARMS[a]["title"], us(c.wall_us),
+                us(srv * (1 - c.sys_share)), us(srv * c.sys_share),
+                us(c.client_us), us(c.off_cpu_us), us(c.read_wait_us),
+                f"{c.reads:.2f}", f"{c.read_kb:.1f}"])
+    return table(["Test", "Threads", "Arm", "Thread time", "Server user",
+                  "Server kernel", "Client CPU", "Neither",
+                  "Device time in reads", "Disk reads", "KiB read"], rows)
+
+
 # supdb's name for each phase of its controller, by the number it shows.
 PHASES = ["FITS", "SUSPECT", "building", "COMPACT", "trial"]
 # The gate it publishes to its readers: which form a point read goes to.
@@ -951,6 +1039,18 @@ def main_report(args):
                        "A pass measures each arm once, one after the "
                        "other.\n")
             out.append(t + "\n")
+        turns = turns_of(docs, cond)
+        t = turns_table(turns) if turns else None
+        if t:
+            out.append("### By turns\n")
+            out.append("The arms' servers up together, a run of each arm a "
+                       "round, seconds apart. Transactions per second are "
+                       "the mean of the runs; the ratios are the geometric "
+                       "mean of the rounds' own, with its 95% interval.\n")
+            out.append(t + "\n")
+            out.append("Where a query's time goes in those runs, per "
+                       "query:\n")
+            out.append(turns_split_table(turns) + "\n")
         t = controller_table(docs, cond)
         if t:
             out.append("### What supdb's controller did, cell by cell\n")

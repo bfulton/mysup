@@ -265,7 +265,7 @@ ARMS = {
     # two are built.
     "mysup-main": {
         "engine": "mysup",
-        "title": "MySup on supdb's main, no asks",
+        "title": "MySup on supdb's main",
         "settings": INNODB_IDLE + [
             ("plugin_dir", "{mysup-main}"),
             ("plugin_maturity", "experimental"),

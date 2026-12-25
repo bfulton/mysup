@@ -3,6 +3,7 @@
     cd bench && python3 -m unittest discover tests
 """
 
+import math
 import os
 import sys
 import unittest
@@ -380,6 +381,63 @@ class CellsInOrder(unittest.TestCase):
                     "oltp_point_select:x"):
             with self.assertRaises(SystemExit):
                 cells_named(bad)
+
+
+class ByTurns(unittest.TestCase):
+    """Arms measured by turns: which copy each opens, what may be measured
+    so, and the ratio the rounds come to."""
+
+    class Stub:
+        cond = {"limit": 2**30}
+
+        def _table_arm(self, arm):
+            from mysupbench.run import Run
+            return Run._table_arm(self, arm)
+
+    def test_arms_over_one_table_change_copies_between_starts(self):
+        from mysupbench.run import Run
+        arms = ["innodb", "mysup", "mysup-main"]
+        self.assertEqual(Run._copies(self.Stub(), arms, 0),
+                         {"innodb": 0, "mysup": 0, "mysup-main": 1})
+        self.assertEqual(Run._copies(self.Stub(), arms, 1),
+                         {"innodb": 0, "mysup": 1, "mysup-main": 0})
+
+    def test_what_cannot_be_measured_by_turns_stops_the_run(self):
+        from mysupbench.run import check_turns
+        check_turns(["innodb", "mysup"], [("sum100", 1)], [])
+        for arms, cell, prof in (
+                (["mysup"], "sum100", []),
+                (["mysup", "mysup"], "sum100", []),
+                (["innodb", "mysup"], "oltp_write_only", []),
+                (["innodb", "mysup"], "sum100", ["sum100"])):
+            with self.assertRaises(SystemExit):
+                check_turns(arms, [(cell, 1)], prof)
+
+    def test_the_interval_is_student_s(self):
+        from mysupbench.report import interval
+        mid, lo, hi = interval([math.exp(x) for x in (0, .1, .2, .3, .4, .5)])
+        # t(0.975, 5) is 2.5706; the logs' deviation 0.18708, over sqrt(6).
+        self.assertAlmostEqual(math.log(mid), 0.25, 6)
+        self.assertAlmostEqual(math.log(hi) - 0.25, 2.5706 * 0.076376, 3)
+        self.assertAlmostEqual(0.25 - math.log(lo), 2.5706 * 0.076376, 3)
+
+    def test_a_host_that_halves_moves_no_ratio(self):
+        from mysupbench.report import turns_of, turns_table
+        rows = []
+        for rnd in range(6):
+            slow = 2 if rnd % 2 else 1
+            for arm, tps in (("innodb", 100), ("mysup", 120)):
+                rows.append({"arm": arm, "workload": "sum100", "threads": 1,
+                             "seq": 0, "pass": 0, "rep": rnd, "seconds": 5,
+                             "transactions": 5 * tps // slow})
+        doc = {"condition": "limit", "rows": rows,
+               "turns": {"arms": ["innodb", "mysup"]}}
+        self.assertIsNone(turns_of([dict(doc, turns=None)], "limit"))
+        # A round one arm is missing from is no round.
+        rows.append(dict(rows[0], rep=6))
+        text = turns_table(turns_of([doc], "limit"))
+        self.assertIn("| sum100 | 1 | 6 | 90 | 75 "
+                      "| +20.0% [+20.0%, +20.0%] |", text)
 
 
 class Controller(unittest.TestCase):

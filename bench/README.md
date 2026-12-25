@@ -133,10 +133,26 @@ python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-asks-beside 
 
 `mysup-main` and `mysup-review` read the table `mysup` loaded through a
 plugin over another commit of supdb: its main at `60ed0fcf`, which the branch
-is on and which has no asks, and `da58b00c`. Each is `engine/` in a directory
+is on and whose scans ask for the pages after their first, and `da58b00c`. Each is `engine/` in a directory
 of its own with that commit in `core/Cargo.toml`, `core/Cargo.lock` and
 `SUPDB_REV`, built by its own `build.sh` into `engine/build-main` or
 `engine/build-review` here.
+
+The twelve cells again by turns (`runs/m2-turns`): the three servers up
+together, five seconds of each a round:
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,mysup-main \
+        --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 10 --out runs/m2-turns
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-turns > ../docs/tables/m2-turns.md
+```
+
+**Quote a difference of a few percent from turns and from nothing else.** In
+`runs/m2-asks-beside` the arms of a pass are ten minutes apart, and the host
+moved by more than they differ: it has the asks at -5% to +2% of the build
+without them, where turns have the same two builds at 0% to +5%. Arms over
+one table have a copy of it each, so a second such arm needs the table's size
+again on the disk (`limit-mysup-copy1`, 7 GB).
 
 `runs/m1-first` is the engine before it committed every 10,000 rows of a
 write (commit `1de159f`): one run of the twelve read cells in memory,

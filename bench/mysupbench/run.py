@@ -149,12 +149,18 @@ class Run:
             return plan.ARMS[arm].get("rested_table_of", arm)
         return arm
 
-    def instance(self, arm):
+    def instance(self, arm, copy=0):
+        """The arm's server, over its table, or over a `copy` of it by
+        number: a second server cannot open files the first holds."""
         d = os.path.join(self.workdir, self.tag,
                          f"{self.condition}-{self._table_arm(arm)}")
+        snapdir = os.path.join(d, "snapshot")
+        if copy:
+            d += f"-copy{copy}"
         os.makedirs(d, exist_ok=True)
         inst = Instance(self.flavor, d, f"{self.condition}-{arm}",
                         preload=self.cond["malloc"].get(arm))
+        inst.snapdir = snapdir
         inst.write_cnf(plan.arm_settings(arm, self.cond["cache"],
                                          self.flavor.kind))
         return inst
@@ -314,29 +320,11 @@ class Run:
             cells = [c for c in cells if c[0] in plan.BLACKHOLE_WORKLOADS]
             profile_cells = [c for c in profile_cells
                              if c in plan.BLACKHOLE_WORKLOADS]
-        info = {"load": load, "cnf": inst.cnf_text(),
-                "malloc": inst.preload or "the C library's"}
-        self.doc["arms"][arm] = info
+        self._arm_info(inst, arm, load)
         self.floors(f"pass {pass_no} before {arm}")
         self._start(inst, arm, restore=True)
         try:
-            if "fingerprint" not in load:
-                # A table loaded before rows were fingerprinted.
-                load["fingerprint"] = _fingerprint(inst, engine)
-                with open(os.path.join(inst.dir, "load.json"), "w") as f:
-                    json.dump(load, f, indent=1)
-            self._same_rows(arm, load)
-            if engine != "blackhole":
-                info["answers"] = self._answers(inst, arm, cells)
-                self._same_answers(arm, info["answers"])
-            info["variables"] = _variables(inst)
-            if engine == "mysup":
-                info["mysup"] = dict(
-                    inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
-            info["explain"] = {
-                k: inst.sql_text("EXPLAIN " + q, db="sbtest")
-                for k, q in plan.EXPLAINS.items()}
-            self.save()
+            self._know(inst, arm, load, cells)
             fresh = True
             for seq, (workload, threads) in enumerate(cells):
                 writes = plan.WORKLOADS[workload]["writes"]
@@ -361,6 +349,103 @@ class Run:
             raise
         inst.stop()
         inst.cgroup.destroy()
+
+    def _arm_info(self, inst, arm, load):
+        self.doc["arms"][arm] = {
+            "load": load, "cnf": inst.cnf_text(),
+            "malloc": inst.preload or "the C library's"}
+
+    def _know(self, inst, arm, load, cells):
+        """What a started arm holds and answers, checked against the arms
+        before it, and what it runs with."""
+        info = self.doc["arms"][arm]
+        engine = plan.ARMS[arm]["engine"]
+        if "fingerprint" not in load:
+            # A table loaded before rows were fingerprinted.
+            load["fingerprint"] = _fingerprint(inst, engine)
+            with open(os.path.join(inst.dir, "load.json"), "w") as f:
+                json.dump(load, f, indent=1)
+        self._same_rows(arm, load)
+        if engine != "blackhole":
+            info["answers"] = self._answers(inst, arm, cells)
+            self._same_answers(arm, info["answers"])
+        info["variables"] = _variables(inst)
+        if engine == "mysup":
+            info["mysup"] = dict(
+                inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
+        info["explain"] = {
+            k: inst.sql_text("EXPLAIN " + q, db="sbtest")
+            for k, q in plan.EXPLAINS.items()}
+        self.save()
+
+    def turns(self, arms, cells, rounds, starts=2):
+        """The arms' servers up together, each in a group of its own under
+        the condition's limit, and each cell measured by turns: a run of
+        every arm a round, one after another, the first to go moving on by
+        one each round. What the host does to one arm it does to the next
+        a few seconds later, where the arms of a pass (`measure`) are
+        minutes apart. Arms that read one table have a copy of it each, and
+        change copies from one start to the next, since where a copy lies
+        on the disk is not the arm's doing."""
+        loads = {arm: self.prepare(arm)[1] for arm in arms}
+        self.doc["turns"] = {"arms": arms, "rounds": rounds,
+                             "starts": starts}
+        for start in range(starts):
+            self.floors(f"before start {start}")
+            insts = {arm: self.instance(arm, copy)
+                     for arm, copy in self._copies(arms, start).items()}
+            try:
+                for arm in arms:
+                    self._start(insts[arm], arm, restore=True)
+                    if start == 0:
+                        self._arm_info(insts[arm], arm, loads[arm])
+                        self._know(insts[arm], arm, loads[arm], cells)
+                for seq, (workload, threads) in enumerate(cells):
+                    self._turns_cell(insts, arms, workload, threads, rounds,
+                                     start, seq)
+                for inst in insts.values():
+                    inst.stop()
+            except BaseException:
+                for inst in insts.values():
+                    inst.kill()
+                raise
+            for inst in insts.values():
+                inst.cgroup.destroy()
+
+    def _copies(self, arms, start):
+        """Which copy of its table each arm opens at a start, by number."""
+        out = {}
+        for arm in arms:
+            same = [a for a in arms
+                    if self._table_arm(a) == self._table_arm(arm)]
+            out[arm] = (same.index(arm) + start) % len(same)
+        return out
+
+    def _turns_cell(self, insts, arms, workload, threads, rounds, start,
+                    seq):
+        # A server just started has the whole of its cache to fill.
+        warm = self.cond["warmup"] * (1 if seq else 4)
+        for arm in arms if warm else ():
+            sysbench.run(self._cmd(insts[arm], arm, workload, threads,
+                                   warm, 99 + start))
+        for rnd in range(rounds):
+            for place in range(len(arms)):
+                arm = arms[(rnd + place) % len(arms)]
+                # One seed a round: every arm is asked for the same rows.
+                row = sysbench.measured(
+                    insts[arm], self.dev,
+                    self._cmd(insts[arm], arm, workload, threads,
+                              self.seconds, 1000 * (start + 1) + rnd))
+                row.update(arm=arm, workload=workload, threads=threads,
+                           seq=seq, rep=rnd, place=place)
+                row["pass"] = start
+                self.doc["rows"].append(row)
+        self.save()
+        mine = {arm: [r["transactions"] / r["seconds"]
+                      for r in self.doc["rows"][-rounds * len(arms):]
+                      if r["arm"] == arm] for arm in arms}
+        log(f"start {start} {workload} x{threads}: " + ", ".join(
+            f"{arm} {sum(v) / len(v):.0f} tps" for arm, v in mine.items()))
 
     def _same_rows(self, arm, load):
         """Every arm of a run holds the same rows, or the run stops: an
@@ -651,6 +736,18 @@ def cells_named(text):
     return cells
 
 
+def check_turns(arms, cells, prof):
+    """By turns, a server lives through every cell, so none may write."""
+    if len(arms) < 2 or len(set(arms)) < len(arms):
+        sys.exit("--turns: two arms or more, each once")
+    if prof:
+        sys.exit("--turns profiles nothing")
+    for workload, _threads in cells:
+        if plan.WORKLOADS[workload]["writes"]:
+            sys.exit(f"--turns: {workload} writes, and the cells after it "
+                     "would read what it left")
+
+
 def main_run(args):
     cells = []
     for suite in args.suite.split(","):
@@ -669,18 +766,27 @@ def main_run(args):
     for w in prof:
         if w not in plan.WORKLOADS:
             sys.exit(f"unknown workload {w}")
+    arms = args.arms.split(",")
+    for arm in arms:
+        if arm not in plan.ARMS:
+            sys.exit(f"unknown arm {arm}")
+    if args.turns:
+        check_turns(arms, cells, prof)
     run = Run(args.condition, args.workdir, args.out, args.reps, args.time,
               args.warmup, args.server)
     log(f"writing {run.path}")
-    for arm in args.arms.split(","):
-        if arm not in plan.ARMS:
-            sys.exit(f"unknown arm {arm}")
+    if args.turns:
+        run.turns(arms, cells, args.turns, args.passes)
+        run.floors("end")
+        run.save(done=True)
+        log(f"done: {run.path}")
+        return
     run.doc["passes"] = args.passes
     run.profile_threads = args.profile_threads
     run.profile_keep = args.profile_keep
     for pass_no in range(args.passes):
         last = pass_no == args.passes - 1
-        for arm in args.arms.split(","):
+        for arm in arms:
             run.measure(arm, cells, prof if last else (), pass_no)
     run.floors("end")
     run.save(done=True)
