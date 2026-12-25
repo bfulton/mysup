@@ -70,7 +70,7 @@ else is supdb's default.
 |---|---|---|
 | `mysup_read_advice` | `adaptive`, `random`, `normal`, `prefetch` | How supdb advises the kernel about a table's files (`supdb::ReadAdvice`). |
 | `mysup_zpages` | `auto`, `off`, `always` | supdb's compact form of a table (`supdb::ZPages`): built and read when reads wait on the device, never, or built at `ANALYZE TABLE` and always read. |
-| `mysup_scan_prefetch` | `off`, `on` | Whether a range read from the compact form asks the kernel for the pages it will cross before reading the first. Off, the default, leaves it to supdb: a handle asks while its last window of reads counted a disk fault in twenty ranges or more, and not otherwise. On asks at every range (`Options::zpages_scan_prefetch`, an experiment of supdb's). |
+| `mysup_scan_prefetch` | `off`, `on` | Whether a range read from the compact form asks the kernel for the pages it will cross before reading the first. Off, the default, leaves it to supdb: a handle asks while its looks at the page cache find two or more of a range's pages out of memory, and not otherwise. On asks at every range (`Options::zpages_scan_prefetch`, an experiment of supdb's). |
 
 `SHOW GLOBAL STATUS LIKE 'Mysup_z%'` shows what supdb counts about that
 compact form and the reads around it, summed over the tables open: which
