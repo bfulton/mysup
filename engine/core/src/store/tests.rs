@@ -253,6 +253,44 @@ fn a_closed_store_says_so() {
     assert_eq!(t.rows(), 5);
 }
 
+/// Whoever asks for a reader while the store is opened again gets one of the store
+/// as it is then, and keeps it until the next time.
+#[test]
+fn readers_are_lent_beside_a_reopening() {
+    let home = Home::new("beside");
+    let table = home.small("t");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for seed in 0..3 {
+            let (home, done) = (&home, &done);
+            s.spawn(move || {
+                with_pauses(seed);
+                while !done.load(Ordering::Relaxed) {
+                    let mut handle = None;
+                    for _ in 0..4 {
+                        let published = home.store.committed();
+                        let look = home.store.handle(&mut handle).unwrap();
+                        let mut last = 0;
+                        look.read_all(dict::LAST, |v| last = dict::long(v).unwrap()).unwrap();
+                        assert!(last >= published, "{last} read, and {published} was published");
+                    }
+                }
+            });
+        }
+        let mut trans = home.trans();
+        for id in 0..60 {
+            home.store.writer.lock().unwrap().db.as_mut().unwrap().fail_next_wal_sync();
+            trans.begin(Isolation::Repeatable, false, usize::MAX);
+            let put = Small { id, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG);
+            let put = put.and_then(|()| trans.commit());
+            done.store(put.is_err(), Ordering::Relaxed);
+            put.unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(home.store.reopened(), 60);
+}
+
 /// A CREATE TABLE can wait long for its commit, behind an OPTIMIZE.
 #[test]
 fn tables_are_opened_while_another_is_made() {
@@ -328,7 +366,7 @@ fn a_store_goes_on_after_what_supdb_takes_for_its_end() {
                 assert_eq!(newest(&mut other, &table, 7), Some(after), "{what}: change {i}");
             }
         }
-        assert_eq!(home.store.epoch.load(Ordering::Relaxed), opened, "{what}");
+        assert_eq!(home.store.reopened(), opened, "{what}");
         assert!(!home.told.0.lock().unwrap().is_empty(), "{what}: nothing failed");
         // The view is of the time before any of that.
         let mut out = [0; IMAGE];

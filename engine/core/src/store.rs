@@ -124,12 +124,10 @@ struct Writer {
 /// opened again. What a failed write has lost is still to be read as long as the
 /// kernel keeps it in memory, and the opening has it forget that: a reader from
 /// before would go on in files that are not what they were.
-pub struct Handle {
-    reader: Arc<Lent>,
-    /// The opening of the store that it is of.
-    epoch: u64,
-}
+#[derive(Default)]
+pub struct Handle(Arc<Lent>);
 
+/// None where the store has taken it back, or has not lent one yet.
 type Lent = Mutex<Option<Reader>>;
 
 /// A handle's reader, for one read: as long as this lasts it is not taken back,
@@ -152,7 +150,7 @@ fn have(lent: &Lent) -> MutexGuard<'_, Option<Reader>> {
 impl Handle {
     /// The reader, or an error where it was taken back.
     pub fn look(&self) -> Res<Look<'_>> {
-        let reader = have(&self.reader);
+        let reader = have(&self.0);
         if reader.is_none() {
             return Err(GONE.to_string());
         }
@@ -167,7 +165,7 @@ struct Readers {
     /// The one the others are made from: that needs nothing of the writer. None
     /// while the store is being opened again.
     template: Option<Reader>,
-    /// All that were made and may still be there.
+    /// Every handle that has a reader, but for those that are gone.
     lent: Vec<Weak<Lent>>,
     /// Look for those that are gone when there are so many.
     sweep_at: usize,
@@ -178,15 +176,14 @@ impl Readers {
         Mutex::new(Readers { template: Some(template), lent: Vec::new(), sweep_at: 64 })
     }
 
-    fn lend(&mut self) -> Res<Arc<Lent>> {
+    fn lend(&mut self, handle: &Handle) -> Res<Reader> {
         let reader = self.template.as_ref().ok_or(CLOSED)?.reader().map_err(text)?;
         if self.lent.len() >= self.sweep_at {
             self.lent.retain(|lent| lent.strong_count() > 0);
             self.sweep_at = (self.lent.len() * 2).max(64);
         }
-        let lent = Arc::new(Mutex::new(Some(reader)));
-        self.lent.push(Arc::downgrade(&lent));
-        Ok(lent)
+        self.lent.push(Arc::downgrade(&handle.0));
+        Ok(reader)
     }
 
     fn take_back(&mut self) {
@@ -285,8 +282,8 @@ pub struct Store {
     /// The number of the last commit anybody may rely on.
     committed: AtomicU64,
     readers: Mutex<Readers>,
-    /// How often the store was opened again. Moves while `readers` is locked.
-    epoch: AtomicU64,
+    /// How often the store was opened again.
+    reopened: AtomicU64,
     names: Mutex<Names>,
     /// Held by whoever changes `names`, from before its commit to after it. That
     /// can wait long, behind an OPTIMIZE, and tables are opened meanwhile.
@@ -419,7 +416,7 @@ impl Store {
             queue: Queue::default(),
             committed: AtomicU64::new(last),
             readers: Readers::new(template),
-            epoch: AtomicU64::new(0),
+            reopened: AtomicU64::new(0),
             names: Mutex::new(Names { tables, next_id }),
             defining: Mutex::new(()),
             purge: Arc::new(Purge {
@@ -484,16 +481,21 @@ impl Store {
 
     // -- reading ----------------------------------------------------------
 
-    /// A reader of the newest state, made where `handle` has none yet, or one
-    /// from before the store was opened again. It has every commit published
-    /// before this is called.
+    /// A reader of the newest state, made where `handle` has none, or has it no
+    /// more. It has every commit published before this is called.
     pub fn handle<'a>(&self, handle: &'a mut Option<Handle>) -> Res<Look<'a>> {
-        if !handle.as_ref().is_some_and(|h| h.epoch == self.epoch.load(Ordering::Acquire)) {
-            // Where the store is being opened again this waits for that.
-            let reader = self.readers.lock().unwrap().lend()?;
-            *handle = Some(Handle { reader, epoch: self.epoch.load(Ordering::Acquire) });
+        let handle = handle.get_or_insert_default();
+        let mut reader = have(&handle.0);
+        if reader.is_none() {
+            // In the order of whoever takes readers back. Where the store is
+            // being opened again this waits for that.
+            drop(reader);
+            let mut readers = self.readers.lock().unwrap();
+            race!();
+            reader = have(&handle.0);
+            *reader = Some(readers.lend(handle)?);
         }
-        handle.as_ref().unwrap().look()
+        Ok(Look(reader))
     }
 
     pub fn with_template<R>(&self, f: impl FnOnce(&Reader) -> R) -> Option<R> {
@@ -634,10 +636,10 @@ impl Store {
     /// number: whether one in doubt is there, only this can tell. So where it
     /// fails, nobody may be told anything, and the server must not go on.
     fn reopen(&self, writer: &mut Writer) -> Res<u64> {
+        // Until this is let go no handle gets a reader.
         let mut readers = self.readers.lock().unwrap();
-        // From here on every handle is made anew, and waits for the lock.
-        self.epoch.fetch_add(1, Ordering::Release);
         readers.take_back();
+        self.reopened.fetch_add(1, Ordering::Relaxed);
         drop(writer.db.take());
         let opened =
             patiently(|| Db::open(&self.dir, self.options.clone())).map_err(text).and_then(|db| {
@@ -791,7 +793,7 @@ impl Store {
 
     /// How often the store was opened again after a failure.
     pub fn reopened(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.reopened.load(Ordering::Relaxed)
     }
 
     /// Dropped indexes whose keys are not all deleted. For tests, and for
