@@ -1,31 +1,31 @@
 /* MySup: a MariaDB storage engine built on supdb.
 
    This file is the server's side of the line drawn in mysup_core.h: the
-   handler class, the plugin's registration, and what turns the server's
-   rows and keys into the bytes the core keeps. Nothing here could live on
-   the other side.
-
-   What it does: reads. A table is created with its keys, loaded through
-   INSERT, analyzed, and then read by its primary key and by its secondary
-   indexes, a row or a range at a time. What it does not do yet: update or
-   delete a row, transact, or keep a commit through a crash.
+   handler class, the plugin's registration, what ties a session's transaction
+   to the server's, and what turns the server's rows and keys into the bytes the
+   core keeps. Nothing here could live on the other side, and nothing here
+   decides who waits for whom or what a crash leaves.
 
    How a table is kept. A row is the server's own image of it, record[0],
    whole, under its primary key. Reading one is a copy and nothing else,
-   which is what a table of columns of fixed place allows. A key is a tag
-   byte, the index's number plus one, and then each column of the key as
-   bytes that compare the way the column does: an integer most significant
-   byte first, with its sign bit turned over where it has one. An entry of
-   a secondary index holds the key of its row, so one key of the index
-   holds a run of them. */
+   which is what a table of columns of fixed place allows. A key is the bytes
+   the core has for the index and then each column of the key as bytes that
+   compare the way the column does: an integer most significant byte first, with
+   its sign bit turned over where it has one. An entry of a secondary index
+   names its row by the columns of the row's primary key. */
 
 #define MYSQL_SERVER 1
 #include <my_global.h>
 #include <mysql/plugin.h>
+#include <mysql/service_thd_wait.h>
 #include <mysqld_error.h>
+#include "sql_class.h"
+#include "sql_show.h"
+#include "set_var.h"
 #include "handler.h"
 #include "table.h"
 #include "field.h"
+#include "log.h"
 
 #include "mysup_core.h"
 
@@ -36,25 +36,19 @@ namespace {
 const uint KEYS_TAKEN= 16;
 const uint KEY_PARTS_TAKEN= 8;
 const uint KEY_LENGTH_TAKEN= KEY_PARTS_TAKEN * 8;
-/* Rows a statement puts between commits: what bench/supdbrows loads
-   supdb by. */
-const uint COMMIT_EVERY= 10000;
-/* A key as the core sees it: the tag and the columns. */
-const size_t KEY_ROOM= 1 + KEY_LENGTH_TAKEN;
+/* A key as the core sees it: the index's prefix and the columns. */
+const size_t PREFIX_ROOM= 5;
+const size_t KEY_ROOM= PREFIX_ROOM + KEY_LENGTH_TAKEN;
 
-/* A table's store is a directory beside its .frm: the server's path for
-   the table, which is relative to its data directory, and a suffix. */
-struct Store_dir
-{
-  char path[FN_REFLEN + 8];
-  size_t length;
-  explicit Store_dir(const char *table_path)
-  {
-    length= my_snprintf(path, sizeof path, "%s.supdb", table_path);
-  }
-};
+/* Errors of MySup's own, whose words come from get_error_message(). */
+const int MYSUP_HA_ERR_FULL= HA_ERR_LAST + 1;
+const int MYSUP_HA_ERR_CORE= HA_ERR_LAST + 2;
 
-/* The core said no: tell the client why, in the core's own words. */
+handlerton *mysup_hton;
+mysup_store *store;
+
+/* The core said no outside of any row: tell the client why, in the core's own
+   words. */
 int core_failed(const char *doing)
 {
   char reason[512];
@@ -111,41 +105,34 @@ void restore_part(const KEY_PART_INFO &part, const uchar *from, uchar *to)
     to[n - 1]^= 0x80;
 }
 
-uchar tag_of(uint index) { return (uchar) (index + 1); }
-
-/* The key of a row in an index, from the row. */
-size_t key_of_row(uint index, const KEY &key, const uchar *row, uchar *to)
+/* The columns of a key, from a row. Answers where it ended. */
+uchar *order_row(const KEY &key, const uchar *row, uchar *to)
 {
-  uchar *at= to;
-  *at++= tag_of(index);
   for (uint i= 0; i < key.user_defined_key_parts; i++)
   {
     const KEY_PART_INFO &part= key.key_part[i];
-    order_part(part, row + part.offset, at);
-    at+= part.length;
+    order_part(part, row + part.offset, to);
+    to+= part.length;
   }
-  return at - to;
+  return to;
 }
 
 /* The same from a key as the server hands one over, its first `parts`
    columns one after another. */
-size_t key_of_tuple(uint index, const KEY &key, const uchar *tuple, uint parts,
-                    uchar *to)
+uchar *order_tuple(const KEY &key, const uchar *tuple, uint parts, uchar *to)
 {
-  uchar *at= to;
-  *at++= tag_of(index);
   for (uint i= 0; i < parts; i++)
   {
     const KEY_PART_INFO &part= key.key_part[i];
-    order_part(part, tuple, at);
+    order_part(part, tuple, to);
     tuple+= part.store_length;
-    at+= part.length;
+    to+= part.length;
   }
-  return at - to;
+  return to;
 }
 
 /* A key's columns put back into a row, for a read that wants the index's
-   columns and no others. `from` is past the tag. */
+   columns and no others. `from` is past the index's prefix. */
 void row_of_key(const KEY &key, const uchar *from, uchar *row)
 {
   for (uint i= 0; i < key.user_defined_key_parts; i++)
@@ -156,25 +143,32 @@ void row_of_key(const KEY &key, const uchar *from, uchar *row)
   }
 }
 
-/* The least key above every key that begins with this one. False where
-   there is none. */
-bool step_past(uchar *key, size_t length)
+/* A key of an index, or the first columns of one: a place in the index, before
+   everything that begins so. */
+struct Place
 {
-  for (size_t i= length; i-- > 1;)
-    if (++key[i] != 0)
-      return true;
-  return false;
-}
+  uchar bytes[KEY_ROOM + 1];
+  size_t length= 0;
 
-/* An integer column of a key the server handed over. */
-longlong tuple_value(const KEY_PART_INFO &part, const uchar *tuple)
+  /* From before everything that begins so to behind it. False where nothing
+     of the index is: `prefix` is the index's own part. */
+  bool step_past(size_t prefix)
+  {
+    for (size_t i= length; i-- > prefix;)
+      if (++bytes[i] != 0)
+        return true;
+    return false;
+  }
+};
+
+/* An integer as the server keeps it. */
+longlong integer_at(const uchar *from, uint length, bool with_sign)
 {
   ulonglong v= 0;
-  for (uint i= part.length; i-- > 0;)
-    v= (v << 8) | tuple[i];
-  if (is_signed(part) && part.length < 8 &&
-      (v & (1ULL << (part.length * 8 - 1))))
-    v|= ~0ULL << (part.length * 8);
+  for (uint i= length; i-- > 0;)
+    v= (v << 8) | from[i];
+  if (with_sign && length < 8 && (v & (1ULL << (length * 8 - 1))))
+    v|= ~0ULL << (length * 8);
   return (longlong) v;
 }
 
@@ -191,8 +185,8 @@ ulonglong keys_between(const KEY &key, const key_range *low,
     return 0;
   if (!is_signed(part) && part.length == 8)
     return 0;
-  longlong lo= tuple_value(part, low->key);
-  longlong hi= tuple_value(part, high->key);
+  longlong lo= integer_at(low->key, part.length, is_signed(part));
+  longlong hi= integer_at(high->key, part.length, is_signed(part));
   if (low->flag == HA_READ_AFTER_KEY)
     lo++;
   if (high->flag == HA_READ_BEFORE_KEY)
@@ -203,97 +197,473 @@ ulonglong keys_between(const KEY &key, const key_range *low,
   return span == ~0ULL ? 0 : span + 1;
 }
 
+/* -- a session's transaction ---------------------------------------------- */
+
+MYSQL_THDVAR_ULONG(lock_wait_timeout, PLUGIN_VAR_RQCMDARG,
+                   "Seconds a statement waits for a row that another "
+                   "transaction has locked, before it fails with error 1205. A "
+                   "statement's own WAIT, NOWAIT or lock_wait_timeout goes "
+                   "before it",
+                   nullptr, nullptr, 50, 0, 1024 * 1024 * 1024, 0);
+
+MYSQL_THDVAR_ULONGLONG(max_transaction_bytes, PLUGIN_VAR_RQCMDARG,
+                       "Memory that the changes and the locks of one "
+                       "transaction may take. A statement that would go past "
+                       "it fails. Committing takes about as much again",
+                       nullptr, nullptr, 1ULL << 30, 1ULL << 16, ULONGLONG_MAX,
+                       0);
+
+mysup_trx *trx_of(THD *thd)
+{
+  return static_cast<mysup_trx *>(thd_get_ha_data(thd, mysup_hton));
+}
+
+/* Whether the server's word for a statement's end means the transaction's. */
+bool ends_all(THD *thd, bool all)
+{
+  return all || !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
+}
+
+/* How long this statement waits for a row, in milliseconds. SELECT ... WAIT n
+   and NOWAIT are, to the server, SET STATEMENT lock_wait_timeout. */
+uint64_t patience(THD *thd)
+{
+  uint64_t seconds= THDVAR(thd, lock_wait_timeout);
+  if (!thd->lex->stmt_var_list.is_empty())
+  {
+    List_iterator_fast<set_var_base> all(thd->lex->stmt_var_list);
+    while (set_var_base *one= all++)
+      if (one->is_system() &&
+          !strcasecmp(static_cast<set_var *>(one)->var->name.str,
+                      "lock_wait_timeout"))
+        seconds= thd->variables.lock_wait_timeout;
+  }
+  return seconds * 1000;
+}
+
+/* A statement is about to use a table: the session's transaction, begun and
+   known to the server, or null after an error the client has been told. */
+mysup_trx *begin(THD *thd)
+{
+  const auto isolation= thd_tx_isolation(thd);
+  if (isolation == ISO_SERIALIZABLE)
+  {
+    my_printf_error(ER_ISOLATION_MODE_NOT_SUPPORTED,
+                    "MySup supports READ COMMITTED and REPEATABLE READ, and "
+                    "not SERIALIZABLE", MYF(0));
+    return nullptr;
+  }
+  if (thd->transaction->xid_state.is_explicit_XA())
+  {
+    unsupported("no XA transactions yet");
+    return nullptr;
+  }
+  mysup_trx *trx= trx_of(thd);
+  if (!trx)
+  {
+    trx= mysup_trx_new(store, thd);
+    thd_set_ha_data(thd, mysup_hton, trx);
+  }
+  const bool alone= ends_all(thd, false);
+  trans_register_ha(thd, false, mysup_hton, 0);
+  if (!alone)
+    trans_register_ha(thd, true, mysup_hton, 0);
+  mysup_trx_begin(trx,
+                  isolation == ISO_REPEATABLE_READ ? MYSUP_REPEATABLE_READ
+                                                   : MYSUP_READ_COMMITTED,
+                  alone, THDVAR(thd, max_transaction_bytes));
+  return trx;
+}
+
+int commit(THD *thd, bool all)
+{
+  mysup_trx *trx= trx_of(thd);
+  if (!trx)
+    return 0;
+  if (!ends_all(thd, all))
+  {
+    mysup_trx_statement(trx, 0);
+    return 0;
+  }
+  switch (mysup_trx_commit(trx)) {
+  case MYSUP_OK:
+    return 0;
+  case MYSUP_UNDONE:
+    return HA_ERR_ROLLBACK;
+  default:
+    char reason[512];
+    mysup_last_error(reason, sizeof reason);
+    my_printf_error(ER_ERROR_DURING_COMMIT, "MySup: committing: %s", MYF(0),
+                    reason);
+    return HA_ERR_INTERNAL_ERROR;
+  }
+}
+
+int rollback(THD *thd, bool all)
+{
+  if (mysup_trx *trx= trx_of(thd))
+  {
+    if (ends_all(thd, all))
+      mysup_trx_rollback(trx);
+    else
+      mysup_trx_statement(trx, 1);
+  }
+  return 0;
+}
+
+int savepoint_set(THD *thd, void *sv)
+{
+  mysup_savepoint_set(trx_of(thd), static_cast<mysup_savepoint *>(sv));
+  return 0;
+}
+
+int savepoint_rollback(THD *thd, void *sv)
+{
+  mysup_savepoint_undo(trx_of(thd), static_cast<mysup_savepoint *>(sv));
+  return 0;
+}
+
+int savepoint_release(THD *thd, void *sv)
+{
+  mysup_savepoint_release(trx_of(thd), static_cast<mysup_savepoint *>(sv));
+  return 0;
+}
+
+/* The locks outlive the savepoint, and a table with a locked row must not be
+   dropped or altered. */
+bool savepoint_rollback_can_release_mdl(THD *thd)
+{
+  mysup_trx *trx= trx_of(thd);
+  return !trx || mysup_trx_locks(trx) == 0;
+}
+
+int start_consistent_snapshot(THD *thd)
+{
+  if (thd_tx_isolation(thd) != ISO_REPEATABLE_READ)
+  {
+    push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                 "MySup: WITH CONSISTENT SNAPSHOT means nothing below "
+                 "REPEATABLE READ");
+    return 0;
+  }
+  mysup_trx *trx= begin(thd);
+  if (!trx)
+    return HA_ERR_UNSUPPORTED;
+  return mysup_trx_view(trx) == MYSUP_OK ? 0 : core_failed("taking a view");
+}
+
+/* In the thread that kills, which holds the victim's LOCK_thd_data. */
+void kill_query(handlerton *, THD *thd, enum thd_kill_levels)
+{
+  if (mysup_trx *trx= trx_of(thd))
+    mysup_trx_kill(trx);
+}
+
+int close_connection(THD *thd)
+{
+  mysup_trx *trx= trx_of(thd);
+  /* This takes LOCK_thd_data: from here on nobody can kill what is freed. */
+  thd_set_ha_data(thd, mysup_hton, nullptr);
+  if (trx)
+    mysup_trx_free(trx);
+  return 0;
+}
+
+/* -- tables by name -------------------------------------------------------- */
+
+int drop_by_name(handlerton *, const char *name)
+{
+  switch (mysup_table_drop(store, name, strlen(name))) {
+  case MYSUP_OK:
+    return 0;
+  case MYSUP_ABSENT:
+    return ENOENT;
+  default:
+    return core_failed("dropping a table");
+  }
+}
+
+/* What is left under a database's name that is about to go. The server has
+   dropped the tables it knew of. */
+void drop_database(handlerton *, char *path)
+{
+  if (mysup_tables_drop(store, path, strlen(path)) != MYSUP_OK)
+  {
+    char reason[512];
+    mysup_last_error(reason, sizeof reason);
+    sql_print_error("MySup: dropping what is left under %s: %s", path, reason);
+  }
+}
+
+/* -- the server, as the core asks for it ----------------------------------- */
+
+extern "C" void wait_begins(void *session, int what)
+{
+  thd_wait_begin(static_cast<THD *>(session),
+                 what == MYSUP_WAIT_ROW ? THD_WAIT_ROW_LOCK
+                                        : THD_WAIT_GROUP_COMMIT);
+}
+
+extern "C" void wait_ends(void *session, int)
+{
+  thd_wait_end(static_cast<THD *>(session));
+}
+
+extern "C" int is_killed(void *session)
+{
+  return thd_kill_level(static_cast<THD *>(session)) != THD_IS_NOT_KILLED;
+}
+
+extern "C" void log_message(int level, const char *message, size_t length)
+{
+  const int n= (int) length;
+  if (level == MYSUP_LOG_ERROR)
+    sql_print_error("MySup: %.*s", n, message);
+  else if (level == MYSUP_LOG_WARNING)
+    sql_print_warning("MySup: %.*s", n, message);
+  else
+    sql_print_information("MySup: %.*s", n, message);
+}
+
+/* The server cannot go on. It ends here and not by an orderly shutdown, which
+   would throw away the log its DDL is repaired from at the next start. */
+extern "C" void die(const char *message, size_t length)
+{
+  sql_print_error("MySup: %.*s. The server stops here: a restart brings back "
+                  "every transaction that was answered", (int) length, message);
+  abort();
+}
+
+const mysup_host host= {wait_begins, wait_ends, is_killed, log_message, die};
+
+/* -- the handler ------------------------------------------------------------ */
+
 class ha_mysup final : public handler
 {
-  mysup_table *m_table= nullptr;
-  mysup_reader *m_reader= nullptr;
+  const mysup_table *m_table= nullptr;
+  mysup_cursor *m_cursor= nullptr;
+  /* The session's, from external_lock or start_stmt to the unlock. */
+  mysup_trx *m_trx= nullptr;
+  mysup_want m_want= {MYSUP_PLAIN, 0, 0};
   uint m_pk= MAX_KEY;
-  bool m_wrote= false;
-  /* Rows put since the last commit. */
-  uint m_uncommitted= 0;
   uint m_dup_key= MAX_KEY;
+  struct
+  {
+    uchar bytes[PREFIX_ROOM];
+    uint8 length;
+  } m_prefix[KEYS_TAKEN];
 
   /* Where the cursor is, for what a next means. */
-  enum Place
+  enum
   {
     NOWHERE,
-    ON_ROW,   /* a row got by its whole primary key: nothing is open */
-    IN_RUN,   /* the entries of one key of a secondary index */
+    ON_ROW,   /* a row got by its whole primary key, m_at: nothing is open */
+    IN_RUN,   /* the entries that begin with one key, up to m_at */
     IN_SCAN   /* a scan onward through the index */
-  };
-  Place m_place= NOWHERE;
+  } m_place= NOWHERE;
   uint m_index= MAX_KEY;
-  /* The key last sought or read, to go on from. */
-  uchar m_last[KEY_ROOM + 1];
-  size_t m_last_length= 0;
-  /* Keys the range being opened can hold, where it is known. */
-  ulonglong m_promise= 0;
+  Place m_at;
+  /* AUTO_INCREMENT values this statement was promised and has not used. */
+  ulonglong m_promised_ids= 0;
 
   const KEY &key(uint index) const { return table->key_info[index]; }
 
-  int seek(const uchar *from, size_t length, ulonglong promise)
+  /* The core counts the primary key first. */
+  uint core_index(uint index) const
   {
-    m_place= IN_SCAN;
-    return mysup_seek(m_reader, from, length, promise) == MYSUP_OK
-               ? 0 : core_failed("opening a scan");
+    return index == m_pk ? 0 : index < m_pk ? index + 1 : index;
   }
 
-  /* The row an index entry stands for, into buf. */
-  int row_of_entry(uchar *buf, const uint8_t *k, const uint8_t *v, size_t vl)
+  uchar *put_prefix(uint index, uchar *to) const
   {
-    const size_t row_length= table->s->reclength;
-    if (m_index == m_pk)
-    {
-      if (vl != row_length)
-        return HA_ERR_CRASHED;
-      memcpy(buf, v, row_length);
-      return 0;
-    }
-    if (keyread_enabled())
-    {
-      row_of_key(key(m_index), k + 1, buf);
-      row_of_key(key(m_pk), v + 1, buf);
-      return 0;
-    }
-    size_t got= 0;
-    int r= mysup_get(m_reader, v, vl, buf, row_length, &got);
-    if (r == MYSUP_FOUND && got == row_length)
-      return 0;
-    return r < 0 ? core_failed("reading a row") : HA_ERR_CRASHED;
+    memcpy(to, m_prefix[index].bytes, m_prefix[index].length);
+    return to + m_prefix[index].length;
   }
+
+  uchar *key_of_row(uint index, const uchar *row, uchar *to) const
+  {
+    return order_row(key(index), row, put_prefix(index, to));
+  }
+
+  size_t core_key_length(uint index) const
+  {
+    return m_prefix[index].length + key(index).key_length;
+  }
+
+  /* The keys of a row in every secondary index, as mysup_insert takes them. */
+  size_t runs_of_row(const uchar *row, uchar *to) const
+  {
+    uchar *at= to;
+    for (uint i= 0; i < table->s->keys; i++)
+      if (i != m_pk)
+        at= key_of_row(i, row, at);
+    return at - to;
+  }
+
+  /* How many columns of an index the server hands over: HA_WHOLE_KEY has more
+     bits than any key has. */
+  uint columns(uint index, key_part_map map) const
+  {
+    return std::min<uint>(my_count_bits(map),
+                          key(index).user_defined_key_parts);
+  }
+
+  /* The place before the first columns of a key. */
+  void place_of(uint index, const uchar *tuple, uint parts, Place *to) const
+  {
+    to->length= order_tuple(key(index), tuple, parts,
+                            put_prefix(index, to->bytes)) - to->bytes;
+  }
+
+  void first_place(uint index, Place *to) const
+  {
+    to->length= put_prefix(index, to->bytes) - to->bytes;
+  }
+
+  /* What the core said, as an error of the server's. */
+  int answer(int r)
+  {
+    switch (r) {
+    case MYSUP_OK:
+    case MYSUP_FOUND:
+      return 0;
+    case MYSUP_DUPLICATE:
+      errkey= m_dup_key= m_pk;
+      return HA_ERR_FOUND_DUPP_KEY;
+    case MYSUP_TIMEOUT:
+      return HA_ERR_LOCK_WAIT_TIMEOUT;
+    case MYSUP_DEADLOCK:
+      ha_thd()->mark_transaction_to_rollback(true);
+      return HA_ERR_LOCK_DEADLOCK;
+    case MYSUP_CHANGED:
+      ha_thd()->mark_transaction_to_rollback(true);
+      return HA_ERR_RECORD_CHANGED;
+    case MYSUP_UNDONE:
+      ha_thd()->mark_transaction_to_rollback(true);
+      return HA_ERR_ROLLBACK;
+    case MYSUP_KILLED:
+      return HA_ERR_ABORTED_BY_USER;
+    case MYSUP_NEW_TABLE:
+      return HA_ERR_TABLE_DEF_CHANGED;
+    case MYSUP_FULL:
+      return MYSUP_HA_ERR_FULL;
+    case MYSUP_DAMAGED:
+    {
+      char what[512];
+      mysup_last_error(what, sizeof what);
+      sql_print_error("MySup: table %s.%s: %s", table->s->db.str,
+                      table->s->table_name.str, what);
+      return HA_ERR_CRASHED;
+    }
+    default:
+      return MYSUP_HA_ERR_CORE;
+    }
+  }
+
+  void set_lock(enum thr_lock_type type)
+  {
+    if (type == TL_IGNORE || type == TL_UNLOCK)
+      return;
+    m_want.lock= type >= TL_FIRST_WRITE ? MYSUP_EXCLUSIVE
+                 : type == TL_READ_WITH_SHARED_LOCKS ||
+                         type == TL_READ_SKIP_LOCKED
+                     ? MYSUP_SHARED : MYSUP_PLAIN;
+    m_want.skip= type == TL_READ_SKIP_LOCKED || type == TL_WRITE_SKIP_LOCKED;
+  }
+
+  int begin_statement(THD *thd)
+  {
+    m_trx= begin(thd);
+    if (!m_trx)
+      return HA_ERR_UNSUPPORTED;
+    m_want.wait_ms= patience(thd);
+    return 0;
+  }
+
+  /* Stand before `from`, and go no further than `to`, or than the index where
+     there is none. `most`: see mysup_seek. */
+  void seek(const Place &from, const Place *to, ulonglong most)
+  {
+    mysup_seek(m_cursor, core_index(m_index), &m_want, from.bytes, from.length,
+               to ? to->bytes : nullptr, to ? to->length : 0, most);
+  }
+
+  /* An entry's columns, where the index has all that is asked for. */
+  int row_of_entry(uchar *buf, const mysup_entry &entry) const
+  {
+    row_of_key(key(m_index), entry.key + m_prefix[m_index].length, buf);
+    row_of_key(key(m_pk), entry.name, buf);
+    return 0;
+  }
+
+  bool entries_do() { return m_index != m_pk && keyread_enabled(); }
 
   int next_entry(uchar *buf)
   {
-    const uint8_t *k, *v;
-    size_t kl, vl;
-    int r= mysup_next(m_reader, &k, &kl, &v, &vl);
-    if (r == MYSUP_OK)
-      return HA_ERR_END_OF_FILE;
-    if (r != MYSUP_FOUND)
-      return core_failed("reading an index");
-    if (kl > KEY_ROOM)
-      return HA_ERR_CRASHED;
-    memcpy(m_last, k, kl);
-    m_last_length= kl;
-    return row_of_entry(buf, k, v, vl);
+    const bool entry_does= entries_do();
+    mysup_entry entry;
+    int r= mysup_next(m_cursor, m_trx, entry_does ? nullptr : buf,
+                      table->s->reclength, &entry);
+    if (r == MYSUP_FOUND)
+      return entry_does ? row_of_entry(buf, entry) : 0;
+    return r == MYSUP_OK ? HA_ERR_END_OF_FILE : answer(r);
   }
 
-  /* Go on from past the key last read, in a scan. */
-  int scan_on()
+  int last_entry(uchar *buf, const Place &from, const Place *to)
   {
-    m_last[m_last_length]= 0;
-    return seek(m_last, m_last_length + 1, 0);
+    const bool entry_does= entries_do();
+    mysup_entry entry;
+    m_place= NOWHERE;
+    int r= mysup_last(m_cursor, m_trx, core_index(m_index), &m_want,
+                      from.bytes, from.length, to ? to->bytes : nullptr,
+                      to ? to->length : 0, entry_does ? nullptr : buf,
+                      table->s->reclength, &entry);
+    if (r == MYSUP_FOUND)
+      return entry_does ? row_of_entry(buf, entry) : 0;
+    return r == MYSUP_OK ? HA_ERR_KEY_NOT_FOUND : answer(r);
+  }
+
+  int get_row(uchar *buf, const uchar *row_key, size_t length)
+  {
+    int r= mysup_get(m_cursor, m_trx, &m_want, row_key, length, buf,
+                     table->s->reclength);
+    return r == MYSUP_OK ? HA_ERR_KEY_NOT_FOUND : answer(r);
+  }
+
+  /* A row's AUTO_INCREMENT value was given and not taken from the counter: the
+     counter goes on behind it. */
+  void raise_auto_increment(const uchar *row)
+  {
+    const Field *field= table->found_next_number_field;
+    const system_variables &v= ha_thd()->variables;
+    mysup_auto_raise(m_table,
+                     integer_at(row + field->offset(table->record[0]),
+                                field->pack_length(),
+                                !(field->flags & UNSIGNED_FLAG)),
+                     v.auto_increment_offset, v.auto_increment_increment,
+                     field->get_max_int_value());
+  }
+
+  static void keys_of(void *self, const uint8_t *row, uint8_t *row_key,
+                      uint8_t *runs)
+  {
+    const ha_mysup *h= static_cast<const ha_mysup *>(self);
+    h->key_of_row(h->m_pk, row, row_key);
+    h->runs_of_row(row, runs);
   }
 
 public:
   ha_mysup(handlerton *hton, TABLE_SHARE *share) : handler(hton, share) {}
 
+  /* No statement-based logging: without gap locks a statement run again on a
+     replica could meet other rows. HA_NO_ONLINE_ALTER: a copy into MySup is
+     made while nobody writes to its source. */
   Table_flags table_flags() const override
   {
     return HA_REQUIRE_PRIMARY_KEY | HA_PRIMARY_KEY_IN_READ_INDEX |
            HA_PRIMARY_KEY_REQUIRED_FOR_POSITION | HA_TABLE_SCAN_ON_INDEX |
-           HA_REC_NOT_IN_SEQ | HA_NO_TRANSACTIONS | HA_NO_AUTO_INCREMENT |
-           HA_NO_BLOBS | HA_BINLOG_ROW_CAPABLE | HA_BINLOG_STMT_CAPABLE;
+           HA_REC_NOT_IN_SEQ | HA_NO_BLOBS | HA_BINLOG_ROW_CAPABLE |
+           HA_CAN_SKIP_LOCKED | HA_NO_ONLINE_ALTER;
   }
 
   ulong index_flags(uint index, uint, bool) const override
@@ -308,98 +678,206 @@ public:
   uint max_supported_key_length() const override { return KEY_LENGTH_TAKEN; }
   uint max_supported_key_part_length() const override { return 8; }
 
+  bool get_error_message(int error, String *buf) override
+  {
+    if (error == MYSUP_HA_ERR_FULL)
+      buf->append(STRING_WITH_LEN("the transaction needs more memory than "
+                                  "mysup_max_transaction_bytes allows"));
+    else if (error == MYSUP_HA_ERR_CORE)
+    {
+      char what[512];
+      mysup_last_error(what, sizeof what);
+      buf->append(what, strlen(what));
+    }
+    return false;
+  }
+
   /* -- the table ------------------------------------------------------ */
 
-  int create(const char *name, TABLE *form, HA_CREATE_INFO *) override
+  int create(const char *name, TABLE *form, HA_CREATE_INFO *info) override
   {
+    if (info->alter_info)
+    {
+      List_iterator_fast<Key> keys(info->alter_info->key_list);
+      while (const Key *k= keys++)
+        if (k->type == Key::FOREIGN_KEY)
+          return unsupported("no foreign keys");
+    }
+    uint16 widths[KEYS_TAKEN];
+    uint n= 1;
     for (uint i= 0; i < form->s->keys; i++)
     {
       const KEY &k= form->key_info[i];
       if (i != form->s->primary_key && (k.flags & HA_NOSAME))
         return unsupported("a unique key that is not the primary key");
       for (uint j= 0; j < k.user_defined_key_parts; j++)
+      {
         if (!orderable(k.key_part[j]))
           return unsupported("a key on a column that is not an integer "
                              "declared NOT NULL");
+        if (k.key_part[j].key_part_flag & HA_REVERSE_SORT)
+          return unsupported("a key in descending order");
+      }
+      widths[i == form->s->primary_key ? 0 : n++]= (uint16) k.key_length;
     }
-    Store_dir dir(name);
-    return mysup_table_create(dir.path, dir.length) == MYSUP_OK
-               ? 0 : core_failed("creating the table's store");
+    /* TRUNCATE makes the table again over the one that is there. */
+    const bool again= thd_sql_command(ha_thd()) == SQLCOM_TRUNCATE;
+    switch (mysup_table_create(store, name, strlen(name), widths, n,
+                               info->auto_increment_value, again)) {
+    case MYSUP_OK:
+      return 0;
+    case MYSUP_EXISTS:
+      my_printf_error(ER_TABLE_EXISTS_ERROR,
+                      "MySup already has a table %s: if the server does not "
+                      "know it, DROP TABLE removes it", MYF(0), name);
+      return HA_ERR_TABLE_EXIST;
+    default:
+      return core_failed("creating a table");
+    }
   }
 
   int open(const char *name, int, uint) override
   {
-    Store_dir dir(name);
-    if (mysup_table_open(dir.path, dir.length, &m_table) != MYSUP_OK)
-      return core_failed("opening the table's store");
-    if (mysup_reader_open(m_table, &m_reader) != MYSUP_OK)
-    {
-      mysup_table_close(m_table);
-      m_table= nullptr;
-      return core_failed("opening a reader on the table");
-    }
+    int r= mysup_table_open(store, name, strlen(name), &m_table);
+    if (r == MYSUP_ABSENT)
+      return HA_ERR_NO_SUCH_TABLE;
+    if (r != MYSUP_OK)
+      return core_failed("opening a table");
+    m_cursor= mysup_cursor_open(m_table);
     m_pk= table->s->primary_key;
-    ref_length= 1 + key(m_pk).key_length;
+    for (uint i= 0; i < table->s->keys; i++)
+      m_prefix[i].length=
+          (uint8) mysup_index_prefix(m_table, core_index(i), m_prefix[i].bytes);
+    ref_length= (uint) core_key_length(m_pk);
+    /* An UPDATE that moves rows along this key must not scan along it. */
+    key_used_on_scan= m_pk;
     return 0;
   }
 
   int close() override
   {
-    mysup_reader_close(m_reader);
+    mysup_cursor_close(m_cursor);
     mysup_table_close(m_table);
-    m_reader= nullptr;
+    m_cursor= nullptr;
     m_table= nullptr;
     return 0;
   }
 
+  /* A second handler on the table within a statement reads as this one. */
+  handler *clone(const char *name, MEM_ROOT *root) override
+  {
+    handler *other= handler::clone(name, root);
+    if (other)
+      static_cast<ha_mysup *>(other)->m_want= m_want;
+    return other;
+  }
+
   int delete_table(const char *name) override
   {
-    Store_dir dir(name);
-    return mysup_table_drop(dir.path, dir.length) == MYSUP_OK
-               ? 0 : core_failed("dropping the table's store");
+    return drop_by_name(ht, name);
   }
 
   int rename_table(const char *from, const char *to) override
   {
-    Store_dir a(from), b(to);
-    return mysup_table_rename(a.path, a.length, b.path, b.length) == MYSUP_OK
-               ? 0 : core_failed("renaming the table's store");
-  }
-
-  /* A statement begins and ends here: it reads one state of the store
-     from its beginning to its end, and what it wrote is committed at its
-     end, and every COMMIT_EVERY rows on the way (write_row). */
-  int external_lock(THD *, int lock_type) override
-  {
-    if (lock_type != F_UNLCK)
-    {
-      mysup_begin(m_reader);
+    switch (mysup_table_rename(store, from, strlen(from), to, strlen(to))) {
+    case MYSUP_OK:
       return 0;
+    case MYSUP_ABSENT:
+      return HA_ERR_NO_SUCH_TABLE;
+    case MYSUP_EXISTS:
+      return HA_ERR_TABLE_EXIST;
+    default:
+      return core_failed("renaming a table");
     }
-    mysup_end(m_reader);
-    m_place= NOWHERE;
-    if (!m_wrote)
-      return 0;
-    m_wrote= false;
-    m_uncommitted= 0;
-    return mysup_commit(m_table) == MYSUP_OK
-               ? 0 : core_failed("committing");
   }
 
-  /* Under LOCK TABLES there is one external_lock for many statements. */
-  int start_stmt(THD *, thr_lock_type) override
+  void update_create_info(HA_CREATE_INFO *info) override
   {
-    mysup_end(m_reader);
-    mysup_begin(m_reader);
+    if (table->found_next_number_field &&
+        !(info->used_fields & HA_CREATE_USED_AUTO))
+      info->auto_increment_value= mysup_auto_next(m_table);
+  }
+
+  /* -- a statement's beginning and end ---------------------------------- */
+
+  int external_lock(THD *thd, int type) override
+  {
+    if (type != F_UNLCK)
+    {
+      /* The copy behind ALTER TABLE locks the new table without a word to
+         store_lock. */
+      if (type == F_WRLCK)
+        m_want.lock= MYSUP_EXCLUSIVE;
+      return begin_statement(thd);
+    }
+    mysup_cursor_stop(m_cursor);
+    m_place= NOWHERE;
+    m_trx= nullptr;
+    m_want= {MYSUP_PLAIN, 0, 0};
     return 0;
   }
 
-  /* No table locks of the server's: the engine answers for its own
-     consistency. */
-  THR_LOCK_DATA **store_lock(THD *, THR_LOCK_DATA **to,
-                             enum thr_lock_type) override
+  /* Under LOCK TABLES, and in a stored function or a trigger, there is one
+     external_lock for many statements. */
+  int start_stmt(THD *thd, thr_lock_type type) override
   {
+    set_lock(type);
+    return begin_statement(thd);
+  }
+
+  /* No table locks of the server's: rows are locked, and metadata locks keep
+     DDL away. */
+  uint lock_count() const override { return 0; }
+
+  THR_LOCK_DATA **store_lock(THD *, THR_LOCK_DATA **to,
+                             enum thr_lock_type type) override
+  {
+    set_lock(type);
     return to;
+  }
+
+  int reset() override
+  {
+    mysup_cursor_stop(m_cursor);
+    m_place= NOWHERE;
+    m_promised_ids= 0;
+    return 0;
+  }
+
+  int extra(enum ha_extra_function what) override
+  {
+    THD *thd= ha_thd();
+    switch (what) {
+    case HA_EXTRA_BEGIN_COPY:
+    case HA_EXTRA_BEGIN_ALTER_IGNORE_COPY:
+      if (!m_trx)
+        if (int error= begin_statement(thd))
+          return error;
+      /* CREATE TABLE ... SELECT reads tables that others may write to. */
+      mysup_copy_begin(m_table, m_trx,
+                       thd_sql_command(thd) != SQLCOM_CREATE_TABLE);
+      return 0;
+    case HA_EXTRA_END_COPY:
+      if (mysup_trx *trx= trx_of(thd))
+        return answer(mysup_copy_end(m_table, trx));
+      return 0;
+    case HA_EXTRA_ABORT_COPY:
+      if (mysup_trx *trx= trx_of(thd))
+        if (mysup_copy_abort(m_table, trx) == MYSUP_FOUND)
+          return HA_ERR_ROLLBACK;
+      return 0;
+    default:
+      return 0;
+    }
+  }
+
+  /* The query cache does not know of views. */
+  my_bool register_query_cache_table(THD *, const char *, uint,
+                                     qc_engine_callback *call,
+                                     ulonglong *) override
+  {
+    *call= nullptr;
+    return FALSE;
   }
 
   /* -- what the optimizer asks ---------------------------------------- */
@@ -407,26 +885,29 @@ public:
   /* Rows a key of an index holds on average: 1 where it is not known. */
   double rows_per_key(uint index) const
   {
-    uint64_t keys= 0, values= 0;
-    mysup_counts(m_table, tag_of(index), &keys, &values);
-    return keys ? (double) values / (double) keys : 1.0;
+    uint64_t rows= 0, keys= 0;
+    mysup_counted(m_table, core_index(index), &rows, &keys);
+    return keys ? (double) rows / (double) keys : 1.0;
   }
 
   int info(uint flag) override
   {
     if (flag & HA_STATUS_VARIABLE)
     {
-      uint64_t keys= 0, rows= 0;
-      mysup_counts(m_table, tag_of(m_pk), &keys, &rows);
+      const ha_rows rows= mysup_rows(m_table, m_trx);
       stats.records= rows;
       stats.deleted= 0;
       stats.mean_rec_length= table->s->reclength;
       stats.data_file_length= rows * (table->s->reclength + ref_length);
-      ulonglong index_bytes= 0;
+      ulonglong entry= 0;
       for (uint i= 0; i < table->s->keys; i++)
         if (i != m_pk)
-          index_bytes+= rows * (1 + key(i).key_length + ref_length);
-      stats.index_file_length= index_bytes;
+          entry+= key(i).key_length + key(m_pk).key_length;
+      stats.index_file_length= rows * entry;
+      /* To the server no rows means no rows: an UPDATE or a DELETE would not
+         even look. Another transaction may have put some since. */
+      if (!rows && !(flag & (HA_STATUS_TIME | HA_STATUS_OPEN)))
+        stats.records= 1;
     }
     if (flag & HA_STATUS_CONST)
     {
@@ -440,6 +921,8 @@ public:
             (ulong) (per_key < 1.0 ? 1.0 : per_key + 0.5);
       }
     }
+    if ((flag & HA_STATUS_AUTO) && table->found_next_number_field)
+      stats.auto_increment_value= mysup_auto_next(m_table);
     if (flag & HA_STATUS_ERRKEY)
       errkey= m_dup_key;
     return 0;
@@ -460,11 +943,10 @@ public:
     {
       if (index == m_pk)
         return 1;
-      uchar at[KEY_ROOM];
-      size_t length=
-          key_of_tuple(index, k, low->key, k.user_defined_key_parts, at);
+      Place at;
+      place_of(index, low->key, k.user_defined_key_parts, &at);
       uint64_t n= 0;
-      if (mysup_count(m_reader, at, length, &n) != MYSUP_OK)
+      if (mysup_count_key(m_table, m_trx, at.bytes, at.length, &n) != MYSUP_OK)
         return HA_POS_ERROR;
       return n ? (ha_rows) n : 1;
     }
@@ -487,90 +969,95 @@ public:
       return index_first(buf);
     m_index= active_index;
     const KEY &k= key(m_index);
-    const uint parts= my_count_bits(parts_map);
+    const uint prefix= m_prefix[m_index].length;
+    const uint parts= columns(m_index, parts_map);
     const bool whole= parts == k.user_defined_key_parts;
-    const ulonglong promise= m_promise;
-    m_promise= 0;
-    m_last_length= key_of_tuple(m_index, k, tuple, parts, m_last);
+    Place from, first;
+    place_of(m_index, tuple, parts, &from);
 
+    int r;
     switch (find) {
     case HA_READ_KEY_EXACT:
       if (whole && m_index == m_pk)
       {
         m_place= ON_ROW;
-        size_t got= 0;
-        int r= mysup_get(m_reader, m_last, m_last_length, buf,
-                         table->s->reclength, &got);
-        if (r == MYSUP_OK)
-          return HA_ERR_KEY_NOT_FOUND;
-        if (r != MYSUP_FOUND)
-          return core_failed("reading a row");
-        return got == table->s->reclength ? 0 : HA_ERR_CRASHED;
+        m_at= from;
+        return get_row(buf, m_at.bytes, m_at.length);
       }
-      if (whole)
-      {
-        m_place= IN_RUN;
-        if (mysup_seek_key(m_reader, m_last, m_last_length) != MYSUP_OK)
-          return core_failed("reading an index");
-        int r= next_entry(buf);
-        return r == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : r;
-      }
-      /* The first columns of the key: the first entry at or above them,
-         if it begins with them. */
-      {
-        uchar prefix[KEY_ROOM];
-        const size_t length= m_last_length;
-        memcpy(prefix, m_last, length);
-        if (int r= seek(prefix, length, 0))
-          return r;
-        int r= next_entry(buf);
-        if (r == HA_ERR_END_OF_FILE ||
-            (!r && memcmp(m_last, prefix, length)))
-          return HA_ERR_KEY_NOT_FOUND;
-        return r;
-      }
-    case HA_READ_KEY_OR_NEXT:
+      /* The entries that begin so. Behind the index's last key there is
+         nothing to go on to. */
+      m_at= from;
+      m_place= m_at.step_past(prefix) ? IN_RUN : IN_SCAN;
+      seek(from, m_place == IN_RUN ? &m_at : nullptr, whole ? 1 : 0);
+      r= next_entry(buf);
       break;
     case HA_READ_AFTER_KEY:
-      if (whole)
-        m_last[m_last_length++]= 0;
-      else if (!step_past(m_last, m_last_length))
+      if (!from.step_past(prefix))
         return HA_ERR_KEY_NOT_FOUND;
+      /* fall through */
+    case HA_READ_KEY_OR_NEXT:
+      m_place= IN_SCAN;
+      seek(from, nullptr, 0);
+      r= next_entry(buf);
       break;
+    case HA_READ_BEFORE_KEY:
+      first_place(m_index, &first);
+      return last_entry(buf, first, &from);
+    case HA_READ_KEY_OR_PREV:
+    case HA_READ_PREFIX_LAST_OR_PREV:
+      first_place(m_index, &first);
+      return last_entry(buf, first, from.step_past(prefix) ? &from : nullptr);
+    case HA_READ_PREFIX_LAST:
+      first= from;
+      return last_entry(buf, first, from.step_past(prefix) ? &from : nullptr);
     default:
-      /* Before a key, or the last of a prefix: the store has no way
-         backward yet. */
       return HA_ERR_WRONG_COMMAND;
     }
-    if (int r= seek(m_last, m_last_length, promise))
-      return r;
-    int r= next_entry(buf);
     return r == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : r;
   }
 
   int index_first(uchar *buf) override
   {
     m_index= active_index;
-    m_promise= 0;
-    const uchar tag= tag_of(m_index);
-    if (int r= seek(&tag, 1, 0))
-      return r;
+    m_place= IN_SCAN;
+    Place from;
+    first_place(m_index, &from);
+    seek(from, nullptr, 0);
     return next_entry(buf);
+  }
+
+  int index_last(uchar *buf) override
+  {
+    m_index= active_index;
+    Place from;
+    first_place(m_index, &from);
+    int r= last_entry(buf, from, nullptr);
+    return r == HA_ERR_KEY_NOT_FOUND ? HA_ERR_END_OF_FILE : r;
   }
 
   int index_next(uchar *buf) override
   {
-    if (m_place == IN_RUN)
-    {
-      int r= next_entry(buf);
-      if (r != HA_ERR_END_OF_FILE)
-        return r;
+    switch (m_place) {
+    case NOWHERE:
+      return HA_ERR_WRONG_COMMAND;
+    case IN_RUN:
+      if (int r= next_entry(buf))
+      {
+        if (r != HA_ERR_END_OF_FILE)
+          return r;
+        break;
+      }
+      return 0;
+    case ON_ROW:
+      if (!m_at.step_past(m_prefix[m_index].length))
+        return HA_ERR_END_OF_FILE;
+      break;
+    case IN_SCAN:
+      return next_entry(buf);
     }
-    if (m_place == NOWHERE)
-      return HA_ERR_END_OF_FILE;
-    if (m_place != IN_SCAN)
-      if (int r= scan_on())
-        return r;
+    /* On from behind the key. */
+    m_place= IN_SCAN;
+    seek(m_at, nullptr, 0);
     return next_entry(buf);
   }
 
@@ -586,14 +1073,51 @@ public:
     return handler::index_next_same(buf, tuple, length);
   }
 
-  /* A range is opened through here, and here its width is known. */
+  /* A range. Both its ends go to the core, so that nothing behind it is read
+     or locked. */
   int read_range_first(const key_range *start, const key_range *end,
-                       bool eq_range, bool sorted) override
+                       bool eq_range_arg, bool sorted) override
   {
-    m_promise= keys_between(key(active_index), start, end);
-    int r= handler::read_range_first(start, end, eq_range, sorted);
-    m_promise= 0;
-    return r;
+    if (eq_range_arg)
+      return handler::read_range_first(start, end, eq_range_arg, sorted);
+    eq_range= false;
+    set_end_range(end, RANGE_SCAN_ASC);
+    m_index= active_index;
+    m_place= IN_SCAN;
+    const KEY &k= key(m_index);
+    const uint prefix= m_prefix[m_index].length;
+    Place from, to;
+    if (start)
+    {
+      place_of(m_index, start->key, columns(m_index, start->keypart_map),
+               &from);
+      if (start->flag == HA_READ_AFTER_KEY && !from.step_past(prefix))
+        return HA_ERR_END_OF_FILE;
+    }
+    else
+      first_place(m_index, &from);
+    bool bounded= end != nullptr;
+    if (end)
+    {
+      place_of(m_index, end->key, columns(m_index, end->keypart_map), &to);
+      if (end->flag == HA_READ_AFTER_KEY)
+        bounded= to.step_past(prefix);
+    }
+    seek(from, bounded ? &to : nullptr, keys_between(k, start, end));
+    return next_entry(table->record[0]);
+  }
+
+  int read_range_next() override
+  {
+    return eq_range ? handler::read_range_next()
+                    : next_entry(table->record[0]);
+  }
+
+  /* The row read last did not match. */
+  void unlock_row() override
+  {
+    if (m_want.lock != MYSUP_PLAIN && m_trx)
+      mysup_unlock(m_cursor, m_trx);
   }
 
   /* -- reading the whole table, and a row by where it was -------------- */
@@ -601,12 +1125,15 @@ public:
   int rnd_init(bool scan) override
   {
     m_index= m_pk;
-    m_promise= 0;
     m_place= NOWHERE;
-    if (!scan)
-      return 0;
-    const uchar tag= tag_of(m_pk);
-    return seek(&tag, 1, 0);
+    if (scan)
+    {
+      Place from;
+      first_place(m_pk, &from);
+      m_place= IN_SCAN;
+      seek(from, nullptr, 0);
+    }
+    return 0;
   }
 
   int rnd_next(uchar *buf) override
@@ -616,89 +1143,151 @@ public:
 
   void position(const uchar *record) override
   {
-    key_of_row(m_pk, key(m_pk), record, ref);
+    key_of_row(m_pk, record, ref);
   }
 
   int rnd_pos(uchar *buf, uchar *pos) override
   {
-    size_t got= 0;
-    int r= mysup_get(m_reader, pos, ref_length, buf, table->s->reclength,
-                     &got);
-    if (r == MYSUP_OK)
-      return HA_ERR_KEY_NOT_FOUND;
-    if (r != MYSUP_FOUND)
-      return core_failed("reading a row");
-    return got == table->s->reclength ? 0 : HA_ERR_CRASHED;
+    return get_row(buf, pos, ref_length);
   }
 
-  int reset() override
-  {
-    m_place= NOWHERE;
-    m_promise= 0;
-    return 0;
-  }
-
-  /* -- loading --------------------------------------------------------- */
+  /* -- writing --------------------------------------------------------- */
 
   int write_row(const uchar *buf) override
   {
-    uchar row_key[KEY_ROOM];
-    const size_t key_length= key_of_row(m_pk, key(m_pk), buf, row_key);
-    uchar entries[KEYS_TAKEN * (2 + KEY_ROOM)];
-    size_t used= 0;
+    const bool numbered= table->next_number_field && buf == table->record[0];
+    /* The id is part of the key: it comes first. */
+    if (numbered)
+      if (int error= update_auto_increment())
+        return error;
+    uchar row_key[KEY_ROOM], runs[KEYS_TAKEN * KEY_ROOM];
+    const size_t length= key_of_row(m_pk, buf, row_key) - row_key;
+    int r= mysup_insert(m_table, m_trx, row_key, length, buf,
+                        table->s->reclength, runs, runs_of_row(buf, runs),
+                        m_want.wait_ms);
+    if (numbered)
+    {
+      if (r == MYSUP_OK || (r == MYSUP_DUPLICATE && goes_on_after_duplicate()))
+        raise_auto_increment(buf);
+      if (m_promised_ids)
+        m_promised_ids--;
+    }
+    return answer(r);
+  }
+
+  /* Statements that turn a duplicate into another change: the row's id counts
+     as used, as it does with InnoDB. */
+  bool goes_on_after_duplicate() const
+  {
+    THD *thd= ha_thd();
+    switch (thd_sql_command(thd)) {
+    case SQLCOM_REPLACE:
+    case SQLCOM_REPLACE_SELECT:
+    case SQLCOM_INSERT_SELECT:
+      return true;
+    case SQLCOM_LOAD:
+      return thd->lex->duplicates == DUP_REPLACE;
+    default:
+      return false;
+    }
+  }
+
+  int update_row(const uchar *old_row, const uchar *new_row) override
+  {
+    if (!memcmp(old_row, new_row, table->s->reclength))
+      return HA_ERR_RECORD_IS_THE_SAME;
+    uchar row_key[KEY_ROOM], new_key[KEY_ROOM];
+    const size_t length= key_of_row(m_pk, old_row, row_key) - row_key;
+    key_of_row(m_pk, new_row, new_key);
+    const bool moves= memcmp(row_key, new_key, length) != 0;
+    /* The old and the new key of each index whose key changes. */
+    uchar runs[2 * KEYS_TAKEN * KEY_ROOM];
+    uchar *at= runs;
+    ulonglong changed= 0;
     for (uint i= 0; i < table->s->keys; i++)
     {
       if (i == m_pk)
         continue;
-      size_t n= key_of_row(i, key(i), buf, entries + used + 2);
-      int2store(entries + used, (uint16) n);
-      used+= 2 + n;
-    }
-    int r= mysup_put(m_table, row_key, key_length, buf, table->s->reclength,
-                     entries, used);
-    if (r == MYSUP_DUPLICATE)
-    {
-      m_dup_key= m_pk;
-      return HA_ERR_FOUND_DUPP_KEY;
-    }
-    if (r != MYSUP_OK)
-      return core_failed("writing a row");
-    m_wrote= true;
-    /* A statement that writes a whole table, as the copy behind CREATE
-       INDEX does, would otherwise stage all of it in memory and hand
-       supdb one commit the size of the table, which it keeps as one
-       partition. The engine does not transact, so nothing is promised
-       that a commit on the way breaks. */
-    if (++m_uncommitted >= COMMIT_EVERY)
-    {
-      m_uncommitted= 0;
-      if (mysup_commit(m_table) != MYSUP_OK)
-        return core_failed("committing");
-      /* The statement's view of the table moves on with it, where no
-         cursor of this handler stands on the old one: a view held keeps
-         everything the writer replaces after it, and a statement that
-         writes a table would keep the whole of that. */
-      if (m_place == NOWHERE)
+      uchar *next= key_of_row(i, old_row, at);
+      uchar *end= key_of_row(i, new_row, next);
+      if (moves || memcmp(at, next, next - at))
       {
-        mysup_end(m_reader);
-        mysup_begin(m_reader);
+        changed|= 1ULL << (core_index(i) - 1);
+        at= end;
       }
     }
-    return 0;
+    int r= mysup_update(m_table, m_trx, row_key, length,
+                        moves ? new_key : nullptr, new_row,
+                        table->s->reclength, changed, runs, at - runs,
+                        m_want.wait_ms);
+    if (r == MYSUP_OK && table->found_next_number_field &&
+        bitmap_is_set(table->write_set,
+                      table->found_next_number_field->field_index))
+      raise_auto_increment(new_row);
+    return answer(r);
   }
 
-  /* ANALYZE TABLE brings the store to rest and counts it. */
+  int delete_row(const uchar *buf) override
+  {
+    uchar row_key[KEY_ROOM], runs[KEYS_TAKEN * KEY_ROOM];
+    const size_t length= key_of_row(m_pk, buf, row_key) - row_key;
+    return answer(mysup_delete(m_table, m_trx, row_key, length, runs,
+                               runs_of_row(buf, runs)));
+  }
+
+  /* The server's wish grows as a statement goes on. What a statement was
+     promised is counted down row by row, as InnoDB does it, so that the ids of
+     a statement are the ones InnoDB would have given. */
+  void get_auto_increment(ulonglong offset, ulonglong increment,
+                          ulonglong wish, ulonglong *first,
+                          ulonglong *reserved) override
+  {
+    if (!m_promised_ids)
+      m_promised_ids= wish ? wish : 1;
+    *reserved= m_promised_ids;
+    *first= mysup_auto_reserve(m_table, offset, increment, m_promised_ids,
+                               table->next_number_field->get_max_int_value());
+  }
+
+  /* -- upkeep ------------------------------------------------------------ */
+
+  int admin_failed(const char *doing, int r)
+  {
+    if (r == MYSUP_ERR)
+      core_failed(doing);
+    else
+      print_error(answer(r), MYF(0));
+    return HA_ADMIN_FAILED;
+  }
+
+  /* Counts every index's keys, for the optimizer. */
   int analyze(THD *, HA_CHECK_OPT *) override
   {
-    uchar tags[KEYS_TAKEN];
-    for (uint i= 0; i < table->s->keys; i++)
-      tags[i]= tag_of(i);
-    if (mysup_settle(m_table, tags, table->s->keys) != MYSUP_OK)
-    {
-      core_failed("settling the table's store");
-      return HA_ADMIN_FAILED;
-    }
-    return HA_ADMIN_OK;
+    int r= mysup_analyze(m_table, m_trx);
+    return r == MYSUP_OK ? HA_ADMIN_OK : admin_failed("counting", r);
+  }
+
+  /* Brings the store to rest, with every table in it: commits wait. */
+  int optimize(THD *thd, HA_CHECK_OPT *opt) override
+  {
+    int r= mysup_settle(store);
+    return r == MYSUP_OK ? analyze(thd, opt)
+                         : admin_failed("bringing the store to rest", r);
+  }
+
+  /* Compares every row with every index, both ways. */
+  int check(THD *thd, HA_CHECK_OPT *) override
+  {
+    char why[512];
+    int r= mysup_check(m_cursor, m_trx, table->s->reclength, keys_of, this, why,
+                       sizeof why);
+    if (r == MYSUP_OK)
+      return HA_ADMIN_OK;
+    if (r != MYSUP_FOUND)
+      return admin_failed("checking a table", r);
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_NOT_KEYFILE,
+                        "MySup: %s", why);
+    return HA_ADMIN_CORRUPT;
   }
 };
 
@@ -711,7 +1300,7 @@ const char *supdb_commit;
 unsigned int core_abi;
 
 /* supdb's options the server can set, at its start: the core takes each
-   by name, for the stores opened after. The first value of each is
+   by name, for the store it opens after. The first value of each is
    supdb's default. */
 const char *read_advice_names[]= {"adaptive", "random", "normal", "prefetch",
                                   NullS};
@@ -749,12 +1338,14 @@ struct st_mysql_sys_var *mysup_variables[]= {
   MYSQL_SYSVAR(read_advice),
   MYSQL_SYSVAR(zpages),
   MYSQL_SYSVAR(scan_prefetch),
+  MYSQL_SYSVAR(lock_wait_timeout),
+  MYSQL_SYSVAR(max_transaction_bytes),
   nullptr
 };
 
-/* supdb's counters, under the core's names: Mysup_z_reads and the rest.
+/* The core's counters and supdb's: Mysup_commits, Mysup_z_reads and the rest.
    The list is the core's, read once at the plugin's start. */
-enum { STATS_MOST= 64 };
+enum { STATS_MOST= 128 };
 uint64_t stat_values[STATS_MOST];
 struct st_mysql_show_var stat_vars[STATS_MOST + 1];
 mysql_mutex_t stat_lock;
@@ -765,32 +1356,82 @@ int show_stats(THD *, struct st_mysql_show_var *var, void *,
   /* One reading at a time: the values are shown from where they are
      read into. A reading that fails shows the one before. */
   mysql_mutex_lock(&stat_lock);
-  mysup_stats(stat_values, std::min<size_t>(mysup_stat_count(), STATS_MOST));
+  if (store)
+    mysup_stats(store, stat_values,
+                std::min<size_t>(mysup_stat_count(), STATS_MOST));
   mysql_mutex_unlock(&stat_lock);
   var->type= SHOW_ARRAY;
   var->value= (char *) stat_vars;
   return 0;
 }
 
+/* After the server has repaired its DDL: a table that is here and that the server
+   has no definition of cannot be used, and its name cannot either. */
+int ddl_recovery_done(handlerton *)
+{
+  mysup_tables(store, [](void *, const char *name, size_t length) {
+    char frm[FN_REFLEN + 8];
+    my_snprintf(frm, sizeof frm, "%.*s.frm", (int) length, name);
+    if (my_access(frm, F_OK))
+      sql_print_warning("MySup: there is a table %.*s and no %s: DROP TABLE "
+                        "removes it", (int) length, name, frm);
+  }, nullptr);
+  return 0;
+}
+
+int stop(handlerton *, enum ha_panic_function what)
+{
+  if (what != HA_PANIC_CLOSE || !store)
+    return 0;
+  mysql_mutex_lock(&stat_lock);
+  mysup_store *last= store;
+  store= nullptr;
+  mysql_mutex_unlock(&stat_lock);
+  if (mysup_stop(last) == MYSUP_OK)
+    return 0;
+  char why[512];
+  mysup_last_error(why, sizeof why);
+  sql_print_error("MySup: closing its store: %s", why);
+  return 1;
+}
+
+const char STORE_DIR[]= "#mysup";
+
 int mysup_init(void *p)
 {
   core_abi= mysup_abi_version();
   if (core_abi != MYSUP_ABI_VERSION)
   {
-    my_printf_error(ER_UNKNOWN_ERROR,
-                    "MySup: the plugin speaks ABI %u and its core %u", MYF(0),
+    sql_print_error("MySup: the plugin speaks ABI %u and its core %u",
                     MYSUP_ABI_VERSION, core_abi);
     return 1;
   }
   supdb_commit= mysup_supdb_rev();
+  /* Not a database. Only while the server starts can it be told so. */
+  ignore_db_dirs_append(STORE_DIR);
+  char dir[FN_REFLEN];
+  my_snprintf(dir, sizeof dir, "./%s", STORE_DIR);
+  const bool there= !my_access(dir, F_OK);
   if (mysup_option("read_advice", read_advice_names[read_advice]) != MYSUP_OK ||
       mysup_option("zpages", zpages_names[zpages]) != MYSUP_OK ||
       mysup_option("scan_prefetch", scan_prefetch_names[scan_prefetch]) !=
-          MYSUP_OK)
+          MYSUP_OK ||
+      mysup_start(dir, strlen(dir), &host, &store) != MYSUP_OK)
   {
-    char why[256];
+    char why[512];
     mysup_last_error(why, sizeof why);
-    my_printf_error(ER_UNKNOWN_ERROR, "MySup: %s", MYF(0), why);
+    sql_print_error("MySup: opening its store: %s", why);
+    if (there && !mysqld_server_started)
+    {
+      /* To go on without the engine, or to shut down in order, would throw
+         away the log that unfinished DDL is repaired from, and with it the
+         names of tables caught in an ALTER. */
+      sql_print_error("MySup: the server does not start without it, so that "
+                      "no table is lost. To start without MySup's tables, "
+                      "start without the plugin");
+      fflush(stderr);
+      _exit(1);
+    }
     return 1;
   }
   mysql_mutex_init(PSI_NOT_INSTRUMENTED, &stat_lock, MY_MUTEX_INIT_FAST);
@@ -804,9 +1445,25 @@ int mysup_init(void *p)
   stat_vars[n].name= NullS;
   stat_vars[n].value= NullS;
   stat_vars[n].type= SHOW_LONG;
-  handlerton *hton= static_cast<handlerton *>(p);
+
+  handlerton *hton= mysup_hton= static_cast<handlerton *>(p);
   hton->create= create_handler;
-  hton->flags= HTON_NO_FLAGS;
+  hton->flags= HTON_CAN_RECREATE | HTON_TEMPORARY_NOT_SUPPORTED |
+               HTON_NO_PARTITION;
+  hton->commit= commit;
+  hton->rollback= rollback;
+  hton->savepoint_offset= sizeof(mysup_savepoint);
+  hton->savepoint_set= savepoint_set;
+  hton->savepoint_rollback= savepoint_rollback;
+  hton->savepoint_rollback_can_release_mdl= savepoint_rollback_can_release_mdl;
+  hton->savepoint_release= savepoint_release;
+  hton->start_consistent_snapshot= start_consistent_snapshot;
+  hton->kill_query= kill_query;
+  hton->close_connection= close_connection;
+  hton->drop_table= drop_by_name;
+  hton->drop_database= drop_database;
+  hton->signal_ddl_recovery_done= ddl_recovery_done;
+  hton->panic= stop;
   return 0;
 }
 
