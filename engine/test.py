@@ -8,7 +8,8 @@ SERVER  a directory holding a MariaDB server's packages unpacked, the one
 BUILD   where ha_mysup.so is, engine/build by default
 
 The same rows go into a table in each engine, and every query below has
-to answer the same from both. Starts a server of its own on a fresh data
+to answer the same from both; so do the scripts of tests/scripts.txt, which
+several sessions run step by step. Starts a server of its own on a fresh data
 directory under /var/tmp/mysup-bench, as the bench harness does, and stops
 it. As root.
 """
@@ -20,6 +21,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "bench"))
+sys.path.insert(0, os.path.join(HERE, "tests"))
+import beside_innodb  # noqa: E402
+from client import Session  # noqa: E402
 from mysupbench.server import Flavor, Instance  # noqa: E402
 
 WORK = "/var/tmp/mysup-bench/engine-test"
@@ -63,7 +67,10 @@ QUERIES = [
     "SELECT COUNT(*) FROM {t} FORCE INDEX (k_1) WHERE k >= 0",
     "SELECT SUM(LENGTH(c)) FROM {t} FORCE INDEX (PRIMARY)",
     "SELECT MIN(id), MIN(k) FROM {t}",
-    # A descending order: sorted by the server, since nothing reads
+    "SELECT MAX(id), MAX(k) FROM {t}",
+    "SELECT MAX(id) FROM {t} WHERE id < 4000",
+    "SELECT MAX(id) FROM {t} WHERE k = 77",
+    # A descending order: sorted by the server, since no cursor goes
     # backward.
     "SELECT id FROM {t} WHERE id BETWEEN 100 AND 110 ORDER BY id DESC",
     "SELECT id, k FROM {t} WHERE k BETWEEN 10 AND 12 ORDER BY k DESC, id DESC",
@@ -100,6 +107,28 @@ WIDE_QUERIES = [
     "SELECT COUNT(*) FROM {t} WHERE b BETWEEN 1000 AND 30000",
 ]
 
+# Statements that change the tables: every engine has to say the same of how
+# many rows, and to hold the same after each.
+CHANGES = [
+    "UPDATE {t} SET k = k + 1 WHERE id = 2500",
+    "UPDATE {t} SET c = REPEAT('x', 120) WHERE id = 2501",
+    "UPDATE {t} SET k = k + 7 WHERE k BETWEEN 70 AND 80",
+    "UPDATE {t} SET id = id + 100000 WHERE id BETWEEN 300 AND 309",
+    "UPDATE {t} SET k = 5",
+    "UPDATE {t} SET k = 5",
+    "UPDATE {t} SET k = (id * 7919) % 1000 + 1",
+    "DELETE FROM {t} WHERE id = 17",
+    "DELETE FROM {t} WHERE id = 17",
+    "INSERT INTO {t} VALUES (17, 77, 'again', 'pad')",
+    "DELETE FROM {t} WHERE k IN (1, 2, 78)",
+    "DELETE FROM {t} WHERE id > 100000",
+    "INSERT INTO {t} SELECT id + 40000, k, c, pad FROM {t} WHERE id <= 1000",
+    "REPLACE INTO {t} VALUES (18, 77, 'other', 'pad'), (60000, 1, 'c', 'p')",
+    "INSERT INTO {t} VALUES (18, 1, 'c', 'p'), (60001, 1, 'c', 'p') "
+    "ON DUPLICATE KEY UPDATE k = 79",
+    "DELETE FROM {t} WHERE id >= 40000 ORDER BY id LIMIT 500",
+]
+
 # What the access to each of sysbench's queries is, to see that the
 # optimizer chose for MySup what it chose for InnoDB.
 PLANS = [
@@ -111,6 +140,11 @@ PLANS = [
     "SELECT COUNT(k) FROM {t} WHERE k BETWEEN 10 AND 15 "
     "OR k BETWEEN 900 AND 905 OR k BETWEEN 995 AND 1005",
 ]
+
+
+# The settings of the engine's own, at their defaults.
+OURS = {"mysup_lock_wait_timeout": "50",
+        "mysup_max_transaction_bytes": "1073741824"}
 
 
 class Check:
@@ -135,15 +169,39 @@ def refused(inst, query):
 def same(inst, check, queries, tables, label):
     """Each query answers the same from every table as from the first."""
     wrong = 0
+    session = Session(inst.sock)
     for q in queries:
-        want = inst.sql(q.format(t=tables[0]))
+        want = session.sql(q.format(t=tables[0]))
         for t in tables[1:]:
-            got = inst.sql(q.format(t=t))
+            got = session.sql(q.format(t=t))
             if got != want:
                 wrong += 1
                 check(f"{t}: {q}", False,
                       f"{len(got)} rows {got[:2]} for {len(want)} {want[:2]}")
+    session.close()
     check(f"{label}: {len(queries)} queries answer as InnoDB's do", not wrong)
+
+
+def changes(inst, check, tables):
+    """Each statement of CHANGES changes as many rows in every table, and
+    leaves the same behind, by the rows and by the index."""
+    look = ("SELECT COUNT(*), SUM(id), SUM(k), SUM(CRC32(CONCAT(id, c, pad))) "
+            "FROM {t} FORCE INDEX (PRIMARY)",
+            "SELECT COUNT(*), SUM(id), SUM(k), SUM(CRC32(CONCAT(k, ':', id))) "
+            "FROM {t} FORCE INDEX (k_1) WHERE k >= 0")
+    wrong = 0
+    for q in CHANGES:
+        all_ = "; ".join([q, "SELECT ROW_COUNT()", *look])
+        want = inst.sql(all_.format(t=tables[0]))
+        got = inst.sql(all_.format(t=tables[1]))
+        if got != want:
+            wrong += 1
+            check(q, False, f"{got} for {want}")
+    check(f"{len(CHANGES)} statements change what they change in InnoDB",
+          not wrong)
+    same(inst, check, QUERIES, tables, "after them")
+    checked = inst.sql(f"CHECK TABLE {tables[1]}")
+    check("CHECK TABLE finds the table whole", checked[0][-1] == "OK", checked)
 
 
 def plan(inst, query, t):
@@ -188,15 +246,15 @@ def main():
         status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
         check("the Rust core answers through the plugin",
               len(status.get("Mysup_supdb_commit", "")) == 40
-              and status.get("Mysup_core_abi") == "4",
+              and status.get("Mysup_core_abi") == "5",
               {k: v for k, v in status.items() if not k.startswith("Mysup_z")})
         check("supdb's counters are shown",
               status.get("Mysup_z_reads", "").isdigit()
               and status.get("Mysup_z_form_files", "").isdigit(),
               sum(k.startswith("Mysup_z_") for k in status))
         variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
-        check("supdb's options are at its defaults",
-              variables == {"mysup_read_advice": "adaptive",
+        check("the options are at their defaults",
+              variables == {**OURS, "mysup_read_advice": "adaptive",
                             "mysup_scan_prefetch": "off",
                             "mysup_zpages": "auto"}, variables)
 
@@ -208,9 +266,14 @@ def main():
         inst.sql("CREATE TABLE d.i " + SBTEST.format(key=key, engine="InnoDB"))
         inst.sql("CREATE TABLE d.m " + SBTEST.format(key=key, engine="MYSUP"))
         inst.sql("CREATE TABLE d.late " + SBTEST.format(key="", engine="MYSUP"))
-        store = os.path.join(inst.datadir, "d", "m.supdb")
-        check("CREATE TABLE made a supdb store",
-              os.path.exists(os.path.join(store, "manifest")))
+        store = os.path.join(inst.datadir, "#mysup")
+        check("one store holds every table",
+              os.path.exists(os.path.join(store, "manifest"))
+              and not [f for f in os.listdir(os.path.join(inst.datadir, "d"))
+                       if not f.endswith((".frm", ".ibd", ".opt"))],
+              sorted(os.listdir(os.path.join(inst.datadir, "d"))))
+        check("and is no database",
+              "#mysup" not in inst.sql_text("SHOW DATABASES"))
         inst.sql(FILL.format(t="d.i"), db="d")
         inst.sql("INSERT INTO d.m SELECT * FROM d.i")
         inst.sql(FILL.format(t="d.late"), db="d")
@@ -220,8 +283,9 @@ def main():
         tables = ["d.i", "d.m", "d.late"]
         same(inst, check, QUERIES, tables, "before ANALYZE")
         for t in tables:
+            inst.sql(f"OPTIMIZE TABLE {t}")
             inst.sql(f"ANALYZE TABLE {t}")
-        same(inst, check, QUERIES, tables, "after ANALYZE")
+        same(inst, check, QUERIES, tables, "after OPTIMIZE and ANALYZE")
         rows = inst.sql("SELECT TABLE_NAME, TABLE_ROWS FROM "
                         "information_schema.TABLES WHERE TABLE_SCHEMA='d' "
                         "AND ENGINE='MYSUP' ORDER BY 1")
@@ -257,13 +321,12 @@ def main():
             inst.sql(f"CREATE INDEX k_1 ON {t} (k)")
         same(inst, check, QUERIES, ["d.bi", "d.bm"],
              "25,000 rows from one statement")
+        changes(inst, check, ["d.bi", "d.bm"])
 
         # What it does not do is refused, and leaves the table as it was.
         for what, q in [
             ("a second row of one key",
              "INSERT INTO d.m VALUES (17, 1, 'c', 'pad')"),
-            ("an update", "UPDATE d.m SET k = 1 WHERE id = 17"),
-            ("a delete", "DELETE FROM d.m WHERE id = 17"),
             ("a table with no primary key",
              "CREATE TABLE d.x (a INT NOT NULL) ENGINE=MYSUP"),
             ("a key on a column that is not an integer",
@@ -277,12 +340,29 @@ def main():
              "UNIQUE (b)) ENGINE=MYSUP"),
             ("a BLOB", "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY, b BLOB) "
                        "ENGINE=MYSUP"),
-            ("the greatest key, which needs a way backward",
-             "SELECT MAX(id) FROM d.m"),
+            ("a foreign key",
+             "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY, "
+             "FOREIGN KEY (a) REFERENCES d.m (id)) ENGINE=MYSUP"),
+            ("a temporary table",
+             "CREATE TEMPORARY TABLE d.x (a INT NOT NULL PRIMARY KEY) "
+             "ENGINE=MYSUP"),
+            ("a partitioned table",
+             "CREATE TABLE d.x (a INT NOT NULL PRIMARY KEY) ENGINE=MYSUP "
+             "PARTITION BY HASH (a) PARTITIONS 2"),
+            ("SERIALIZABLE",
+             "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE; "
+             "SELECT * FROM d.m WHERE id = 1"),
+            ("an XA transaction",
+             "XA START 'x'; SELECT * FROM d.m WHERE id = 1"),
         ]:
             no, why = refused(inst, q)
             check(f"refused: {what}", no, why)
         same(inst, check, QUERIES[:1], tables, "after what was refused")
+
+        failed = beside_innodb.main(inst.sock, say=lambda line: print(
+            line if line[:6] in ("ok    ", "FAILED") else "       " + line))
+        check("sessions beside one another are answered as InnoDB's",
+              not failed)
 
         inst.sql("RENAME TABLE d.late TO d.moved")
         tables[2] = "d.moved"
@@ -300,10 +380,10 @@ def main():
         inst.start()
         variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
         check("supdb's options are the server's to set",
-              variables == {"mysup_read_advice": "prefetch",
+              variables == {**OURS, "mysup_read_advice": "prefetch",
                             "mysup_scan_prefetch": "off",
                             "mysup_zpages": "always"}, variables)
-        inst.sql("ANALYZE TABLE d.m, d.moved, d.wm")
+        inst.sql("OPTIMIZE TABLE d.m, d.moved, d.wm")
         same(inst, check, QUERIES, tables,
              "asking ahead, with the compact form")
         same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
@@ -322,10 +402,10 @@ def main():
         inst.start()
         variables = dict(inst.sql("SHOW GLOBAL VARIABLES LIKE 'mysup%'"))
         check("asking ahead through the compact form is the server's to set",
-              variables == {"mysup_read_advice": "adaptive",
+              variables == {**OURS, "mysup_read_advice": "adaptive",
                             "mysup_scan_prefetch": "on",
                             "mysup_zpages": "always"}, variables)
-        inst.sql("ANALYZE TABLE d.m, d.moved, d.wm")
+        inst.sql("OPTIMIZE TABLE d.m, d.moved, d.wm")
         same(inst, check, QUERIES, tables, "with that set")
         same(inst, check, WIDE_QUERIES, ["d.wi", "d.wm"],
              "other keys, with that set")
@@ -333,8 +413,29 @@ def main():
         print("       " + ", ".join(
             f"{k[8:]} {v}" for k, v in sorted(status.items()) if v != "0"))
 
-        inst.sql("DROP TABLE d.m")
-        check("DROP TABLE removed the store", not os.path.exists(store))
+        # Killed, it comes back with what was committed, and with nothing of
+        # a transaction that was open.
+        inst.sql("UPDATE d.m SET k = k + 1; DELETE FROM d.m WHERE id < 100")
+        want = inst.sql(QUERIES[0].format(t="d.m"))
+        open_one = Session(inst.sock, "d")
+        open_one.sql("BEGIN")
+        open_one.sql("UPDATE m SET k = 0")
+        open_one.sql("DELETE FROM moved WHERE id > 100")
+        inst.kill()
+        inst.start()
+        check("killed and started, it holds what was committed",
+              inst.sql(QUERIES[0].format(t="d.m")) == want)
+        same(inst, check, QUERIES, ["d.i", "d.moved"],
+             "after an open transaction was cut off")
+        checked = inst.sql("CHECK TABLE d.m, d.moved, d.wm, d.bm")
+        check("CHECK TABLE finds every table whole",
+              [r[-1] for r in checked] == ["OK"] * 4, checked)
+
+        inst.sql("DROP DATABASE d")
+        inst.sql("CREATE DATABASE d")
+        inst.sql("CREATE TABLE d.m " + SBTEST.format(key=key, engine="MYSUP"))
+        check("a table made where one was dropped is empty",
+              inst.sql("SELECT COUNT(*) FROM d.m") == [["0"]])
         check("the server is still up", inst.sql("SELECT 1") == [["1"]])
     finally:
         inst.stop()
@@ -342,7 +443,9 @@ def main():
     with open(inst.errlog, errors="replace") as f:
         log = f.read()
     bad = [line for line in log.splitlines()
-           if "[ERROR]" in line or "got signal" in line]
+           if ("[ERROR]" in line or "got signal" in line)
+           # What the server writes down for error 1020, of any engine.
+           and "Got error 123 when reading table" not in line]
     check("nothing in the server's error log", not bad, bad[:3] or "")
     sys.exit(1 if check.failed else 0)
 

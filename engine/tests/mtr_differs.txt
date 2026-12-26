@@ -1,0 +1,60 @@
+# Tests of MariaDB's suite storage_engine that MySup answers otherwise than
+# InnoDB, and why. mtr.py fails when a test that is not here differs, and
+# when one that is here does not differ any more.
+
+# What a table of MySup's cannot have (docs/m1.md, "What it holds")
+alter_tablespace                  no tablespaces
+autoinc_secondary                 a key wider than eight bytes
+autoinc_vars                      no primary key
+autoincrement                     no primary key
+cache_index                       a key that is not of integers
+create_table                      TEMPORARY
+delete_with_keys                  a key that is not of integers
+foreign_keys                      foreign keys
+fulltext_search                   full-text keys
+handler                           HANDLER
+index                             a key that is not of integers
+index_enable_disable              a unique key beside the primary one
+index_key_block_size              a key that is not of integers
+index_primary                     a key wider than eight bytes
+index_type_btree                  a key that is not of integers
+index_type_hash                   a key that is not of integers
+insert_with_keys                  a key that is not of integers
+lock                              TEMPORARY
+replace                           a unique key beside the primary one
+tbl_opt_data_dir                  DATA DIRECTORY
+tbl_opt_index_dir                 INDEX DIRECTORY
+tbl_opt_row_format                ROW_FORMAT is taken and does nothing
+tbl_temporary                     TEMPORARY
+truncate_table                    HANDLER
+type_binary_indexes               a key that is not of integers
+type_bit_indexes                  a key that is not of integers
+type_blob                         BLOB
+type_blob_indexes                 BLOB
+type_char_indexes                 a key that is not of integers
+type_date_time_indexes            a key that is not of integers
+type_enum_indexes                 a key that is not of integers
+type_fixed_indexes                a key that is not of integers
+type_float_indexes                a key that is not of integers
+type_int_indexes                  no primary key
+type_set_indexes                  a key that is not of integers
+type_spatial                      GEOMETRY
+type_spatial_indexes              GEOMETRY
+type_text                         TEXT
+type_text_indexes                 TEXT
+update_with_keys                  a key that may be NULL
+vcol                              generated columns
+
+# What it does another way
+tbl_opt_connection                names the engine in what it prints
+optimize_table                    OPTIMIZE is its own, and InnoDB's a copy
+repair_table                      the test damages InnoDB's files
+show_engine                       SHOW ENGINE STATUS says nothing
+
+# Transactions (docs/m3.md)
+trx.cons_snapshot_serializable    SERIALIZABLE
+trx.level_serializable            SERIALIZABLE
+trx.level_read_uncommitted        READ UNCOMMITTED reads what is committed
+trx.level_repeatable_read         INSERT ... SELECT reads its view
+trx.xa                            XA
+trx.xa_recovery                   XA

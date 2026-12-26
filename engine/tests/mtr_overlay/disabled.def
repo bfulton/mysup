@@ -1,0 +1,6 @@
+delete_low_prio  : asks for table locks, which neither engine takes
+insert_high_prio : asks for table locks, which neither engine takes
+insert_low_prio  : asks for table locks, which neither engine takes
+select_high_prio : asks for table locks, which neither engine takes
+update_low_prio  : asks for table locks, which neither engine takes
+insert_delayed   : asks for table locks, which neither engine takes
