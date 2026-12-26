@@ -47,8 +47,9 @@ SWITCHES = (
     "rowid_filter=off", "join_cache_hashed=off", "not_null_range_scan=on",
     "in_to_exists=off", "exists_to_in=off", "index_condition_pushdown=off",
     "subquery_cache=off")
-# What a debug server stops at an assertion with over InnoDB's tables: one of
-# its own (handler.cc:4162), and one of InnoDB's (row0sel.cc:4112).
+# What a debug server stops at an assertion with, and no fault of MySup's. An
+# intersection of indexes in a subquery that runs twice is begun once
+# (opt_range.cc:1674), and handler.cc:4162 minds; and InnoDB's row0sel.cc:4112.
 SERVERS = "index_merge_intersection=off"
 INNODBS = "index_condition_pushdown=off,rowid_filter=off"
 
