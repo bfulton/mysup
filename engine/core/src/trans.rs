@@ -126,6 +126,12 @@ pub struct Trans {
     run: Run,
     /// Bytes the changes and the locks may take.
     most: usize,
+    /// The number of the last commit, and the last conflict: its key, the
+    /// view's number and the store's.
+    #[cfg(test)]
+    number: u64,
+    #[cfg(test)]
+    met: Option<(Vec<u8>, u64, u64)>,
 }
 
 /// What a lock takes, roughly: its key here, its key and its owner there.
@@ -237,6 +243,10 @@ impl Trans {
             dice: id as u32 | 1,
             run: Run::default(),
             most: usize::MAX,
+            #[cfg(test)]
+            number: 0,
+            #[cfg(test)]
+            met: None,
         }
     }
 
@@ -296,6 +306,7 @@ impl Trans {
         // commit may take a while.
         self.end_view();
         let result = if self.undone { Err(Stop::Undone) } else { self.write_out() };
+        race!();
         self.end();
         result
     }
@@ -377,6 +388,10 @@ impl Trans {
         work = answer.work.unwrap_or_default();
         work.clear();
         self.work = work;
+        #[cfg(test)]
+        if let Ok(number) = answer.number {
+            self.number = number;
+        }
         answer.number.map(|_| ()).map_err(Stop::Failed)
     }
 
@@ -423,6 +438,7 @@ impl Trans {
         // The number first: the view has that commit, then, and at most a few
         // more. The other way round it could lack one it is said to have.
         let seen = self.store.committed();
+        race!();
         self.store.handle(&mut self.view)?.snapshot();
         self.seen = Some(seen);
         Ok(())
@@ -466,6 +482,7 @@ impl Trans {
         }
         // The number first, as for a view.
         let as_of = self.store.committed();
+        race!();
         self.newest()?;
         Ok((false, as_of))
     }
@@ -576,6 +593,7 @@ impl Trans {
         let Some(seen) = self.seen else {
             return Ok(());
         };
+        race!();
         // Whoever wrote the row last held its lock until their commit was
         // published. So one that is not published yet is of other rows.
         if newest.is_some_and(|n| n <= seen) || self.store.committed() == seen {
@@ -584,8 +602,18 @@ impl Trans {
         if number_at(self.view(), key)? == newest {
             return Ok(());
         }
+        Err(self.conflict(key))
+    }
+
+    /// The row under `key` is not the one that the view has.
+    fn conflict(&mut self, _key: &[u8]) -> Stop {
+        #[cfg(test)]
+        {
+            let seen = self.seen.expect("no conflict without a view");
+            self.met = Some((_key.to_vec(), seen, self.store.committed()));
+        }
         self.undo_all();
-        Err(Stop::Changed)
+        Stop::Changed
     }
 
     // -- rows -------------------------------------------------------------
@@ -629,6 +657,7 @@ impl Trans {
         if let Some(change) = self.work.buffer.get(key) {
             return self.own(change, out);
         }
+        race!();
         let now = self.newest()?;
         let newest = match out {
             Some(out) => row_at(now, key, out)?,
@@ -648,6 +677,7 @@ impl Trans {
         by_view: bool,
         as_of: u64,
     ) -> Result<bool, Stop> {
+        race!();
         if self.store.committed() == as_of {
             return Ok(true);
         }
@@ -660,8 +690,7 @@ impl Trans {
         if newest == Some(number) {
             return Ok(true);
         }
-        self.undo_all();
-        Err(Stop::Changed)
+        Err(self.conflict(key))
     }
 
     fn own(&self, change: Change, out: Option<&mut [u8]>) -> Result<There, Stop> {
@@ -930,3 +959,6 @@ mod tests;
 
 #[cfg(test)]
 mod crowd;
+
+#[cfg(test)]
+mod history;

@@ -224,6 +224,7 @@ impl Locks {
         if let Some(taken) = at_once(&mut self.shard(key), owner, key, mode) {
             return Ok(taken);
         }
+        race!();
         if patience.most.is_zero() {
             return Err(Refused::Timeout);
         }
@@ -234,9 +235,13 @@ impl Locks {
         let began = Instant::now();
         self.counts.waits.fetch_add(1, Ordering::Relaxed);
         patience.client.wait_begins(For::Row);
+        race!();
         let end = self.wait(owner, began, patience);
+        race!();
         let granted = end.is_ok() || !self.leave(owner, key);
+        race!();
         self.graph.lock().unwrap().remove(&owner.id);
+        race!();
         *owner.sleep() = Sleep::default();
         patience.client.wait_ends(For::Row);
         let waited = began.elapsed().as_micros() as u64;

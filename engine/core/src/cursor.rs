@@ -345,6 +345,7 @@ impl Cursor {
         if !trans.lock(self.id, &self.row, mode, &self.want)? {
             return Ok(false);
         }
+        race!();
         // The row is now as it will stay. That it still has this key is
         // certain where it is the row that the page's state had: the view's,
         // or one that was committed before the page was read.
@@ -394,6 +395,7 @@ impl Cursor {
             self.entries.clear();
             self.at = 0;
             (self.by_view, self.as_of) = trans.scans(&self.table, self.want.lock.is_some())?;
+            race!();
             let keys = match self.index {
                 0 => self.fill_rows(trans, &from)?,
                 _ => self.fill_runs(trans, &from)?,

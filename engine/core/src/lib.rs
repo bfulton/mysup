@@ -7,6 +7,15 @@
 //! answered as an error, and the transaction it happened in is undone. Where
 //! it left something of everybody's half done, the server is stopped.
 
+/// A place where what other threads do can fall between two steps: the tests
+/// pause here now and then.
+macro_rules! race {
+    () => {
+        #[cfg(test)]
+        crate::testing::pause();
+    };
+}
+
 mod buffer;
 mod cursor;
 mod dict;

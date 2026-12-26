@@ -490,8 +490,10 @@ impl Store {
         } else if matches!(jobs[0], Job::Commit(_) | Job::Write(_)) {
             match self.write_group(writer, &mut jobs, number) {
                 Ok(tallies) => {
+                    race!();
                     // Before anybody lets a lock go.
                     self.committed.store(number, Ordering::Release);
+                    race!();
                     self.groups.fetch_add(1, Ordering::Relaxed);
                     self.grouped.fetch_add(group as u64, Ordering::Relaxed);
                     for tally in tallies {
@@ -543,6 +545,7 @@ impl Store {
                     }
                 }
             }
+            race!();
             let Err(e) = db.commit() else {
                 return Ok(tallies);
             };

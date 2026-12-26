@@ -1,6 +1,7 @@
 //! What the core's tests share: a host that remembers what it was told, a
 //! store in a directory of its own, and a table of small rows.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -51,6 +52,21 @@ impl Host for Told {
     fn die(&self, message: &str) {
         panic!("the store would have the server die: {message}");
     }
+}
+
+thread_local!(static PAUSES: RefCell<Option<Dice>> = const { RefCell::new(None) });
+
+/// Have this thread pause at a `race!` now and then.
+pub fn with_pauses(seed: u64) {
+    PAUSES.set(Some(Dice::new(seed)));
+}
+
+pub fn pause() {
+    PAUSES.with_borrow_mut(|dice| match dice.as_mut().map(|dice| (dice.roll(24), dice)) {
+        Some((0, dice)) => std::thread::sleep(Duration::from_micros(dice.roll(300))),
+        Some((1..=3, _)) => std::thread::yield_now(),
+        _ => {}
+    });
 }
 
 /// A client nobody kills.
