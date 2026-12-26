@@ -234,3 +234,162 @@ impl Table {
 
     pub fn counted(&self) -> Vec<Counted> {
         self.counted.read().unwrap().clone()
+    }
+
+    pub fn set_counted(&self, counted: Vec<Counted>) {
+        *self.counted.write().unwrap() = counted;
+    }
+
+    pub fn load_counted(&self, value: &[u8]) -> bool {
+        if value.len() != self.indexes.len() * 16 {
+            return false;
+        }
+        let counted = value.chunks_exact(16);
+        self.set_counted(
+            counted
+                .map(|c| Counted { rows: long(&c[..8]).unwrap(), keys: long(&c[8..]).unwrap() })
+                .collect(),
+        );
+        true
+    }
+
+    /// The commit that made the table, in this run of the server. A view from
+    /// before it does not have the table.
+    pub fn born(&self) -> u64 {
+        self.born.load(Ordering::Relaxed)
+    }
+
+    pub fn set_born(&self, number: u64) {
+        self.born.store(number, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_reads_as_it_was_written() {
+        let table = Table::new(vec![Index::new(7, 4), Index::new(300, 12), Index::new(9999, 8)], 5);
+        table.set_born(77);
+        let value = table.encode();
+        let again = Table::decode(&value).unwrap();
+        assert_eq!(again.indexes, table.indexes);
+        assert_eq!(again.born(), 0, "older than every view of this run of the server");
+        assert_eq!(again.indexes[1].prefix, [0xf0, 60]);
+        assert_eq!(again.indexes[2].key_len(), 5 + 8);
+        for bad in [&value[..0], &value[..1], &value[..value.len() - 1], &[1, 0], &[2, 1]] {
+            assert!(Table::decode(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_tally_is_written_when_it_has_moved() {
+        let table = Table::new(vec![Index::new(1, 4), Index::new(2, 4)], 0);
+        assert_eq!((table.next(), table.tally(0)), (1, None), "there is no value 0");
+        let (value, next) = table.tally(10).unwrap();
+        assert_eq!(table.rows(), 0, "the commit is not made yet");
+        table.tallied(10, next);
+        assert_eq!((table.rows(), table.tally(0)), (10, None));
+        assert_eq!(table.reserve(1, 1, 5, 127), 1);
+        let (value2, next2) = table.tally(0).unwrap();
+        // Between the write and its commit another takes one more: it is for
+        // the next commit to write.
+        assert_eq!(table.reserve(1, 1, 1, 127), 6);
+        table.tallied(0, next2);
+        assert!(table.tally(0).is_some());
+        for (value, rows, next) in [(value, 10, 1), (value2, 10, 6)] {
+            let again = Table::decode(&table.encode()).unwrap();
+            assert!(again.load_tally(&value));
+            assert_eq!((again.rows(), again.next(), again.tally(0)), (rows, next, None));
+            assert!(!again.load_tally(&value[1..]) && !again.load_tally(&[]));
+        }
+    }
+
+    #[test]
+    fn values_are_given_once_and_fit() {
+        let table = || Table::new(vec![Index::new(1, 4)], 1);
+        let t = table();
+        assert_eq!([t.reserve(5, 10, 2, 999), t.reserve(5, 10, 1, 999), t.next()], [5, 25, 35]);
+        // As the server: an offset above the increment is none.
+        let t = table();
+        assert_eq!([t.reserve(7, 5, 1, 999), t.next()], [5, 10]);
+        // The end of a column: the last value is given, and then no more.
+        let t = table();
+        t.raise(126, 1, 1, 127);
+        assert_eq!([t.reserve(1, 1, 1, 127), t.next()], [127, 128]);
+        assert_eq!([t.reserve(1, 1, 1, 127), t.next()], [128, 128]);
+        // One beyond it leaves the counter, as a negative one does, read as
+        // it is without its sign.
+        t.raise(200, 1, 1, 127);
+        t.raise(-3i64 as u64, 1, 1, 127);
+        assert_eq!(t.next(), 128);
+        // The end of all numbers.
+        let t = table();
+        t.raise(u64::MAX - 1, 1, 1, u64::MAX);
+        assert_eq!([t.reserve(1, 1, 3, u64::MAX), t.next()], [u64::MAX, u64::MAX]);
+        t.raise(u64::MAX, 3, 7, u64::MAX);
+        assert_eq!(t.next(), u64::MAX);
+        // Between what is given there is what was put.
+        let t = table();
+        t.raise(26, 5, 10, 999);
+        assert_eq!([t.next(), t.reserve(5, 10, 1, 999), t.next()], [35, 35, 45]);
+        t.raise(3, 5, 10, 999);
+        assert_eq!(t.next(), 45, "never lower");
+    }
+
+    #[test]
+    fn many_who_take_values_get_different_ones() {
+        let table = Table::new(vec![Index::new(1, 4)], 1);
+        let mut all: Vec<u64> = std::thread::scope(|s| {
+            let take = |who: u64| {
+                let table = &table;
+                move || {
+                    let mut got = Vec::new();
+                    for i in 0..2_000 {
+                        let n = 1 + (who + i) % 4;
+                        let first = table.reserve(2, 3, n, u64::MAX);
+                        got.extend((0..n).map(|k| first + k * 3));
+                        if i % 50 == 0 {
+                            table.raise(first + 100, 2, 3, u64::MAX);
+                        }
+                    }
+                    got
+                }
+            };
+            let threads: Vec<_> = (0..4).map(|who| s.spawn(take(who))).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let n = all.len();
+        assert!(all.iter().all(|v| v % 3 == 2));
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n, "given twice");
+    }
+
+    #[test]
+    fn counts_read_as_they_were_written() {
+        let table = Table::new(vec![Index::new(1, 4), Index::new(2, 4)], 1);
+        let counted = vec![Counted { rows: 9, keys: 9 }, Counted { rows: 9, keys: 2 }];
+        assert!(table.load_counted(&encode_counted(&counted)));
+        assert_eq!(table.counted(), counted);
+        assert!(!table.load_counted(&[0; 31]) && !table.load_counted(&[]));
+    }
+
+    #[test]
+    fn a_dictionary_key_says_its_number() {
+        for id in [0, 1, 300, u32::MAX] {
+            for key in [tally_key(id), counts_key(id), dropped_key(id)] {
+                assert_eq!(id_of(&key), Some(id));
+                assert_eq!(id_of(&key[..5]), None);
+            }
+        }
+        // What stands alone lies below every table and is not taken for one.
+        let alone = [VERSION, NEXT_ID, LAST];
+        assert!(alone.iter().all(|key| !key.starts_with(TABLES)));
+        assert!(table_key("a") > LAST.to_vec());
+        assert_eq!(table_key("d/t")[TABLES.len()..], *b"d/t");
+        assert_eq!((word(&7u32.to_le_bytes()), word(&[1; 3])), (Some(7), None));
+        assert_eq!((long(&7u64.to_le_bytes()), long(&[1; 9])), (Some(7), None));
+    }
+}

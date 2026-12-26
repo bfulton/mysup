@@ -16,6 +16,10 @@ crate-type = ["staticlib"]
 # measured bbe924f.
 supdb = { git = "https://github.com/bfulton/supdb", rev = "f8353ebc9e3c5e6365f33f548783af7f8a515efd" }
 
+# With the seams by which its own tests have a sync or a write fail.
+[dev-dependencies]
+supdb = { git = "https://github.com/bfulton/supdb", rev = "f8353ebc9e3c5e6365f33f548783af7f8a515efd", features = ["testing"] }
+
 # supdb's own release profile. Panics unwind, so that the boundary can
 # catch one and answer an error instead of taking the server down.
 [profile.release]

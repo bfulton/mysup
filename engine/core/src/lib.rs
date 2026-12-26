@@ -2,6 +2,28 @@
 //! header. `include/mysup_core.h` is the whole of what the plugin sees,
 //! and says what each call means.
 
+// The core that M3 is to use. Nothing reaches it yet.
+#[allow(dead_code)]
+mod buffer;
+#[allow(dead_code)]
+mod cursor;
+#[allow(dead_code)]
+mod dict;
+#[allow(dead_code)]
+mod key;
+#[allow(dead_code)]
+mod locks;
+#[allow(dead_code)]
+mod queue;
+#[allow(dead_code)]
+mod run;
+#[allow(dead_code)]
+mod store;
+#[cfg(test)]
+mod testing;
+#[allow(dead_code)]
+mod trans;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int};

@@ -105,7 +105,8 @@ impl Home {
     /// The whole store, as it is.
     pub fn dump(&self) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
         let mut all: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
-        let reader = self.store.reader().unwrap();
+        let mut handle = None;
+        let reader = self.store.handle(&mut handle).unwrap();
         reader
             .scan(&[], usize::MAX, |k, v| match all.last_mut() {
                 Some((key, values)) if key == k => values.push(v.to_vec()),

@@ -1,0 +1,348 @@
+use std::time::Instant;
+
+use super::*;
+use crate::locks::Mode;
+use crate::testing::*;
+use crate::trans::{Isolation, Stop, Trans, Want};
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn fill(home: &Home, table: &Arc<Table>, rows: std::ops::Range<u32>) {
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    for id in rows {
+        let row = Small { id, k: (id % 10) as u16, g: (id % 2) as u8, pay: id };
+        row.insert(&mut trans, table, LONG).unwrap();
+    }
+    trans.commit().unwrap();
+}
+
+fn purged(home: &Home) {
+    let began = Instant::now();
+    while home.store.purging() > 0 {
+        assert!(began.elapsed() < LONG, "still purging");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Keys of the store that belong to none of its tables, and are not the
+/// dictionary's own three.
+fn strays(home: &Home) -> Vec<Vec<u8>> {
+    let names = home.store.names();
+    let prefixes: Vec<&[u8]> =
+        names.tables.values().flat_map(|t| t.indexes.iter().map(|i| &i.prefix[..])).collect();
+    let known: Vec<Vec<u8>> = names
+        .tables
+        .iter()
+        .flat_map(|(name, t)| {
+            let id = t.primary().id;
+            [dict::table_key(name), dict::tally_key(id), dict::counts_key(id)]
+        })
+        .chain([dict::VERSION, dict::NEXT_ID, dict::LAST].map(|k| k.to_vec()))
+        .collect();
+    home.dump()
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !known.contains(key) && !prefixes.iter().any(|p| key.starts_with(p)))
+        .collect()
+}
+
+#[test]
+fn a_table_is_made_renamed_and_dropped() {
+    let mut home = Home::new("tables");
+    let t = home.small("db/t");
+    fill(&home, &t, 0..50);
+    assert_eq!(home.store.create("db/t", &WIDTHS, 1, false), Err(Refusal::Exists));
+    assert_eq!(home.store.rename("db/t", "db/t"), Err(Refusal::Exists));
+    assert_eq!(home.store.rename("db/u", "db/v"), Err(Refusal::Absent));
+    assert_eq!(home.store.drop_table("db/u"), Err(Refusal::Absent));
+    let u = home.small("db/u");
+    assert_eq!(home.store.rename("db/t", "db/u"), Err(Refusal::Exists));
+    home.store.rename("db/t", "db/v").unwrap();
+    assert!(home.store.table("db/t").is_none());
+    assert!(Arc::ptr_eq(&home.store.table("db/v").unwrap(), &t), "one table under a new name");
+    let ids: Vec<u32> = t.indexes.iter().chain(&u.indexes).map(|i| i.id).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    for crash in [true, false, true] {
+        home.again(crash);
+        assert!(home.store.table("db/t").is_none());
+        let v = home.store.table("db/v").unwrap();
+        assert_eq!(v.indexes, t.indexes);
+        assert_eq!(home.rows(&v).len(), 50);
+        assert_eq!(home.store.table("db/u").unwrap().indexes, u.indexes);
+    }
+    home.store.drop_table("db/v").unwrap();
+    assert_eq!(home.store.drop_table("db/v"), Err(Refusal::Absent));
+    purged(&home);
+    assert_eq!(strays(&home), Vec::<Vec<u8>>::new());
+    // The numbers of a dropped table's indexes are not used again.
+    home.again(true);
+    let w = home.small("db/w");
+    assert_eq!(w.primary().id, 7);
+}
+
+#[test]
+fn a_dropped_tables_keys_go_and_nobody_elses() {
+    let mut home = Home::new("purge");
+    let (stays, goes) = (home.small("stays"), home.small("goes"));
+    fill(&home, &stays, 0..3_000);
+    fill(&home, &goes, 0..20_000);
+    home.store.drop_table("goes").unwrap();
+    // The server dies, and the next one goes on where it was.
+    home.again(true);
+    let left = home.store.purging();
+    fill(&home, &home.store.table("stays").unwrap(), 3_000..3_500);
+    purged(&home);
+    assert!(left > 0, "nothing was left to purge after the restart, so this shows nothing");
+    assert_eq!(strays(&home), Vec::<Vec<u8>>::new());
+    let stays = home.store.table("stays").unwrap();
+    assert_eq!(home.rows(&stays).len(), 3_500);
+    home.again(false);
+    assert_eq!(home.store.purging(), 0, "and it is done for good");
+}
+
+#[test]
+fn a_table_replaced_is_another_and_empty() {
+    let home = Home::new("replace");
+    let old = home.small("t");
+    fill(&home, &old, 0..100);
+    let mut before = home.trans();
+    before.begin(Isolation::Repeatable, false, usize::MAX);
+    before.take_view().unwrap();
+    home.store.create("t", &WIDTHS, 1, true).unwrap();
+    let new = home.store.table("t").unwrap();
+    assert!(new.primary().id > old.primary().id);
+    assert_eq!((new.rows(), home.rows(&new).len()), (0, 0));
+    let mut out = [0; IMAGE];
+    // To a view from before, the table is not there yet: not even empty.
+    let got = before.get(9, &new, &key(&new, 1), &Want::PLAIN, &mut out);
+    assert_eq!(got, Err(Stop::NewTable));
+    before.commit().unwrap();
+    before.begin(Isolation::Repeatable, false, usize::MAX);
+    assert_eq!(before.get(9, &new, &key(&new, 1), &Want::PLAIN, &mut out), Ok(false));
+    before.commit().unwrap();
+    // What is written to the new one is not the old one's.
+    fill(&home, &new, 0..3);
+    purged(&home);
+    assert_eq!(strays(&home), Vec::<Vec<u8>>::new());
+    assert_eq!(home.rows(&new).len(), 3);
+}
+
+#[test]
+fn counts_and_values_come_back_whatever_way_the_store_ended() {
+    let mut home = Home::new("counts");
+    home.small("t");
+    let mut rows = 0;
+    for (i, crash) in [true, false, true, true, false].into_iter().enumerate() {
+        let t = home.store.table("t").unwrap();
+        assert_eq!(t.rows(), rows);
+        // Values above those used: one commit has them, whatever follows.
+        let i = i as u32;
+        let first = t.reserve(1, 1, 100, u64::MAX);
+        assert_eq!(first, u64::from(i) * 100 + 1);
+        fill(&home, &t, i * 100..i * 100 + 7);
+        rows += 7;
+        assert_eq!(t.rows(), rows);
+        home.again(crash);
+    }
+    // A value taken with no commit behind it is given again after a crash,
+    // and not after an orderly end.
+    for (crash, again) in [(false, false), (true, true)] {
+        let t = home.store.table("t").unwrap();
+        let value = t.reserve(1, 1, 1, u64::MAX);
+        home.again(crash);
+        let next = home.store.table("t").unwrap().next();
+        assert_eq!(next, if again { value } else { value + 1 });
+    }
+}
+
+#[test]
+fn an_index_is_counted_by_its_keys_and_its_rows() {
+    let mut home = Home::new("count");
+    let t = home.small("t");
+    fill(&home, &t, 0..9_000);
+    // Rows that left their runs, and runs that lost all of theirs.
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    let mut out = [0; IMAGE];
+    let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
+    for id in (0..9_000).filter(|id| id % 10 == 3 || id % 10 == 5) {
+        assert!(trans.get(1, &t, &key(&t, id), &want, &mut out).unwrap());
+        let row = Small::read(&out);
+        if id % 10 == 3 {
+            row.delete(&mut trans, &t).unwrap();
+        } else {
+            row.update(&Small { k: 700 + (id % 4) as u16, ..row }, &mut trans, &t, LONG).unwrap();
+        }
+    }
+    trans.commit().unwrap();
+    assert_eq!(home.store.count(&t, || true), Ok(false), "told to stop");
+    assert_eq!(t.counted(), [Counted::default(); 3]);
+    assert_eq!(home.store.count(&t, || false), Ok(true));
+    let expected = [(8_100, 8_100), (8_100, 10), (8_100, 2)];
+    let expected = expected.map(|(rows, keys)| Counted { rows, keys });
+    assert_eq!(t.counted(), expected);
+    for crash in [true, false] {
+        home.again(crash);
+        assert_eq!(home.store.table("t").unwrap().counted(), expected);
+    }
+}
+
+#[test]
+fn a_store_that_somebody_has_is_waited_for() {
+    let home = Home::new("locked");
+    fill(&home, &home.small("t"), 0..5);
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            home.store.close().unwrap();
+        });
+        let again = Store::open(&home.dir, options(), home.told.clone()).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(400));
+        assert_eq!(again.table("t").unwrap().rows(), 5);
+        again.close().unwrap();
+    });
+}
+
+#[test]
+fn what_is_no_store_of_ours_is_refused() {
+    let dir = std::env::temp_dir().join(format!("mysup-other-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let open = || Store::open(&dir, options(), Arc::new(Told::default())).err().unwrap();
+    let write = |key: &[u8], value: &[u8]| {
+        let mut db = Db::open(&dir, options()).unwrap();
+        db.put(key, value);
+        db.commit().unwrap();
+        db.close().unwrap();
+    };
+    Db::create(&dir, options()).unwrap().close().unwrap();
+    write(b"a", b"b");
+    assert!(open().contains("of something else"), "{}", open());
+    write(dict::VERSION, &99u32.to_le_bytes());
+    assert!(open().contains("format"), "{}", open());
+    write(dict::VERSION, &dict::FORMAT.to_le_bytes());
+    assert!(open().contains("no next index number"), "{}", open());
+    write(dict::NEXT_ID, &5u32.to_le_bytes());
+    assert!(open().contains("no commit number"), "{}", open());
+    write(dict::LAST, &5u64.to_le_bytes());
+    write(&dict::table_key("t"), &[9]);
+    assert!(open().contains("damaged: t"), "{}", open());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Whoever leads the queue does the others' jobs, and tells each what came of
+/// it: here a store that is gone.
+#[test]
+fn a_closed_store_says_so() {
+    let home = Home::new("closed");
+    let t = home.small("t");
+    fill(&home, &t, 0..5);
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    Small { id: 9, k: 0, g: 0, pay: 0 }.insert(&mut trans, &t, LONG).unwrap();
+    home.store.close().unwrap();
+    assert_eq!(trans.commit(), Err(Stop::Failed(CLOSED.to_string())));
+    assert_eq!((trans.locks(), home.store.locks.held()), (0, 0));
+    let refused = |r: Result<(), Refusal>| assert_eq!(r, Err(Refusal::Failed(CLOSED.to_string())));
+    refused(home.store.create("u", &WIDTHS, 1, false));
+    refused(home.store.rename("t", "u"));
+    refused(home.store.drop_table("t"));
+    assert!(home.store.table("t").is_some() && home.store.table("u").is_none());
+    assert_eq!(home.store.settle(), Err(CLOSED.to_string()));
+    assert_eq!(t.rows(), 5);
+}
+
+/// Read and lock a row as it is now, and let it go again.
+fn newest(trans: &mut Trans, table: &Table, id: u32) -> Option<Small> {
+    let mut out = [0; IMAGE];
+    trans.begin(Isolation::Committed, false, usize::MAX);
+    let want = Want { lock: Some(Mode::Shared), most: LONG, skip: false };
+    let there = trans.get(9, table, &key(table, id), &want, &mut out).unwrap();
+    trans.rollback();
+    there.then(|| Small::read(&out))
+}
+
+/// supdb writes no more after some failures until its store is opened again.
+/// Nobody here is to notice: not whoever commits, not whoever reads.
+#[test]
+fn a_store_goes_on_after_what_supdb_takes_for_its_end() {
+    type Fault = fn(&mut Db);
+    let faults: [(&str, u64, Fault); 4] = [
+        ("a write of the log", 0, |db| db.fail_next_wal_write(0)),
+        ("a write of the log, half way", 0, |db| db.fail_next_wal_write(40)),
+        ("a sync of the log", 1, |db| db.fail_next_wal_sync()),
+        ("a sync of a seal", 1, |db| db.fail_next_seal_sync()),
+    ];
+    for (what, opened, fault) in faults {
+        let mut home = Home::new("goes-on");
+        let table = home.small("t");
+        let row = |id: u32, pay: u32| Small { id, k: (id % 10) as u16, g: 0, pay };
+        fill(&home, &table, 0..100);
+        // A view, and a handle on the newest state, from before.
+        let mut view = home.trans();
+        view.begin(Isolation::Repeatable, false, usize::MAX);
+        view.take_view().unwrap();
+        let mut other = home.trans();
+        assert_eq!(newest(&mut other, &table, 7), Some(Small { id: 7, k: 7, g: 1, pay: 7 }));
+
+        fault(home.store.writer.lock().unwrap().db.as_mut().unwrap());
+        let mut trans = home.trans();
+        let mut number = home.store.committed();
+        let mut before = Small { id: 7, k: 7, g: 1, pay: 7 };
+        for i in 0..3_000 {
+            trans.begin(Isolation::Repeatable, false, usize::MAX);
+            let mut out = [0; IMAGE];
+            let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
+            assert!(trans.get(1, &table, &before.key(&table), &want, &mut out).unwrap());
+            assert_eq!(Small::read(&out), before, "{what}: change {i}");
+            let after = row(7, 1_000 + i);
+            before.update(&after, &mut trans, &table, LONG).unwrap();
+            trans.commit().unwrap();
+            number += 1;
+            assert_eq!(home.store.committed(), number, "{what}: change {i}");
+            before = after;
+            if i % 100 == 0 {
+                assert_eq!(newest(&mut other, &table, 7), Some(after), "{what}: change {i}");
+            }
+        }
+        assert_eq!(home.store.epoch.load(Ordering::Relaxed), opened, "{what}");
+        assert!(!home.told.0.lock().unwrap().is_empty(), "{what}: nothing failed");
+        // The view is of the time before any of that.
+        let mut out = [0; IMAGE];
+        assert!(view.get(1, &table, &key(&table, 7), &Want::PLAIN, &mut out).unwrap());
+        assert_eq!(Small::read(&out).pay, 7, "{what}");
+        view.commit().unwrap();
+        view.begin(Isolation::Repeatable, false, usize::MAX);
+        assert!(view.get(1, &table, &key(&table, 7), &Want::PLAIN, &mut out).unwrap());
+        assert_eq!(Small::read(&out), before, "{what}: a view taken now");
+        view.commit().unwrap();
+        for crash in [true, false] {
+            home.again(crash);
+            assert_eq!(home.store.committed(), number, "{what}");
+            let table = home.store.table("t").unwrap();
+            let rows = home.rows(&table);
+            assert_eq!((rows.len(), rows[&7]), (100, (before, number)), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_databases_tables_are_dropped_together() {
+    let mut home = Home::new("database");
+    for name in ["./a/t", "./a/u", "./ab/t", "./b/t"] {
+        let table = home.small(name);
+        fill(&home, &table, 0..10);
+    }
+    home.store.drop_all("./a/").unwrap();
+    home.store.drop_all("./a/").unwrap();
+    home.store.drop_all("./none/").unwrap();
+    for crash in [true, false] {
+        let mut names = home.store.all_tables();
+        names.sort();
+        assert_eq!(names, ["./ab/t", "./b/t"]);
+        purged(&home);
+        assert_eq!(strays(&home), Vec::<Vec<u8>>::new());
+        home.again(crash);
+    }
+}
