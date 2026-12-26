@@ -1,0 +1,924 @@
+//! A transaction: what it reads by, what it has locked, what it has changed.
+//!
+//! It has up to two reading handles. One holds its view, the state every plain
+//! read sees; the other reads the newest state, which is what a row is locked
+//! and changed in. What it has changed itself goes before either.
+//!
+//! One thread uses a transaction at a time. The one thing others may do to it
+//! is wake it from a wait, and that they do by its `Owner`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use supdb::Reader;
+
+use crate::buffer::{Change, Savepoint, NUMBER};
+use crate::dict::Table;
+use crate::key::Key;
+use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
+use crate::run::{says, weigh, Run};
+use crate::store::{text, Handle, Place, Store, Work};
+
+/// What a transaction's plain reads see.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Isolation {
+    /// The newest state, anew for each statement.
+    Committed,
+    /// One state for all of them, and no change of a row that is newer.
+    Repeatable,
+}
+
+/// Why a call did not do what it was asked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Stop {
+    /// Somebody else has the row, and the time to wait is up. The statement
+    /// fails; the transaction goes on.
+    Timeout,
+    /// A cycle of waits. The transaction is undone, all of it.
+    Deadlock,
+    /// The row was changed since the view was taken. The transaction is
+    /// undone, all of it.
+    Changed,
+    /// The session was told to stop while it waited.
+    Killed,
+    /// The transaction was undone before this call.
+    Undone,
+    /// The table is newer than the view.
+    NewTable,
+    /// The key has a row.
+    Duplicate,
+    /// The transaction holds as much as it may.
+    Full,
+    /// The store holds what it should not.
+    Damaged(String),
+    Failed(String),
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Stop {
+        Stop::Failed(why)
+    }
+}
+
+/// How a read is meant.
+#[derive(Clone, Copy)]
+pub struct Want {
+    /// Lock each row that is read, and read it as it is now.
+    pub lock: Option<Mode>,
+    /// How long to wait for one that somebody else has.
+    pub most: Duration,
+    /// Rather pass over it.
+    pub skip: bool,
+}
+
+impl Want {
+    pub const PLAIN: Want = Want { lock: None, most: Duration::ZERO, skip: false };
+}
+
+/// A row under a key that is locked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum There {
+    Nothing,
+    /// The transaction's own, not committed yet.
+    Own,
+    /// The store's, with the number of the commit that wrote it.
+    Stored(u64),
+}
+
+/// Rows on their way into a table that nobody else can open yet.
+struct Copying {
+    table: Arc<Table>,
+    /// Nobody can write to what the statement reads.
+    still: bool,
+    /// Rows since the last commit.
+    rows: usize,
+}
+
+pub struct Trans {
+    pub store: Arc<Store>,
+    client: Box<dyn Client>,
+    pub owner: Arc<Owner>,
+    place: Place,
+    pub work: Box<Work>,
+    now: Option<Handle>,
+    view: Option<Handle>,
+    /// While a view is held: the last commit known to be in it.
+    seen: Option<u64>,
+    /// Rows changed under READ COMMITTED since the view was taken and after
+    /// others had committed. What was changed is the newest state of the row,
+    /// and that may not be the one that the view has. The buffer says how an
+    /// index differs from the newest state, so for these rows it does not say
+    /// how it differs from the view.
+    rebased: Vec<Key>,
+    isolation: Isolation,
+    /// It has begun, and has not ended.
+    active: bool,
+    /// It was undone in the middle, and the server has not said so yet.
+    undone: bool,
+    locked: Vec<Key>,
+    /// Bytes of those keys that lie elsewhere.
+    locked_heap: usize,
+    /// For each cursor whose last read took a lock that nothing else has met
+    /// since: the cursor, and where in `locked` that is. The server may say
+    /// that it has no use for the row, and then the lock goes: not at once,
+    /// but after other cursors have read on.
+    loose: Vec<(u64, usize)>,
+    copying: Option<Copying>,
+    /// Runs that grew, to be looked at before the commit.
+    grown: Vec<(Key, usize)>,
+    dice: u32,
+    run: Run,
+    /// Bytes the changes and the locks may take.
+    most: usize,
+}
+
+/// What a lock takes, roughly: its key here, its key and its owner there.
+const LOCK: usize = 128;
+/// One change in so many is followed by a look at how the run has grown.
+const LOOKS: u32 = 8;
+/// Rows a copy puts between commits.
+const COPIED: usize = 10_000;
+/// For a lock that is no cursor's.
+const NOBODY: u64 = 0;
+
+/// The number behind a row's image.
+pub fn number_of(value: &[u8]) -> Option<u64> {
+    let (_, tail) = value.split_last_chunk::<NUMBER>()?;
+    let mut word = [0; 8];
+    word[..NUMBER].copy_from_slice(tail);
+    Some(u64::from_le_bytes(word))
+}
+
+pub const SHORT: &str = "a row is cut short";
+
+/// The number of the row under `key`, as `reader` sees it.
+fn number_at(reader: &Reader, key: &[u8]) -> Result<Option<u64>, Stop> {
+    let mut found = None;
+    reader.read_all(key, |v| found = Some(number_of(v))).map_err(text)?;
+    match found {
+        Some(None) => Err(Stop::Damaged(SHORT.to_string())),
+        Some(number) => Ok(number),
+        None => Ok(None),
+    }
+}
+
+/// The row under `key`, as `reader` sees it: its image to `out`, and its
+/// number answered.
+fn row_at(reader: &Reader, key: &[u8], out: &mut [u8]) -> Result<Option<u64>, Stop> {
+    let mut found = None;
+    let mut wrong = None;
+    reader
+        .read_all(key, |v| match number_of(v) {
+            Some(number) => {
+                let image = &v[..v.len() - NUMBER];
+                match give(image, out) {
+                    Ok(()) => found = Some(number),
+                    Err(stop) => wrong = Some(stop),
+                }
+            }
+            None => wrong = Some(Stop::Damaged(SHORT.to_string())),
+        })
+        .map_err(text)?;
+    match wrong {
+        Some(stop) => Err(stop),
+        None => Ok(found),
+    }
+}
+
+/// A row's image to where the caller wants it, which has just the room for it.
+pub fn give(image: &[u8], out: &mut [u8]) -> Result<(), Stop> {
+    if image.len() != out.len() {
+        let why = format!("a row is {} bytes long and not {}", image.len(), out.len());
+        return Err(Stop::Damaged(why));
+    }
+    out.copy_from_slice(image);
+    Ok(())
+}
+
+/// That a row's key, and its keys in the secondary indexes that `which` has
+/// bits for, `each` of every one, are of this table and as long as its keys
+/// are.
+fn checked(table: &Table, key: &[u8], which: u64, runs: &[u8], each: usize) -> Result<(), Stop> {
+    let primary = table.primary();
+    let mut good = key.len() == primary.key_len() && key.starts_with(&primary.prefix);
+    let mut runs = runs;
+    for (i, index) in table.indexes[1..].iter().enumerate() {
+        for _ in 0..if which >> i & 1 == 1 { each } else { 0 } {
+            good = good && runs.len() >= index.key_len() && runs.starts_with(&index.prefix);
+            if !good {
+                break;
+            }
+            runs = &runs[index.key_len()..];
+        }
+    }
+    if good && runs.is_empty() {
+        return Ok(());
+    }
+    Err(Stop::Failed("a row's keys are not of this table".to_string()))
+}
+
+impl Trans {
+    pub fn new(store: Arc<Store>, client: Box<dyn Client>) -> Trans {
+        static OWNERS: AtomicU64 = AtomicU64::new(1);
+        let id = OWNERS.fetch_add(1, Ordering::Relaxed);
+        Trans {
+            store,
+            client,
+            owner: Arc::new(Owner::new(id)),
+            place: Place::default(),
+            work: Box::default(),
+            now: None,
+            view: None,
+            seen: None,
+            rebased: Vec::new(),
+            isolation: Isolation::Repeatable,
+            active: false,
+            undone: false,
+            locked: Vec::new(),
+            locked_heap: 0,
+            loose: Vec::new(),
+            copying: None,
+            grown: Vec::new(),
+            dice: id as u32 | 1,
+            run: Run::default(),
+            most: usize::MAX,
+        }
+    }
+
+    // -- a transaction's life ---------------------------------------------
+
+    /// A statement begins, and with it a transaction if none is open. `alone`
+    /// says that the statement is all of it.
+    pub fn begin(&mut self, isolation: Isolation, alone: bool, most: usize) {
+        if !self.active {
+            self.active = true;
+            self.isolation = isolation;
+            self.work.buffer.begin(alone);
+        }
+        self.most = most;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Whether there is anything to commit.
+    pub fn has_changes(&self) -> bool {
+        !self.work.buffer.is_empty()
+    }
+
+    /// A statement has ended and stays, or is undone, and the transaction goes
+    /// on. Its locks stay either way.
+    pub fn end_statement(&mut self, undo: bool) {
+        self.loose.clear();
+        if undo {
+            self.work.buffer.undo_statement();
+        }
+        self.work.buffer.statement();
+        if self.isolation == Isolation::Committed {
+            self.end_view();
+        }
+    }
+
+    pub fn savepoint(&mut self) -> Savepoint {
+        self.work.buffer.savepoint()
+    }
+
+    pub fn back_to(&mut self, savepoint: Savepoint) {
+        if !self.undone {
+            self.work.buffer.back_to(savepoint);
+        }
+    }
+
+    pub fn forget(&mut self, savepoint: Savepoint) {
+        self.work.buffer.forget(savepoint);
+    }
+
+    /// End the transaction: everything it changed on the device and to be
+    /// seen, or, where that fails, nothing.
+    pub fn commit(&mut self) -> Result<(), Stop> {
+        // The view first: the store keeps for it what others replace, and a
+        // commit may take a while.
+        self.end_view();
+        let result = if self.undone { Err(Stop::Undone) } else { self.write_out() };
+        self.end();
+        result
+    }
+
+    pub fn rollback(&mut self) {
+        self.end();
+    }
+
+    // -- a copy into a new table ------------------------------------------
+
+    /// From here on rows put into `table`, which nobody else can open yet, take
+    /// no locks and are committed every so often: what all of them would take
+    /// in memory is without bound. `still` says that nobody can write to what
+    /// the statement reads. Then it reads on in a new view after each of those
+    /// commits, and the store need not keep for the old one all that is
+    /// written here.
+    pub fn begin_copy(&mut self, table: &Arc<Table>, still: bool) {
+        self.copying = Some(Copying { table: table.clone(), still, rows: 0 });
+    }
+
+    /// The table has all its rows, and they are to be on the device when this
+    /// answers. Where no copy was begun this is nothing: the server says it
+    /// after every INSERT ... SELECT.
+    pub fn end_copy(&mut self, table: &Arc<Table>) -> Result<(), Stop> {
+        if !self.copies_into(table) {
+            return Ok(());
+        }
+        self.alive()?;
+        self.commit_copied()?;
+        self.copying = None;
+        // A view from before has only some of the rows.
+        table.set_born(self.store.committed());
+        Ok(())
+    }
+
+    /// The copy has failed, and the server will drop the table. Whether one was
+    /// begun.
+    pub fn abort_copy(&mut self, table: &Arc<Table>) -> bool {
+        let began = self.copies_into(table);
+        if began {
+            self.copying = None;
+        }
+        began
+    }
+
+    fn copies_into(&self, table: &Arc<Table>) -> bool {
+        self.copying.as_ref().is_some_and(|c| Arc::ptr_eq(&c.table, table))
+    }
+
+    /// Commit the rows copied so far, unless the statement has changed another
+    /// table too, by a function it calls: that is not to be seen before the
+    /// statement has ended well.
+    fn commit_copied(&mut self) -> Result<(), Stop> {
+        let Some(copying) = &mut self.copying else {
+            return Ok(());
+        };
+        copying.rows = 0;
+        if !matches!(&self.work.tables[..], [one] if Arc::ptr_eq(one, &copying.table)) {
+            return Ok(());
+        }
+        if copying.still {
+            self.end_view();
+        }
+        self.write_out()
+    }
+
+    /// The changes to the store, and the buffer empty behind them.
+    fn write_out(&mut self) -> Result<(), Stop> {
+        if self.work.buffer.is_empty() {
+            self.work.clear();
+            self.grown.clear();
+            return Ok(());
+        }
+        self.look_at_grown();
+        let mut work = std::mem::take(&mut self.work);
+        self.client.wait_begins(For::Commit);
+        let answer = self.store.commit(&self.place, work);
+        self.client.wait_ends(For::Commit);
+        work = answer.work.unwrap_or_default();
+        work.clear();
+        self.work = work;
+        answer.number.map(|_| ()).map_err(Stop::Failed)
+    }
+
+    /// Let go of everything the transaction has. Its locks last: until then
+    /// nobody reads what it wrote as a row they may rely on.
+    fn end(&mut self) {
+        self.work.clear();
+        self.grown.clear();
+        self.end_view();
+        self.unlock_all();
+        self.copying = None;
+        self.active = false;
+        self.undone = false;
+    }
+
+    /// Undo everything, in the middle of a statement. Until the server says
+    /// that the transaction is over, every call of it is refused.
+    fn undo_all(&mut self) {
+        self.end();
+        self.active = true;
+        self.undone = true;
+    }
+
+    fn alive(&self) -> Result<(), Stop> {
+        if self.undone {
+            return Err(Stop::Undone);
+        }
+        Ok(())
+    }
+
+    // -- the two handles --------------------------------------------------
+
+    /// Take the view, if it is not taken yet.
+    pub fn take_view(&mut self) -> Result<(), Stop> {
+        if self.seen.is_some() {
+            return Ok(());
+        }
+        // The number first: the view has that commit, then, and at most a few
+        // more. The other way round it could lack one it is said to have.
+        let seen = self.store.committed();
+        self.store.handle(&mut self.view)?.snapshot();
+        self.seen = Some(seen);
+        Ok(())
+    }
+
+    fn end_view(&mut self) {
+        if self.seen.take().is_some() {
+            self.view.as_ref().unwrap().reader().release();
+        }
+        self.rebased.clear();
+    }
+
+    /// Whether a view, if there is one, is of a time when the table was there.
+    fn seen_by_view(&self, table: &Table) -> Result<(), Stop> {
+        match self.seen {
+            Some(seen) if table.born() > seen => Err(Stop::NewTable),
+            _ => Ok(()),
+        }
+    }
+
+    /// The handle that reads the newest state, for a row that is locked, or for
+    /// a page of which only the commits published before this must be in it.
+    fn newest(&mut self) -> Result<&Reader, Stop> {
+        Ok(self.store.handle(&mut self.now)?)
+    }
+
+    fn view(&self) -> &Reader {
+        self.view.as_ref().unwrap().reader()
+    }
+
+    /// A scan of `table` is about to read a page: whether by the view, and the
+    /// last commit that is known to be in what it will read. Rows that are to
+    /// be locked are found by the view too where there is one that changes
+    /// since are not to be missed in.
+    pub fn scans(&mut self, table: &Table, locking: bool) -> Result<(bool, u64), Stop> {
+        self.alive()?;
+        if !locking {
+            self.take_view()?;
+        }
+        self.seen_by_view(table)?;
+        if !locking || self.guards_view() {
+            return Ok((true, self.seen.unwrap()));
+        }
+        // The number first, as for a view.
+        let as_of = self.store.committed();
+        self.newest()?;
+        Ok((false, as_of))
+    }
+
+    /// The handle `scans` named.
+    pub fn reader(&self, by_view: bool) -> &Reader {
+        let handle = if by_view { &self.view } else { &self.now };
+        handle.as_ref().unwrap().reader()
+    }
+
+    /// Whether a row that changed since the view was taken is a conflict.
+    pub fn guards_view(&self) -> bool {
+        self.isolation == Isolation::Repeatable && self.seen.is_some()
+    }
+
+    // -- locks ------------------------------------------------------------
+
+    /// Lock a key for the cursor `by`, or for `NOBODY`. False where somebody else
+    /// has it and `want` is to pass over it then.
+    pub fn lock(&mut self, by: u64, key: &[u8], mode: Mode, want: &Want) -> Result<bool, Stop> {
+        // What the cursor's last read took is there to stay.
+        self.loose.retain(|l| l.0 != by);
+        let patience = Patience {
+            most: if want.skip { Duration::ZERO } else { want.most },
+            weight: (self.work.buffer.changed_rows() + self.locked.len()) as u64,
+            client: &*self.client,
+        };
+        match self.store.locks.take(&self.owner, key, mode, &patience) {
+            Ok(Taken::New) => {
+                let key = Key::new(key);
+                self.locked_heap += key.heap();
+                self.loose.push((by, self.locked.len()));
+                self.locked.push(key);
+                if self.held() > self.most {
+                    self.unlock(by);
+                    return Err(Stop::Full);
+                }
+                Ok(true)
+            }
+            Ok(_) => {
+                // Met again, whoever took it.
+                let locked = &self.locked;
+                self.loose.retain(|l| locked[l.1][..] != *key);
+                Ok(true)
+            }
+            Err(Refused::Timeout) if want.skip => Ok(false),
+            Err(Refused::Timeout) => Err(Stop::Timeout),
+            Err(Refused::Killed) => Err(Stop::Killed),
+            Err(Refused::Deadlock) => {
+                self.undo_all();
+                Err(Stop::Deadlock)
+            }
+        }
+    }
+
+    /// The row the cursor read last was not wanted after all: let its lock go,
+    /// if that read took it and nothing has met it since.
+    pub fn unlock(&mut self, by: u64) {
+        let Some(i) = self.loose.iter().position(|l| l.0 == by) else {
+            return;
+        };
+        let (_, at) = self.loose.swap_remove(i);
+        let key = self.locked.swap_remove(at);
+        let moved = self.locked.len();
+        if let Some(l) = self.loose.iter_mut().find(|l| l.1 == moved) {
+            l.1 = at;
+        }
+        self.locked_heap -= key.heap();
+        self.store.locks.release(&self.owner, &key);
+    }
+
+    fn unlock_all(&mut self) {
+        for key in &self.locked {
+            self.store.locks.release(&self.owner, key);
+        }
+        self.locked.clear();
+        self.loose.clear();
+        self.locked_heap = 0;
+        if self.locked.capacity() > 1 << 12 {
+            self.locked = Vec::new();
+        }
+    }
+
+    /// Whether the session was told to stop: for what takes long and does not
+    /// wait for anybody.
+    pub fn killed(&self) -> bool {
+        self.client.killed()
+    }
+
+    /// Locks held.
+    pub fn locks(&self) -> usize {
+        self.locked.len()
+    }
+
+    /// Bytes the transaction holds, roughly.
+    fn held(&self) -> usize {
+        self.work.buffer.size() + self.locked.len() * LOCK + self.locked_heap * 2
+    }
+
+    /// Whether a locked row, whose number is `newest` now, is the row that the
+    /// view has. If not the transaction is undone.
+    fn unchanged(&mut self, key: &[u8], newest: Option<u64>) -> Result<(), Stop> {
+        if !self.guards_view() {
+            return Ok(());
+        }
+        let seen = self.seen.unwrap();
+        // Whoever wrote the row last held its lock until their commit was
+        // published. So one that is not published yet is of other rows.
+        if newest.is_some_and(|n| n <= seen) || self.store.committed() == seen {
+            return Ok(());
+        }
+        if number_at(self.view(), key)? == newest {
+            return Ok(());
+        }
+        self.undo_all();
+        Err(Stop::Changed)
+    }
+
+    // -- rows -------------------------------------------------------------
+
+    /// The row under a primary key, for the cursor `by`: its image to `out`.
+    /// Whether there is one.
+    pub fn get(
+        &mut self,
+        by: u64,
+        table: &Table,
+        key: &[u8],
+        want: &Want,
+        out: &mut [u8],
+    ) -> Result<bool, Stop> {
+        self.alive()?;
+        if want.lock.is_none() {
+            // The first plain read takes the view, whatever it finds.
+            self.take_view()?;
+        }
+        self.seen_by_view(table)?;
+        let Some(mode) = want.lock else {
+            return match self.work.buffer.get(key) {
+                Some(change) => self.own(change, Some(out)).map(|there| there != There::Nothing),
+                None => Ok(row_at(self.view(), key, out)?.is_some()),
+            };
+        };
+        if !self.lock(by, key, mode, want)? {
+            return Ok(false);
+        }
+        let there = self.get_locked(key, Some(out))? != There::Nothing;
+        if !there && self.isolation == Isolation::Committed {
+            // Nothing is there to be kept as it is.
+            self.unlock(by);
+        }
+        Ok(there)
+    }
+
+    /// The row under a key that is locked, its image to `out` where that is
+    /// asked for.
+    pub fn get_locked(&mut self, key: &[u8], out: Option<&mut [u8]>) -> Result<There, Stop> {
+        if let Some(change) = self.work.buffer.get(key) {
+            return self.own(change, out);
+        }
+        let now = self.newest()?;
+        let newest = match out {
+            Some(out) => row_at(now, key, out)?,
+            None => number_at(now, key)?,
+        };
+        self.unchanged(key, newest)?;
+        Ok(newest.map_or(There::Nothing, There::Stored))
+    }
+
+    /// A row of a page that is locked now. The page had it with `number`, in
+    /// the state of `as_of` or later: false where that is not the row any more
+    /// and it has to be read again.
+    pub fn still(&mut self, key: &[u8], number: u64, as_of: u64) -> Result<bool, Stop> {
+        if self.store.committed() == as_of {
+            return Ok(true);
+        }
+        if !self.guards_view() {
+            return Ok(false);
+        }
+        // The page is of the view: any other number is a conflict.
+        let newest = number_at(self.newest()?, key)?;
+        if newest == Some(number) {
+            return Ok(true);
+        }
+        self.undo_all();
+        Err(Stop::Changed)
+    }
+
+    fn own(&self, change: Change, out: Option<&mut [u8]>) -> Result<There, Stop> {
+        if !matches!(change, Change::Row { .. }) {
+            return Ok(There::Nothing);
+        }
+        if let Some(out) = out {
+            give(self.work.buffer.image(change), out)?;
+        }
+        Ok(There::Own)
+    }
+
+    fn room_for(&self, more: usize) -> Result<(), Stop> {
+        if self.held() + more > self.most {
+            return Err(Stop::Full);
+        }
+        Ok(())
+    }
+
+    /// A new row. `runs` is its keys in the secondary indexes, one behind the
+    /// other. Where its primary key has a row, that one stays locked, as it was
+    /// found, and nothing is put.
+    pub fn insert(
+        &mut self,
+        table: &Arc<Table>,
+        key: &[u8],
+        image: &[u8],
+        runs: &[u8],
+        most: Duration,
+    ) -> Result<(), Stop> {
+        self.alive()?;
+        self.room_for(image.len())?;
+        checked(table, key, u64::MAX, runs, 1)?;
+        let copying = self.copies_into(table);
+        let there = if !copying {
+            self.lock_new(key, most)?;
+            self.get_locked(key, None)? != There::Nothing
+        } else if let Some(change) = self.work.buffer.get(key) {
+            matches!(change, Change::Row { .. })
+        } else {
+            number_at(self.newest()?, key)?.is_some()
+        };
+        if there {
+            return Err(Stop::Duplicate);
+        }
+        self.touch(table, key);
+        self.work.buffer.put_row(key, image, false);
+        let name = &key[table.primary().prefix.len()..];
+        let mut runs = runs;
+        for index in &table.indexes[1..] {
+            let (run, rest) = runs.split_at(index.key_len());
+            self.entry(run, name, true);
+            runs = rest;
+        }
+        if copying {
+            let copying = self.copying.as_mut().unwrap();
+            copying.rows += 1;
+            if copying.rows == COPIED {
+                self.commit_copied()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A row that this transaction has read under a lock, changed. `changed` has
+    /// bit i set where its key in secondary index i + 1 is another, and `runs`
+    /// has the old key and the new one of each of those. `new_key` where its
+    /// primary key changes, and then every bit is set: the row's name is in
+    /// every run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        table: &Arc<Table>,
+        key: &[u8],
+        new_key: Option<&[u8]>,
+        image: &[u8],
+        changed: u64,
+        runs: &[u8],
+        most: Duration,
+    ) -> Result<(), Stop> {
+        self.alive()?;
+        self.room_for(image.len())?;
+        checked(table, key, changed, runs, 2)?;
+        if let Some(new_key) = new_key {
+            checked(table, new_key, changed, runs, 2)?;
+            if changed.count_ones() as usize != table.indexes.len() - 1 {
+                return Err(Stop::Failed("a row moves, and its index entries do not".to_string()));
+            }
+        }
+        self.relied_on(key)?;
+        if let Some(new_key) = new_key {
+            self.lock_new(new_key, most)?;
+            if self.get_locked(new_key, None)? != There::Nothing {
+                return Err(Stop::Duplicate);
+            }
+        }
+        self.touch(table, key);
+        match new_key {
+            None => self.work.buffer.put_row(key, image, true),
+            Some(new_key) => {
+                self.touch(table, new_key);
+                self.work.buffer.delete_row(key);
+                self.work.buffer.put_row(new_key, image, false);
+            }
+        }
+        let skip = table.primary().prefix.len();
+        let mut runs = runs;
+        for (i, index) in table.indexes[1..].iter().enumerate() {
+            if changed >> i & 1 == 0 {
+                continue;
+            }
+            let (old, rest) = runs.split_at(index.key_len());
+            let (new, rest) = rest.split_at(index.key_len());
+            self.entry(old, &key[skip..], false);
+            self.entry(new, &new_key.unwrap_or(key)[skip..], true);
+            runs = rest;
+        }
+        Ok(())
+    }
+
+    /// A row that this transaction has read under a lock, deleted. `runs` as for
+    /// `insert`.
+    pub fn delete(&mut self, table: &Arc<Table>, key: &[u8], runs: &[u8]) -> Result<(), Stop> {
+        self.alive()?;
+        self.room_for(0)?;
+        checked(table, key, u64::MAX, runs, 1)?;
+        self.relied_on(key)?;
+        self.touch(table, key);
+        self.work.buffer.delete_row(key);
+        let name = &key[table.primary().prefix.len()..];
+        let mut runs = runs;
+        for index in &table.indexes[1..] {
+            let (run, rest) = runs.split_at(index.key_len());
+            self.entry(run, name, false);
+            runs = rest;
+        }
+        Ok(())
+    }
+
+    /// Lock a key for a row that is to go there. Whatever comes of it, the
+    /// lock stays.
+    fn lock_new(&mut self, key: &[u8], most: Duration) -> Result<(), Stop> {
+        let want = Want { lock: None, most, skip: false };
+        self.lock(NOBODY, key, Mode::Exclusive, &want).map(|_| ())
+    }
+
+    /// The row is locked, exclusively, since it was read. Changed without that
+    /// it could be another by now, and somebody's change be lost.
+    fn relied_on(&mut self, key: &[u8]) -> Result<(), Stop> {
+        let at_once = Want { lock: None, most: Duration::ZERO, skip: true };
+        let before = self.locked.len();
+        if self.lock(NOBODY, key, Mode::Exclusive, &at_once)? && self.locked.len() == before {
+            return Ok(());
+        }
+        self.unlock(NOBODY);
+        Err(Stop::Failed("a change of a row that was not locked".to_string()))
+    }
+
+    /// The row under `key` is about to change.
+    fn touch(&mut self, table: &Arc<Table>, key: &[u8]) {
+        if !self.work.tables.iter().any(|t| Arc::ptr_eq(t, table)) {
+            self.work.tables.push(table.clone());
+        }
+        let newer = self.seen.is_some_and(|seen| seen != self.store.committed());
+        if newer && self.isolation == Isolation::Committed {
+            self.rebased.push(Key::new(key));
+        }
+    }
+
+    fn entry(&mut self, run: &[u8], name: &[u8], has: bool) {
+        self.work.buffer.set_entry(run, name, has);
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 17;
+        self.dice ^= self.dice << 5;
+        if self.dice % LOOKS == 0 {
+            self.grown.push((Key::new(run), name.len()));
+        }
+    }
+
+    /// Ask for a fold of the runs that have grown enough. Read here, by the
+    /// transaction, so that whoever leads finds them in memory.
+    fn look_at_grown(&mut self) {
+        for (key, width) in std::mem::take(&mut self.grown) {
+            self.run.begin(width);
+            let run = &mut self.run;
+            let mut good = true;
+            let Some(now) = self.now.as_ref() else {
+                continue;
+            };
+            let read = now.reader().read_all(&key, |record| good &= run.push(record));
+            if read.is_ok() && good && run.wants_fold() {
+                self.work.folds.push((key, width));
+            }
+        }
+    }
+
+    // -- index entries ----------------------------------------------------
+
+    /// Whether the row `name` is in the run, in the newest state and with
+    /// this transaction's changes.
+    pub fn in_run(&mut self, run: &[u8], name: &[u8]) -> Result<bool, Stop> {
+        if let Some(own) = self.own_entry(run, name) {
+            return Ok(own);
+        }
+        let mut has = false;
+        let now = self.newest()?;
+        now.read_all(run, |record| has = says(record, name).unwrap_or(has)).map_err(text)?;
+        Ok(has)
+    }
+
+    /// The rows of the table with this prefix whose index entries the buffer
+    /// does not say in full where the view is read: see `rebased`. For each its
+    /// key, and its image where the transaction has a row there and has not
+    /// deleted it.
+    pub fn rebased(&self, prefix: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
+        let of = |key: &&Key| key.starts_with(prefix);
+        self.rebased
+            .iter()
+            .filter(of)
+            .filter_map(|key| {
+                // Without a change it was undone, and the view is right.
+                let change = self.work.buffer.get(key)?;
+                let there = matches!(change, Change::Row { .. });
+                Some((&key[..], there.then(|| self.work.buffer.image(change))))
+            })
+            .collect()
+    }
+
+    /// Whether this transaction put the row into the run, or took it out.
+    pub fn own_entry(&self, run: &[u8], name: &[u8]) -> Option<bool> {
+        if self.work.buffer.is_empty() {
+            return None;
+        }
+        match self.work.buffer.get(&Key::joined(run, name)) {
+            Some(Change::Entry { has, .. }) => Some(has),
+            _ => None,
+        }
+    }
+
+    /// Rows in a run, for an estimate: as the view has it where there is one,
+    /// and it takes none. Nothing is sorted: a row that enters a run was not in
+    /// it, and one that leaves it was.
+    pub fn count_run(&mut self, run: &[u8], width: usize) -> Result<u64, Stop> {
+        let reader = match self.seen {
+            Some(_) => self.view(),
+            None => self.newest()?,
+        };
+        let mut rows = 0;
+        reader.read_all(run, |record| rows += weigh(record, width)).map_err(text)?;
+        Ok(rows.max(0) as u64)
+    }
+
+    /// Rows of a table as this transaction would count them.
+    pub fn rows(&self, table: &Table) -> u64 {
+        (table.rows() + self.work.buffer.moved(table.primary().id)).max(0) as u64
+    }
+}
+
+impl Drop for Trans {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod crowd;

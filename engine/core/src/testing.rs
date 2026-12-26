@@ -1,0 +1,278 @@
+//! What the core's tests share: a host that remembers what it was told, a
+//! store in a directory of its own, and a table of small rows.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use supdb::{Options, SyncPolicy};
+
+use crate::buffer::NUMBER;
+use crate::cursor::{Cursor, Shape};
+use crate::dict::Table;
+use crate::locks::Client;
+use crate::run::Run;
+use crate::store::{Host, Level, Store};
+use crate::trans::{number_of, Stop, Trans};
+
+/// Numbers from a seed.
+pub struct Dice(u64);
+
+impl Dice {
+    pub fn new(seed: u64) -> Dice {
+        Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+    /// Below `n`.
+    pub fn roll(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+    /// Once in `n` times.
+    pub fn one_in(&mut self, n: u64) -> bool {
+        self.roll(n) == 0
+    }
+}
+
+/// How many times as long as usual the random tests run.
+pub fn longer() -> u64 {
+    std::env::var("MYSUP_TEST_LONGER").ok().and_then(|n| n.parse().ok()).unwrap_or(1)
+}
+
+#[derive(Default)]
+pub struct Told(pub Mutex<Vec<(Level, String)>>);
+
+impl Host for Told {
+    fn log(&self, level: Level, message: &str) {
+        self.0.lock().unwrap().push((level, message.to_string()));
+    }
+    fn die(&self, message: &str) {
+        panic!("the store would have the server die: {message}");
+    }
+}
+
+/// A client nobody kills.
+pub struct Calm;
+impl Client for Calm {}
+
+pub fn options() -> Options {
+    let mut o = Options::default();
+    o.sync = SyncPolicy::Always;
+    // Small, so that a short test sees seals, merges and partitions.
+    o.seal_bytes = 64 << 10;
+    o.partition_bytes = Some(256 << 10);
+    o
+}
+
+/// A store in a directory that goes with it.
+pub struct Home {
+    pub dir: PathBuf,
+    pub store: Arc<Store>,
+    pub told: Arc<Told>,
+}
+
+impl Home {
+    pub fn new(name: &str) -> Home {
+        let dir = std::env::temp_dir().join(format!("mysup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let told = Arc::new(Told::default());
+        let store = Store::open(&dir, options(), told.clone()).unwrap();
+        Home { dir, store, told }
+    }
+
+    /// Close the store, or let it die, and open it again.
+    pub fn again(&mut self, crash: bool) {
+        if crash {
+            self.store.crash();
+        } else {
+            self.store.close().unwrap();
+        }
+        self.store = Store::open(&self.dir, options(), self.told.clone()).unwrap();
+    }
+
+    /// A table of `Small` rows.
+    pub fn small(&self, name: &str) -> Arc<Table> {
+        self.store.create(name, &WIDTHS, 1, false).unwrap();
+        self.store.table(name).unwrap()
+    }
+
+    pub fn trans(&self) -> Trans {
+        Trans::new(self.store.clone(), Box::new(Calm))
+    }
+
+    /// The whole store, as it is.
+    pub fn dump(&self) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+        let mut all: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+        let reader = self.store.reader().unwrap();
+        reader
+            .scan(&[], usize::MAX, |k, v| match all.last_mut() {
+                Some((key, values)) if key == k => values.push(v.to_vec()),
+                _ => all.push((k.to_vec(), vec![v.to_vec()])),
+            })
+            .unwrap();
+        all
+    }
+
+    /// The rows of a table as the store has them, each with its number, once
+    /// every index has been found to hold the entries of those rows and no
+    /// others.
+    pub fn rows(&self, table: &Table) -> BTreeMap<u32, (Small, u64)> {
+        let mut rows = BTreeMap::new();
+        let mut entries: Vec<BTreeSet<(Vec<u8>, Vec<u8>)>> = vec![BTreeSet::new(); 3];
+        let mut run = Run::default();
+        for (key, values) in self.dump() {
+            let Some(i) = table.indexes.iter().position(|i| key.starts_with(&i.prefix)) else {
+                continue;
+            };
+            assert_eq!(key.len(), table.indexes[i].key_len());
+            if i == 0 {
+                assert_eq!(values.len(), 1, "one image under a row's key");
+                let number = number_of(&values[0]).unwrap();
+                let row = Small::read(&values[0][..values[0].len() - NUMBER]);
+                assert_eq!(key, row.key(table));
+                rows.insert(row.id, (row, number));
+                continue;
+            }
+            run.begin(4);
+            for value in &values {
+                assert!(run.push(value), "a record of a run");
+            }
+            for name in run.finish().chunks_exact(4) {
+                assert!(entries[i].insert((key.clone(), name.to_vec())), "twice in a run");
+            }
+        }
+        for (i, entries) in entries.iter().enumerate().skip(1) {
+            let expected: BTreeSet<_> = rows
+                .values()
+                .map(|(row, _)| (row.run(table, i), row.id.to_be_bytes().to_vec()))
+                .collect();
+            assert_eq!(*entries, expected, "index {i}");
+        }
+        rows
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The columns' widths in the primary key and the two indexes of a table of
+/// small rows.
+pub const WIDTHS: [u16; 3] = [4, 2, 1];
+pub const IMAGE: usize = 11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Small {
+    pub id: u32,
+    /// Index 1.
+    pub k: u16,
+    /// Index 2.
+    pub g: u8,
+    pub pay: u32,
+}
+
+impl Small {
+    pub fn image(&self) -> [u8; IMAGE] {
+        let mut to = [0; IMAGE];
+        to[..4].copy_from_slice(&self.id.to_be_bytes());
+        to[4..6].copy_from_slice(&self.k.to_be_bytes());
+        to[6] = self.g;
+        to[7..].copy_from_slice(&self.pay.to_be_bytes());
+        to
+    }
+
+    pub fn read(image: &[u8]) -> Small {
+        assert_eq!(image.len(), IMAGE);
+        Small {
+            id: u32::from_be_bytes(image[..4].try_into().unwrap()),
+            k: u16::from_be_bytes(image[4..6].try_into().unwrap()),
+            g: image[6],
+            pay: u32::from_be_bytes(image[7..].try_into().unwrap()),
+        }
+    }
+
+    pub fn key(&self, table: &Table) -> Vec<u8> {
+        key(table, self.id)
+    }
+
+    /// Its run in index `i`.
+    pub fn run(&self, table: &Table, i: usize) -> Vec<u8> {
+        let mut key = table.indexes[i].prefix.clone();
+        match i {
+            1 => key.extend_from_slice(&self.k.to_be_bytes()),
+            _ => key.push(self.g),
+        }
+        key
+    }
+
+    /// Its key in index `i`, the primary key's included.
+    pub fn at(&self, table: &Table, i: usize) -> Vec<u8> {
+        match i {
+            0 => self.key(table),
+            _ => self.run(table, i),
+        }
+    }
+
+    /// Its keys in both indexes, as a write takes them.
+    pub fn runs(&self, table: &Table) -> Vec<u8> {
+        [self.run(table, 1), self.run(table, 2)].concat()
+    }
+
+    pub fn insert(
+        &self,
+        trans: &mut Trans,
+        table: &Arc<Table>,
+        most: Duration,
+    ) -> Result<(), Stop> {
+        trans.insert(table, &self.key(table), &self.image(), &self.runs(table), most)
+    }
+
+    /// Change this row, as it was read, to `to`.
+    pub fn update(
+        &self,
+        to: &Small,
+        trans: &mut Trans,
+        table: &Arc<Table>,
+        most: Duration,
+    ) -> Result<(), Stop> {
+        let moves = self.id != to.id;
+        let (mut changed, mut runs) = (0, Vec::new());
+        for i in 1..=2 {
+            let (old, new) = (self.run(table, i), to.run(table, i));
+            if moves || old != new {
+                changed |= 1 << (i - 1);
+                runs.extend([old, new].concat());
+            }
+        }
+        let new_key = moves.then(|| to.key(table));
+        let new_key = new_key.as_deref();
+        trans.update(table, &self.key(table), new_key, &to.image(), changed, &runs, most)
+    }
+
+    pub fn delete(&self, trans: &mut Trans, table: &Arc<Table>) -> Result<(), Stop> {
+        trans.delete(table, &self.key(table), &self.runs(table))
+    }
+}
+
+/// How the core learns a small row's keys.
+struct Keys(Arc<Table>);
+
+impl Shape for Keys {
+    fn keys(&self, image: &[u8], key: &mut [u8], runs: &mut [u8]) {
+        let row = Small::read(image);
+        key.copy_from_slice(&row.key(&self.0));
+        runs.copy_from_slice(&row.runs(&self.0));
+    }
+}
+
+pub fn cursor(table: &Arc<Table>) -> Cursor {
+    Cursor::new(table.clone(), Box::new(Keys(table.clone())))
+}
+
+pub fn key(table: &Table, id: u32) -> Vec<u8> {
+    [&table.primary().prefix[..], &id.to_be_bytes()].concat()
+}
