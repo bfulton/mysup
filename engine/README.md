@@ -99,6 +99,7 @@ dpkg-deb -x libmariadb-dev_12.3.4+maria~ubu2404_amd64.deb /opt/servers/mariadb-1
 sh engine/build.sh /opt/servers/mariadb-12.3.4-dev      # ha_mysup.so in engine/build
 (cd engine/core && cargo test --release)                # the core alone
 python3 engine/test.py /opt/servers/mariadb-12.3.4      # the plugin in a server
+python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
 ```
 
@@ -126,6 +127,9 @@ in it:
   name on a server that runs already.
 - What the list above says is not there has to be refused with an error.
 - The server is killed under an open transaction and started again.
+
+`tests/killed.py` kills a server under load, 25 times in a minute, and looks
+after each start for everything its clients had been told.
 
 `tests/mtr.py` needs a server with its test suite, best a debug build, whose
 assertions check how an engine uses the server's interfaces. It runs MariaDB's
