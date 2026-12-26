@@ -98,10 +98,12 @@ mkdir -p /opt/servers/mariadb-12.3.4-dev
 dpkg-deb -x libmariadb-dev_12.3.4+maria~ubu2404_amd64.deb /opt/servers/mariadb-12.3.4-dev
 sh engine/build.sh /opt/servers/mariadb-12.3.4-dev      # ha_mysup.so in engine/build
 (cd engine/core && cargo test --release)                # the core alone
+(cd engine/core/power && cargo run --release)           # under power cuts and failing disks
 python3 engine/test.py /opt/servers/mariadb-12.3.4      # the plugin in a server
 python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statements
 python3 engine/tests/crowd.py /opt/servers/mariadb-12.3.4    # many sessions at once
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
+python3 engine/tests/full.py /opt/servers/mariadb-12.3.4     # its disk full
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
 ```
 
@@ -141,7 +143,15 @@ do the same without a server, and compare all that was read and locked with
 the states that the commits went through (`core/src/trans/history.rs`).
 
 `tests/killed.py` kills a server under load, 25 times in a minute, and looks
-after each start for everything its clients had been told.
+after each start for everything its clients had been told. A killed process loses
+nothing that it wrote: what only a sync keeps is `core/power`'s business. That runs
+the core over the file layer of supdb's own tests, which cuts the power or has
+calls fail at random moments of a workload, and compares what is then there with
+what was answered. A minute is some forty rounds; `cargo run --release -- 600`
+runs ten, and `-- fault 1009` one round alone.
+
+`tests/full.py` gives the store a small filesystem, fills it to the last byte three
+times and makes room again, under three writers.
 
 `tests/mtr.py` needs a server with its test suite, best a debug build, whose
 assertions check how an engine uses the server's interfaces. It runs MariaDB's

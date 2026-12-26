@@ -194,6 +194,8 @@ enum Files {
     /// supdb's ordered indexes, which it writes without a sync.
     Indexes,
     Others,
+    /// The two before this.
+    Data,
     All,
 }
 
@@ -208,6 +210,7 @@ impl Files {
             Files::Manifest => manifest,
             Files::Indexes => index,
             Files::Others => !log && !manifest && !index,
+            Files::Data => !log && !manifest,
             Files::All => true,
         }
     }
@@ -220,7 +223,13 @@ const NAMES: &[&str] = &["rename", "link"];
 const ANY: &[&str] = &["create", "open", "write", "truncate", "falloc", "sync"];
 
 impl Rule {
-    fn some(dice: &mut Dice, long: bool) -> Rule {
+    /// `aimed` at what an open again reads: files that a failed sync has cost
+    /// their pages, with readers at work in them.
+    fn some(dice: &mut Dice, long: bool, aimed: bool) -> Rule {
+        if aimed {
+            let (skip, most) = (dice.roll(4), if long { u64::MAX } else { 2 + dice.roll(8) });
+            return Rule { calls: SYNCS, files: Files::Data, errno: libc::EIO, skip, most };
+        }
         let calls = [OPENS, WRITES, SYNCS, NAMES, ANY][dice.roll(5) as usize];
         let kinds =
             [Files::Log, Files::Manifest, Files::Indexes, Files::Others, Files::All, Files::All];
@@ -280,7 +289,7 @@ fn fault(root: &Path, seed: u64) {
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(20 + dice.roll(120)));
             let long = dice.one_in(4).then(|| 200 + dice.roll(1_800));
-            let some = Rule::some(&mut dice, long.is_some());
+            let some = Rule::some(&mut dice, long.is_some(), seed % 8 == 1);
             said.push(format!("{:?} of {:?}: {}", some.calls, some.files, some.errno));
             *rule.lock().unwrap() = Some(some);
             let until = Instant::now() + Duration::from_millis(long.unwrap_or(400));

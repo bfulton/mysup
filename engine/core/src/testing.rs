@@ -174,13 +174,13 @@ pub fn entries_of(
             }
         }
     }
-    for i in 1..table.indexes.len() {
+    for (i, entries) in entries.iter().enumerate().take(table.indexes.len()).skip(1) {
         let expected: Vec<_> =
             rows.values().map(|(row, _)| (row.run(table, i), row.id.to_be_bytes())).collect();
         let expected: BTreeSet<_> = expected.iter().map(|(run, id)| (&run[..], *id)).collect();
-        if entries[i] != expected {
-            let more: Vec<_> = entries[i].difference(&expected).take(4).collect();
-            let less: Vec<_> = expected.difference(&entries[i]).take(4).collect();
+        if *entries != expected {
+            let more: Vec<_> = entries.difference(&expected).take(4).collect();
+            let less: Vec<_> = expected.difference(entries).take(4).collect();
             return Err(format!("index {i}: entries without a row {more:?}, missing {less:?}"));
         }
     }

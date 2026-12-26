@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Fill the disk under a server to its last byte, and make room again.
+
+    python3 engine/tests/full.py SERVER [PLUGIN]
+
+SERVER  a MariaDB server's packages unpacked, as for engine/test.py
+PLUGIN  where ha_mysup.so is, engine/build by default
+
+The store is given a filesystem of its own, 160 MB in a file, which wants
+root and a loop device. While that is full:
+
+- a write is refused and undone, or answered and there: also after the
+  server has been killed;
+- reads go on, and the server stays up.
+
+With room again, writes go on without a restart.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "bench"))
+sys.path.insert(0, HERE)
+from client import Session  # noqa: E402
+from mysupbench.server import Flavor, Instance  # noqa: E402
+
+WORK = "/var/tmp/mysup-bench/engine-full"
+DISK = WORK + "/disk"
+SIZE = 160 << 20
+ROWS = 40       # that a statement inserts, or changes
+
+
+def run(*command):
+    subprocess.run(command, check=True, capture_output=True)
+
+
+def fill():
+    """To the last byte."""
+    with open(DISK + "/ballast", "ab", buffering=0) as f:
+        for step in (1 << 20, 4096, 1):
+            try:
+                while True:
+                    f.write(b"b" * step)
+            except OSError:
+                pass
+
+
+class Writer(threading.Thread):
+    """Inserts and changes blocks of rows, and knows what each came to."""
+
+    def __init__(self, sock, who):
+        super().__init__(daemon=True)
+        self.s, self.who = Session(sock, "d", timeout=120), who
+        self.told, self.refused, self.wrong = {}, [], None
+        self.stop = False
+
+    def step(self, n):
+        block = self.who * 1000 + n % 40
+        if block in self.told:
+            sql = f"UPDATE t SET k = k + 1, p = REPEAT(SHA2(RAND(), 512), 3) " \
+                  f"WHERE block = {block}"
+        else:
+            sql = f"INSERT INTO t SELECT {block}, seq, 1, " \
+                  f"REPEAT(SHA2(RAND(), 512), 3) FROM seq_1_to_{ROWS}"
+        a = self.s.ask(sql)
+        if a.error:
+            self.refused.append(str(a.error))
+        else:
+            self.told[block] = self.told.get(block, 0) + 1
+
+    def run(self):
+        n = 0
+        try:
+            while not self.stop:
+                self.step(n)
+                n += 1
+        except Exception as e:  # noqa: BLE001: told to the main thread
+            self.wrong = f"writer {self.who}: {e!r}"
+
+
+def look(s, writers, when):
+    """Every block is what its writer was told last."""
+    want = {b: k for w in writers for b, k in w.told.items()}
+    for index in ("PRIMARY", "k"):
+        rows = s.sql("SELECT block, MIN(k), MAX(k), COUNT(*) FROM t "
+                     f"FORCE INDEX ({index}) WHERE k > 0 GROUP BY block")
+        if any(r[1] != r[2] or r[3] != str(ROWS) for r in rows):
+            sys.exit(f"{when}: a part of a statement: {rows}")
+        got = {int(r[0]): int(r[1]) for r in rows}
+        if got != want:
+            more = {b: k for b, k in got.items() if want.get(b) != k}
+            less = {b: k for b, k in want.items() if got.get(b) != k}
+            sys.exit(f"{when}, by {index}: there is {more}, told was {less}")
+    for table in ("t", "kept"):
+        rows = s.sql(f"CHECK TABLE {table} EXTENDED")
+        if rows[-1][-1] != "OK":
+            sys.exit(f"{when}: {rows}")
+    if s.sql("SELECT COUNT(*), SUM(v) FROM kept") != [["1000", "500500"]]:
+        sys.exit(f"{when}: rows that nobody wrote have changed")
+
+
+def main():
+    server = sys.argv[1]
+    plugin = os.path.abspath(sys.argv[2] if len(sys.argv) > 2
+                             else os.path.join(HERE, "..", "build"))
+    if os.path.ismount(DISK):
+        run("umount", DISK)
+    shutil.rmtree(WORK, ignore_errors=True)
+    os.makedirs(DISK)
+    with open(WORK + "/image", "wb") as f:
+        f.truncate(SIZE)
+    run("mkfs.ext4", "-q", "-m", "0", WORK + "/image")
+    run("mount", "-o", "loop", WORK + "/image", DISK)
+    inst = Instance(Flavor(server), WORK + "/server", "full")
+    inst.write_cnf([
+        ("skip-networking", None), ("plugin_dir", plugin),
+        ("plugin-load-add", "ha_mysup.so"), ("plugin_maturity", "experimental"),
+        ("innodb_buffer_pool_size", "16M"),
+    ])
+    inst.init()
+    os.mkdir(DISK + "/store")
+    os.symlink(DISK + "/store", inst.datadir + "/#mysup")
+    try:
+        inst.start()
+        s = Session(inst.sock, timeout=120)
+        s.sql("CREATE DATABASE d")
+        s.sql("USE d")
+        s.sql("CREATE TABLE kept (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=MYSUP")
+        s.sql("INSERT INTO kept SELECT seq, seq FROM seq_1_to_1000")
+        s.sql("CREATE TABLE t (block INT, n INT, k INT NOT NULL, p VARCHAR(400), "
+              "PRIMARY KEY (block, n), KEY (k)) ENGINE=MYSUP")
+        writers = [Writer(inst.sock, who) for who in range(3)]
+        for w in writers:
+            w.start()
+        for turn in range(3):
+            time.sleep(1)
+            fill()
+            until, was = time.monotonic() + 12, [len(w.refused) for w in writers]
+            while time.monotonic() < until:
+                fill()
+                s.sql("SELECT COUNT(*) FROM t WHERE block < 2000")
+                time.sleep(0.2)
+            if any(len(w.refused) == n for w, n in zip(writers, was)):
+                sys.exit("the disk is full, and nobody was refused")
+            os.remove(DISK + "/ballast")
+            until, was = time.monotonic() + 30, [sum(w.told.values()) for w in writers]
+            while any(sum(w.told.values()) == n for w, n in zip(writers, was)):
+                if time.monotonic() > until or any(w.wrong for w in writers):
+                    sys.exit("there is room, and a writer does not go on: "
+                             f"{[w.wrong or w.refused[-1] for w in writers]}")
+                time.sleep(0.05)
+        for w in writers:
+            w.stop = True
+        for w in writers:
+            w.join(60)
+            if w.wrong or w.is_alive():
+                sys.exit(w.wrong or "a writer waits for ever")
+        look(s, writers, "in the server that saw it")
+        inst.kill()
+        inst.start()
+        look(Session(inst.sock, "d", timeout=120), writers, "after a kill")
+        reasons = {r for w in writers for r in w.refused}
+        print(f"{sum(sum(w.told.values()) for w in writers)} statements answered, "
+              f"{sum(len(w.refused) for w in writers)} refused, the disk full "
+              "three times: nothing is lost")
+        for r in sorted(reasons)[:6]:
+            print("  ", r)
+    finally:
+        inst.stop() if sys.exc_info()[0] is None else inst.kill()
+        inst.cgroup.destroy()
+        run("umount", DISK)
+
+
+if __name__ == "__main__":
+    main()
