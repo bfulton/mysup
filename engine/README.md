@@ -151,7 +151,8 @@ what was answered. A minute is some forty rounds; `cargo run --release -- 600`
 runs ten, and `-- fault 1009` one round alone.
 
 `tests/full.py` gives the store a small filesystem, fills it to the last byte three
-times and makes room again, under three writers.
+times and makes room again, under three writers and two sessions that copy, rename
+and drop tables.
 
 `tests/mtr.py` needs a server with its test suite, best a debug build, whose
 assertions check how an engine uses the server's interfaces. It runs MariaDB's

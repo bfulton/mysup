@@ -11,7 +11,9 @@ root and a loop device. While that is full:
 
 - a write is refused and undone, or answered and there: also after the
   server has been killed;
-- reads go on, and the server stays up.
+- reads go on, and the server stays up;
+- a table is renamed and dropped all the same, and one whose ALTER is
+  refused is there as it was, with nothing left of the ALTER.
 
 With room again, writes go on without a restart.
 """
@@ -83,6 +85,38 @@ class Writer(threading.Thread):
             self.wrong = f"writer {self.who}: {e!r}"
 
 
+class Changer(threading.Thread):
+    """Copies, renames and drops tables."""
+
+    def __init__(self, sock, who):
+        super().__init__(daemon=True)
+        self.s, self.who = Session(sock, "d", timeout=120), who
+        self.stop, self.wrong = False, None
+        self.done, self.refused = 0, []
+
+    def turn(self, n):
+        a, b, c = (f"{x}{self.who}" for x in "abc")
+        if self.s.ask(f"CREATE TABLE {c} LIKE {a}").error is None:
+            self.s.sql(f"DROP TABLE {c}")
+        refused = self.s.ask(f"ALTER TABLE {a} FORCE, ALGORITHM=COPY").error
+        if refused:
+            self.refused.append(str(refused))
+        self.s.sql(f"RENAME TABLE {a} TO {b}")
+        self.s.sql(f"RENAME TABLE {b} TO {a}")
+        got = self.s.sql(f"SELECT COUNT(*), SUM(v) FROM {a}")
+        if got != [["500", "125250"]]:
+            self.wrong = f"{a} has {got}"
+            self.stop = True
+        self.done += 1
+
+    def run(self):
+        try:
+            while not self.stop:
+                self.turn(self.done)
+        except Exception as e:  # noqa: BLE001: told to the main thread
+            self.wrong = f"changer {self.who}: {e!r}"
+
+
 def look(s, writers, when):
     """Every block is what its writer was told last."""
     want = {b: k for w in writers for b, k in w.told.items()}
@@ -134,19 +168,26 @@ def main():
         s.sql("INSERT INTO kept SELECT seq, seq FROM seq_1_to_1000")
         s.sql("CREATE TABLE t (block INT, n INT, k INT NOT NULL, p VARCHAR(400), "
               "PRIMARY KEY (block, n), KEY (k)) ENGINE=MYSUP")
+        for a in ("a0", "a1"):
+            s.sql(f"CREATE TABLE {a} (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=MYSUP")
+            s.sql(f"INSERT INTO {a} SELECT seq, seq FROM seq_1_to_500")
         writers = [Writer(inst.sock, who) for who in range(3)]
-        for w in writers:
+        changers = [Changer(inst.sock, who) for who in range(2)]
+        for w in writers + changers:
             w.start()
         for turn in range(3):
             time.sleep(1)
             fill()
             until, was = time.monotonic() + 12, [len(w.refused) for w in writers]
+            changed = [c.done for c in changers]
             while time.monotonic() < until:
                 fill()
                 s.sql("SELECT COUNT(*) FROM t WHERE block < 2000")
                 time.sleep(0.2)
             if any(len(w.refused) == n for w, n in zip(writers, was)):
                 sys.exit("the disk is full, and nobody was refused")
+            if any(c.wrong or c.done == n for c, n in zip(changers, changed)):
+                sys.exit(f"the disk is full, and {[c.wrong or c.done for c in changers]}")
             os.remove(DISK + "/ballast")
             until, was = time.monotonic() + 30, [sum(w.told.values()) for w in writers]
             while any(sum(w.told.values()) == n for w, n in zip(writers, was)):
@@ -154,20 +195,30 @@ def main():
                     sys.exit("there is room, and a writer does not go on: "
                              f"{[w.wrong or w.refused[-1] for w in writers]}")
                 time.sleep(0.05)
-        for w in writers:
+        for w in writers + changers:
             w.stop = True
-        for w in writers:
+        for w in writers + changers:
             w.join(60)
             if w.wrong or w.is_alive():
                 sys.exit(w.wrong or "a writer waits for ever")
         look(s, writers, "in the server that saw it")
         inst.kill()
         inst.start()
-        look(Session(inst.sock, "d", timeout=120), writers, "after a kill")
+        s = Session(inst.sock, "d", timeout=120)
+        look(s, writers, "after a kill")
+        if s.sql("SHOW TABLES") != [["a0"], ["a1"], ["kept"], ["t"]]:
+            sys.exit(f"there are {s.sql('SHOW TABLES')}")
+        with open(inst.errlog, errors="replace") as f:
+            left = [line for line in f if "there is a table" in line]
+        if left:
+            sys.exit("left of a table: " + "".join(left))
         reasons = {r for w in writers for r in w.refused}
         print(f"{sum(sum(w.told.values()) for w in writers)} statements answered, "
               f"{sum(len(w.refused) for w in writers)} refused, the disk full "
               "three times: nothing is lost")
+        print(f"{sum(c.done for c in changers)} turns of a copy, two renames and a drop, "
+              f"{sum(len(c.refused) for c in changers)} copies refused")
+        reasons |= {r for c in changers for r in c.refused}
         for r in sorted(reasons)[:6]:
             print("  ", r)
     finally:

@@ -22,6 +22,7 @@ mod dict;
 mod key;
 mod locks;
 mod queue;
+mod reserve;
 mod run;
 mod store;
 #[cfg(test)]

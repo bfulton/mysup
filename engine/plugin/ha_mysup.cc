@@ -19,6 +19,8 @@
 #include <mysql/plugin.h>
 #include <mysql/service_thd_wait.h>
 #include <mysqld_error.h>
+#include <string>
+#include <vector>
 #include "sql_class.h"
 #include "sql_show.h"
 #include "set_var.h"
@@ -1431,16 +1433,30 @@ int show_stats(THD *, struct st_mysql_show_var *var, void *,
 }
 
 /* After the server has repaired its DDL: a table that is here and that the server
-   has no definition of cannot be used, and its name cannot either. */
+   has no definition of cannot be used, and its name cannot either. The copy that
+   an ALTER was making is of a table that is still there, under its own name or
+   as #sql-backup. */
 int ddl_recovery_done(handlerton *)
 {
-  mysup_tables(store, [](void *, const char *name, size_t length) {
-    char frm[FN_REFLEN + 8];
-    my_snprintf(frm, sizeof frm, "%.*s.frm", (int) length, name);
-    if (my_access(frm, F_OK))
-      sql_print_warning("MySup: there is a table %.*s and no %s: DROP TABLE "
-                        "removes it", (int) length, name, frm);
-  }, nullptr);
+  std::vector<std::string> lost;
+  mysup_tables(store, [](void *to, const char *name, size_t length) {
+    static_cast<std::vector<std::string> *>(to)->emplace_back(name, length);
+  }, &lost);
+  for (const std::string &name : lost)
+  {
+    const size_t slash= name.rfind('/');
+    const char *own= name.c_str() + (slash == name.npos ? 0 : slash + 1);
+    if (!my_access((name + ".frm").c_str(), F_OK))
+      continue;
+    if (!strncmp(own, "#sql-alter-", 11) &&
+        mysup_table_drop(store, name.data(), name.size()) == MYSUP_OK)
+      sql_print_information("MySup: dropped %s, which an ALTER TABLE had left",
+                            name.c_str());
+    else
+      sql_print_warning("MySup: there is a table %s and no %s.frm: DROP TABLE "
+                        "`%s%s` in its database removes it", name.c_str(),
+                        name.c_str(), *own == '#' ? "#mysql50#" : "", own);
+  }
   return 0;
 }
 

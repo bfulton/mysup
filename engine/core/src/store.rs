@@ -31,6 +31,7 @@ use crate::dict::{self, Counted, Index, Table};
 use crate::key::{past, Key};
 use crate::locks::Locks;
 use crate::queue::{Queue, Seat};
+use crate::reserve::Reserve;
 use crate::run::Run;
 
 /// What went wrong, in words.
@@ -95,6 +96,9 @@ enum Write {
 enum Job {
     Commit(Box<Work>),
     Write(Vec<Write>),
+    /// The same of what must not fail for want of room. By itself, so that no
+    /// other job takes the room it is given.
+    Must(Vec<Write>),
     /// Everything sealed and merged.
     Settle,
     Close,
@@ -118,6 +122,7 @@ struct Writer {
     record: Vec<u8>,
     /// When a failure was logged last.
     said: Option<Instant>,
+    reserve: Reserve,
 }
 
 /// A reader of the store, which the store takes back when it fails and is
@@ -412,6 +417,7 @@ impl Store {
                 run: Run::default(),
                 record: Vec::new(),
                 said: None,
+                reserve: Reserve::open(dir),
             }),
             queue: Queue::default(),
             committed: AtomicU64::new(last),
@@ -524,6 +530,10 @@ impl Store {
         self.call(Job::Write(writes)).number
     }
 
+    fn must_write(&self, writes: Vec<Write>) -> Res<u64> {
+        self.call(Job::Must(writes)).number
+    }
+
     /// Bring the store to rest. Commits wait until it is there.
     pub fn settle(&self) -> Res<()> {
         self.call(Job::Settle).number.map(|_| ())
@@ -534,7 +544,7 @@ impl Store {
             Job::Commit(work) => work.buffer.size(),
             Job::Write(writes) => writes.len() * 64,
             // Not in one group with commits, which would wait for it.
-            Job::Settle | Job::Close => usize::MAX,
+            Job::Must(_) | Job::Settle | Job::Close => usize::MAX,
         };
         self.queue.run(place, job, size, |jobs| {
             // Those who queue behind would wait for ever for a leader that
@@ -555,7 +565,7 @@ impl Store {
         let mut done = Ok(number);
         if writer.db.is_none() {
             done = Err(CLOSED.to_string());
-        } else if matches!(jobs[0], Job::Commit(_) | Job::Write(_)) {
+        } else if matches!(jobs[0], Job::Commit(_) | Job::Write(_) | Job::Must(_)) {
             match self.write_group(writer, &mut jobs, number) {
                 Ok(tallies) => {
                     race!();
@@ -572,6 +582,9 @@ impl Store {
             }
         } else if let Err(why) = self.rest(writer, &jobs[0]) {
             done = Err(why);
+        }
+        if matches!(jobs[0], Job::Write(_) | Job::Must(_)) {
+            writer.reserve.fill();
         }
         jobs.into_iter()
             .map(|job| Answer {
@@ -598,7 +611,7 @@ impl Store {
             for job in jobs.iter_mut() {
                 match job {
                     Job::Commit(work) => work.buffer.stage(number, db),
-                    Job::Write(writes) => stage(db, writes),
+                    Job::Write(writes) | Job::Must(writes) => stage(db, writes),
                     Job::Settle | Job::Close => {}
                 }
             }
@@ -622,11 +635,12 @@ impl Store {
             };
             tries += 1;
             self.say(writer, &format!("a commit failed, try {tries} of {TRIES}: {e}"));
+            let given = matches!(jobs[0], Job::Must(_)) && writer.reserve.give(&e);
             // Of any other kind it is known: nothing of the group is there.
             if e.kind() == ErrorKind::Kept && self.reopen(writer)? == number {
                 return Ok(tallies);
             }
-            if tries == TRIES {
+            if tries >= TRIES && !given {
                 return Err(format!("the commit failed: {e}"));
             }
         }
@@ -641,10 +655,15 @@ impl Store {
         readers.take_back();
         self.reopened.fetch_add(1, Ordering::Relaxed);
         drop(writer.db.take());
-        let opened =
-            patiently(|| Db::open(&self.dir, self.options.clone())).map_err(text).and_then(|db| {
-                Ok((last_of(&db)?.ok_or("no commit number")?, db.reader().map_err(text)?, db))
-            });
+        let open = || {
+            Db::open(&self.dir, self.options.clone()).inspect_err(|e| {
+                writer.reserve.give(e);
+            })
+        };
+        let opened = patiently(open).map_err(text).and_then(|db| {
+            Ok((last_of(&db)?.ok_or("no commit number")?, db.reader().map_err(text)?, db))
+        });
+        writer.reserve.fill();
         match opened {
             Ok((last, reader, db)) => {
                 readers.template = Some(reader);
@@ -743,7 +762,7 @@ impl Store {
         let table = self.table(name).ok_or(Refusal::Absent)?;
         let mut writes = vec![Write::Delete(dict::table_key(name))];
         drop_writes(&table, &mut writes);
-        self.write(writes)?;
+        self.must_write(writes)?;
         self.names().tables.remove(name);
         self.purge.add(&table);
         Ok(())
@@ -762,7 +781,7 @@ impl Store {
             writes.push(Write::Delete(dict::table_key(name)));
             drop_writes(table, &mut writes);
         }
-        self.write(writes)?;
+        self.must_write(writes)?;
         self.names().tables.retain(|name, _| !gone.contains_key(name));
         for table in gone.values() {
             self.purge.add(table);
@@ -781,7 +800,7 @@ impl Store {
         if self.table(to).is_some() {
             return Err(Refusal::Exists);
         }
-        self.write(vec![
+        self.must_write(vec![
             Write::Delete(dict::table_key(from)),
             Write::Put(dict::table_key(to), table.encode()),
         ])?;

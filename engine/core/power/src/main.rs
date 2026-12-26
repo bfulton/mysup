@@ -59,6 +59,8 @@ mod key;
 mod locks;
 #[path = "../../src/queue.rs"]
 mod queue;
+#[path = "../../src/reserve.rs"]
+mod reserve;
 #[path = "../../src/run.rs"]
 mod run;
 #[path = "../../src/store.rs"]
