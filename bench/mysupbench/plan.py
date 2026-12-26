@@ -93,6 +93,22 @@ MYROCKS_CF = (
 # but give it no memory to speak of.
 INNODB_IDLE = [("innodb_buffer_pool_size", 32 * MIB)]
 
+
+def mysup_settings(build):
+    """MySup from a build of the engine, given the memory InnoDB gets for its
+    cache. For MySup it is the memory for what is written and not yet in the
+    files, and what supdb reckons that the kernel has for the files' pages,
+    which only the condition's limit holds it to."""
+    return INNODB_IDLE + [
+        # In place of the server's own plugin directory: the last setting of a
+        # name wins.
+        ("plugin_dir", build),
+        ("plugin_maturity", "experimental"),
+        ("plugin-load-add", "ha_mysup.so"),
+        ("mysup_memory_budget", "{cache}"),
+    ]
+
+
 ARMS = {
     "innodb": {
         "engine": "innodb",
@@ -156,13 +172,7 @@ ARMS = {
     "mysup": {
         "engine": "mysup",
         "title": "MySup",
-        "settings": INNODB_IDLE + [
-            # In place of the server's own plugin directory: the last
-            # setting of a name wins.
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
-        ],
+        "settings": mysup_settings("{mysup}"),
         # supdb builds its compact form when it sees memory pressure. A
         # load has none, so under a limit the load ends with the table
         # read under that limit until its files stop changing.
@@ -178,10 +188,7 @@ ARMS = {
     "mysup-prefetch": {
         "engine": "mysup",
         "title": "MySup, a range's bytes asked for ahead",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
+        "settings": mysup_settings("{mysup}") + [
             ("mysup_read_advice", "prefetch"),
         ],
         "rested_table_of": "mysup",
@@ -189,10 +196,7 @@ ARMS = {
     "mysup-off": {
         "engine": "mysup",
         "title": "MySup, the raw form alone",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
+        "settings": mysup_settings("{mysup}") + [
             ("mysup_zpages", "off"),
         ],
         "rested_table_of": "mysup",
@@ -200,10 +204,7 @@ ARMS = {
     "mysup-always": {
         "engine": "mysup",
         "title": "MySup, the compact form always read",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
+        "settings": mysup_settings("{mysup}") + [
             ("mysup_zpages", "always"),
         ],
         "rested_table_of": "mysup",
@@ -212,10 +213,7 @@ ARMS = {
         "engine": "mysup",
         "title": "MySup, the compact form always read and a range asked "
                  "for ahead",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
+        "settings": mysup_settings("{mysup}") + [
             ("mysup_zpages", "always"),
             ("mysup_read_advice", "prefetch"),
         ],
@@ -230,10 +228,7 @@ ARMS = {
     "mysup-scanahead": {
         "engine": "mysup",
         "title": "MySup, a range through the compact form asked for ahead",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
+        "settings": mysup_settings("{mysup}") + [
             ("mysup_scan_prefetch", "on"),
         ],
         "rested_table_of": "mysup",
@@ -242,10 +237,7 @@ ARMS = {
         "engine": "mysup",
         "title": "MySup, the compact form always read and a range through "
                  "it asked for ahead",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
+        "settings": mysup_settings("{mysup}") + [
             ("mysup_zpages", "always"),
             ("mysup_scan_prefetch", "on"),
         ],
@@ -258,21 +250,13 @@ ARMS = {
     "mysup-main": {
         "engine": "mysup",
         "title": "MySup on supdb's main",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup-main}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
-        ],
+        "settings": mysup_settings("{mysup-main}"),
         "rested_table_of": "mysup",
     },
     "mysup-review": {
         "engine": "mysup",
         "title": "MySup on supdb's review commit",
-        "settings": INNODB_IDLE + [
-            ("plugin_dir", "{mysup-review}"),
-            ("plugin_maturity", "experimental"),
-            ("plugin-load-add", "ha_mysup.so"),
-        ],
+        "settings": mysup_settings("{mysup-review}"),
         "rested_table_of": "mysup",
     },
     # No lookup, no row: what a query costs before any engine.

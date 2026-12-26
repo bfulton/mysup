@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use supdb::{Db, ErrorKind, Options, Reader};
+use supdb::{Db, ErrorKind, Options, Reader, SyncPolicy, Upkeep};
 
 use crate::buffer::{Batch, Buffer};
 use crate::dict::{self, Counted, Index, Table};
@@ -69,6 +69,12 @@ const SAY_EVERY: Duration = Duration::from_secs(1);
 /// Keys of a dropped index deleted in one commit: beside others, and alone.
 const PURGE_BESIDE: usize = 32;
 const PURGE_ALONE: usize = 1024;
+/// How many of them are worth having supdb write its memory out for, once the
+/// purge is done and there was no commit for `QUIET`. Their space on the disk is
+/// free when they are merged with what they delete, and until they are written
+/// out that waits for others to write as much.
+const PURGE_HELD: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+const QUIET: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 
 /// A transaction's changes on their way to the store.
 #[derive(Default)]
@@ -88,6 +94,24 @@ impl Work {
     }
 }
 
+/// How supdb is opened, whatever the server says.
+pub fn fixed_options() -> Options {
+    Options {
+        // An answered commit is on the device.
+        sync: SyncPolicy::Always,
+        // What supdb would keep for scans of what was just written: merged copies
+        // of the blocks, and the order of the keys in memory kept current by every
+        // commit. To a server's small commits that costs more than its scans gain
+        // by it, and it is memory beside the budget (docs/m3.md).
+        scan_block_cache: false,
+        upkeep: Upkeep::Background(0),
+        // A flush writes out what is in memory and leaves the merging to the
+        // background.
+        partition_on_flush: false,
+        ..Options::default()
+    }
+}
+
 enum Write {
     Put(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
@@ -99,7 +123,9 @@ enum Job {
     /// The same of what must not fail for want of room. By itself, so that no
     /// other job takes the room it is given.
     Must(Vec<Write>),
-    /// Everything sealed and merged.
+    /// What is in supdb's memory written out, to be merged in the background.
+    Flush,
+    /// Everything written out and merged.
     Settle,
     Close,
 }
@@ -366,11 +392,22 @@ fn under(db: &Db, prefix: &[u8]) -> Res<Vec<(Vec<u8>, Vec<u8>)>> {
 impl Store {
     /// Open the store in `dir`, or make it where there is none.
     pub fn open(dir: &Path, options: Options, host: Arc<dyn Host>) -> Res<Arc<Store>> {
-        let mut db = match patiently(|| Db::open(dir, options.clone())) {
+        let open = || Db::open(dir, options.clone());
+        let mut db = match patiently(open) {
             Err(e) if e.kind() == ErrorKind::NoStore => Db::create(dir, options.clone()),
             other => other,
         }
         .map_err(text)?;
+        // All that the log held is in memory now, and would be again at the next
+        // start, with what is written until then: a server killed for the memory
+        // it took would be killed at every start.
+        if let Err(e) = db.flush() {
+            // For want of room on the disk, most likely. It goes on in memory.
+            let what = format!("what the log held could not be written out: {e}");
+            host.log(Level::Warning, &what);
+            drop(db);
+            db = patiently(open).map_err(text)?;
+        }
         match one(&db, dict::VERSION)?.as_deref().map(dict::word) {
             Some(Some(dict::FORMAT)) => {}
             Some(other) => {
@@ -544,7 +581,7 @@ impl Store {
             Job::Commit(work) => work.buffer.size(),
             Job::Write(writes) => writes.len() * 64,
             // Not in one group with commits, which would wait for it.
-            Job::Must(_) | Job::Settle | Job::Close => usize::MAX,
+            Job::Must(_) | Job::Flush | Job::Settle | Job::Close => usize::MAX,
         };
         self.queue.run(place, job, size, |jobs| {
             // Those who queue behind would wait for ever for a leader that
@@ -612,7 +649,7 @@ impl Store {
                 match job {
                     Job::Commit(work) => work.buffer.stage(number, db),
                     Job::Write(writes) | Job::Must(writes) => stage(db, writes),
-                    Job::Settle | Job::Close => {}
+                    Job::Flush | Job::Settle | Job::Close => {}
                 }
             }
             // After every change of the group: a fold is of the run as it is
@@ -692,6 +729,9 @@ impl Store {
         }
         let mut settle = || {
             db.flush()?;
+            if let Job::Flush = job {
+                return Ok(());
+            }
             db.settle()?;
             // Under `zpages=always` the compact form is built here; under the
             // other two this does nothing.
@@ -873,15 +913,15 @@ impl Store {
         Ok(true)
     }
 
-    /// Delete some of what is left of a dropped index, from `from` on.
-    /// Whether that was the last of it.
+    /// Delete some of what is left of a dropped index, from `from` on: how many
+    /// keys, and whether they were the last.
     fn purge_some(
         &self,
         handle: &mut Option<Handle>,
         id: u32,
         from: &mut Vec<u8>,
         ask: &mut usize,
-    ) -> Res<bool> {
+    ) -> Res<(usize, bool)> {
         let to = past(&Index::new(id, 0).prefix).ok_or("an index past the last")?;
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(*ask + 1);
         let found = self
@@ -896,6 +936,7 @@ impl Store {
         // Deleted keys still have to be stepped over, so the next look
         // starts behind them.
         let next = keys.last().map(|last| [last, &[0][..]].concat());
+        let deleted = keys.len();
         let mut writes: Vec<Write> = keys.into_iter().map(Write::Delete).collect();
         if done {
             writes.push(Write::Delete(dict::dropped_key(id)));
@@ -904,7 +945,7 @@ impl Store {
         answer.number?;
         *from = next.unwrap_or_default();
         *ask = if answer.group > 1 { PURGE_BESIDE } else { (*ask * 2).min(PURGE_ALONE) };
-        Ok(done)
+        Ok((deleted, done))
     }
 }
 
@@ -940,17 +981,25 @@ impl Purge {
         self.wake.notify_all();
     }
 
-    /// The next index to purge, or none when it is time to stop.
-    fn next(&self) -> Option<u32> {
+    /// What to do next. Waits for it, no longer than `most` where that is given.
+    fn next(&self, most: Option<Duration>) -> Next {
         let mut state = self.state();
         loop {
             if state.stop {
-                return None;
+                return Next::Stop;
             }
             if let Some(id) = state.ids.front() {
-                return Some(*id);
+                return Next::Index(*id);
             }
-            state = self.wake.wait(state).unwrap();
+            let Some(most) = most else {
+                state = self.wake.wait(state).unwrap();
+                continue;
+            };
+            let (now, waited) = self.wake.wait_timeout(state, most).unwrap();
+            if waited.timed_out() {
+                return Next::Nothing;
+            }
+            state = now;
         }
     }
 
@@ -968,33 +1017,67 @@ impl Purge {
     }
 }
 
+enum Next {
+    Index(u32),
+    Nothing,
+    Stop,
+}
+
 /// The purge's thread: one dropped index after another, a commit at a time.
 fn purge_all(store: &Weak<Store>, purge: &Purge) {
-    while let Some(id) = purge.next() {
-        let mut from = Index::new(id, 0).prefix;
-        let mut ask = PURGE_BESIDE;
-        let mut handle = None;
-        while !purge.state().stop {
-            let Some(store) = store.upgrade() else {
-                return;
-            };
-            match store.purge_some(&mut handle, id, &mut from, &mut ask) {
-                Ok(true) => {
+    // Keys deleted that supdb may have in memory only, and the commits there
+    // were when that was last looked at.
+    let (mut held, mut seen) = (0, 0);
+    loop {
+        match purge.next((held >= PURGE_HELD).then_some(QUIET)) {
+            Next::Index(id) => held += purge_index(store, purge, id),
+            Next::Nothing => {
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                let commits = store.groups.load(Ordering::Relaxed);
+                if commits == seen {
+                    held = 0;
+                    if let Err(why) = store.call(Job::Flush).number {
+                        let what = format!("writing out what a purge deleted failed: {why}");
+                        store.host.log(Level::Warning, &what);
+                    }
+                }
+                seen = commits;
+            }
+            Next::Stop => return,
+        }
+    }
+}
+
+/// Purge an index, unless told to stop. How many keys were deleted.
+fn purge_index(store: &Weak<Store>, purge: &Purge, id: u32) -> usize {
+    let mut from = Index::new(id, 0).prefix;
+    let mut ask = PURGE_BESIDE;
+    let mut handle = None;
+    let mut all = 0;
+    while !purge.state().stop {
+        let Some(store) = store.upgrade() else {
+            break;
+        };
+        match store.purge_some(&mut handle, id, &mut from, &mut ask) {
+            Ok((deleted, done)) => {
+                all += deleted;
+                if done {
                     purge.state().ids.pop_front();
                     break;
                 }
-                Ok(false) => {}
-                Err(why) => {
-                    let what = format!(
-                        "deleting a dropped index ({id}) failed, and is tried again: {why}"
-                    );
-                    store.host.log(Level::Warning, &what);
-                    drop(store);
-                    purge.pause(Duration::from_secs(10));
-                }
+            }
+            Err(why) => {
+                let what =
+                    format!("deleting a dropped index ({id}) failed, and is tried again: {why}");
+                store.host.log(Level::Warning, &what);
+                drop(store);
+                purge.pause(Duration::from_secs(10));
             }
         }
     }
+    all
 }
 
 #[cfg(test)]

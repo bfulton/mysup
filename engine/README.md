@@ -62,16 +62,21 @@ scan knows where it will end before it starts.
 
 ## What supdb is told, and what it tells
 
-Three of supdb's options are the server's to set at its start. It is opened
-to sync its log at every commit, and everything else is supdb's default.
+Four of supdb's options are the server's to set at its start.
 
 | Variable | Values | |
 |---|---|---|
+| `mysup_memory_budget` | bytes, 256 MiB by default | Memory for what is written and not yet in the tables' files, and what supdb reckons that the machine has for the files it reads (`Options::memory_budget`). A third of it is the most that one of supdb's tables in memory may take before it is written out. The files are read through the kernel's page cache, which this neither takes nor limits. 0 leaves it to supdb, which reads what the machine or the control group has and fills most of it. |
 | `mysup_read_advice` | `adaptive`, `random`, `normal`, `prefetch` | How supdb advises the kernel about a table's files (`supdb::ReadAdvice`). |
 | `mysup_zpages` | `auto`, `off`, `always` | supdb's compact form of a table (`supdb::ZPages`): built and read when reads wait on the device, never, or built at `OPTIMIZE TABLE` and always read. |
 | `mysup_scan_prefetch` | `off`, `on` | Whether a range read from the compact form asks the kernel for the pages it will cross before reading the first. Off, the default, leaves it to supdb: a handle asks while its looks at the page cache find two or more of a range's pages out of memory, and not otherwise. On asks at every range (`Options::zpages_scan_prefetch`, an experiment of supdb's). |
 
-Two more are the engine's own, and a session can set them:
+The rest is fixed (`fixed_options` in [`core/src/store.rs`](core/src/store.rs)). The
+log is synced at every commit. What supdb would keep for scans of what was just
+written, copies of the blocks with the writes merged in, is off: every reader keeps
+its own, and a server has many. Everything else is supdb's default.
+
+Two more variables are the engine's own, and a session can set them:
 
 | Variable | Default | |
 |---|---|---|

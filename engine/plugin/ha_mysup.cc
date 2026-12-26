@@ -1401,7 +1401,19 @@ MYSQL_SYSVAR_ENUM(scan_prefetch, scan_prefetch,
                   "every range",
                   nullptr, nullptr, 0, &scan_prefetch_typelib);
 
+const ulonglong MEMORY_LEAST= 16ULL << 20;
+ulonglong memory_budget;
+MYSQL_SYSVAR_ULONGLONG(memory_budget, memory_budget,
+                       PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                       "Memory for what is written and not yet in the tables' "
+                       "files, and what supdb reckons that the machine has for "
+                       "the files it reads, which are in the kernel's page "
+                       "cache. 0: what the machine or the control group has, as "
+                       "supdb finds it, less what the server takes",
+                       nullptr, nullptr, 256ULL << 20, 0, ULONGLONG_MAX, 0);
+
 struct st_mysql_sys_var *mysup_variables[]= {
+  MYSQL_SYSVAR(memory_budget),
   MYSQL_SYSVAR(read_advice),
   MYSQL_SYSVAR(zpages),
   MYSQL_SYSVAR(scan_prefetch),
@@ -1493,10 +1505,15 @@ int mysup_init(void *p)
   char dir[FN_REFLEN];
   my_snprintf(dir, sizeof dir, "./%s", STORE_DIR);
   const bool there= !my_access(dir, F_OK);
+  if (memory_budget)
+    set_if_bigger(memory_budget, MEMORY_LEAST);
+  char budget[32];
+  my_snprintf(budget, sizeof budget, "%llu", memory_budget);
   if (mysup_option("read_advice", read_advice_names[read_advice]) != MYSUP_OK ||
       mysup_option("zpages", zpages_names[zpages]) != MYSUP_OK ||
       mysup_option("scan_prefetch", scan_prefetch_names[scan_prefetch]) !=
           MYSUP_OK ||
+      mysup_option("memory_budget", budget) != MYSUP_OK ||
       mysup_start(dir, strlen(dir), &host, &store) != MYSUP_OK)
   {
     char why[512];

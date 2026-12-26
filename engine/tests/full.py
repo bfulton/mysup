@@ -175,6 +175,9 @@ def main():
         changers = [Changer(inst.sock, who) for who in range(2)]
         for w in writers + changers:
             w.start()
+        # A read that is under way when a commit fails for good, and the store is
+        # opened again, ends with an error; the next one is answered.
+        read, ended = 0, 0
         for turn in range(3):
             time.sleep(1)
             fill()
@@ -182,7 +185,10 @@ def main():
             changed = [c.done for c in changers]
             while time.monotonic() < until:
                 fill()
-                s.sql("SELECT COUNT(*) FROM t WHERE block < 2000")
+                error = s.ask("SELECT COUNT(*) FROM t WHERE block < 2000").error
+                if error and "the store failed and was opened again" not in str(error):
+                    sys.exit(f"the disk is full, and a read has {error}")
+                read, ended = read + 1, ended + bool(error)
                 time.sleep(0.2)
             if any(len(w.refused) == n for w, n in zip(writers, was)):
                 sys.exit("the disk is full, and nobody was refused")
@@ -201,6 +207,8 @@ def main():
             w.join(60)
             if w.wrong or w.is_alive():
                 sys.exit(w.wrong or "a writer waits for ever")
+        if ended > read / 4:
+            sys.exit(f"{ended} of {read} reads were ended by a store opened again")
         look(s, writers, "in the server that saw it")
         inst.kill()
         inst.start()
@@ -215,7 +223,7 @@ def main():
         reasons = {r for w in writers for r in w.refused}
         print(f"{sum(sum(w.told.values()) for w in writers)} statements answered, "
               f"{sum(len(w.refused) for w in writers)} refused, the disk full "
-              "three times: nothing is lost")
+              f"three times: nothing is lost; {ended} of {read} reads ended")
         print(f"{sum(c.done for c in changers)} turns of a copy, two renames and a drop, "
               f"{sum(len(c.refused) for c in changers)} copies refused")
         reasons |= {r for c in changers for r in c.refused}

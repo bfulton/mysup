@@ -96,10 +96,9 @@ fn options(dice: &mut Dice) -> supdb::Options {
     // Small, so that a round sees seals, merges and partitions.
     let (seal, partition) = if dice.one_in(3) { (8, 20) } else { (32, 64) };
     supdb::Options {
-        sync: supdb::SyncPolicy::Always,
         seal_bytes: seal << 10,
         partition_bytes: Some(partition << 10),
-        ..supdb::Options::default()
+        ..store::fixed_options()
     }
 }
 

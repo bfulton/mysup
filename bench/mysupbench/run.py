@@ -209,6 +209,12 @@ class Run:
                 inst.sql("SET GLOBAL rocksdb_force_flush_memtable_now=1")
                 inst.sql("SET GLOBAL rocksdb_compact_cf='default'")
             if engine == "mysup":
+                # sysbench adds the index to a full table, which makes a copy
+                # of it, and MySup deletes the first one's rows afterwards. A
+                # table is measured once they are gone.
+                while inst.sql("SHOW GLOBAL STATUS LIKE "
+                               "'Mysup_dropped_indexes'")[0][1] != "0":
+                    time.sleep(0.2)
                 # Everything written gets its place in the files.
                 inst.sql("OPTIMIZE TABLE sbtest1", db="sbtest")
             inst.sql("ANALYZE TABLE sbtest1", db="sbtest")

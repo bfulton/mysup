@@ -144,7 +144,8 @@ PLANS = [
 
 # The settings of the engine's own, at their defaults.
 OURS = {"mysup_lock_wait_timeout": "50",
-        "mysup_max_transaction_bytes": "1073741824"}
+        "mysup_max_transaction_bytes": "1073741824",
+        "mysup_memory_budget": str(256 << 20)}
 
 
 class Check:

@@ -38,7 +38,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use supdb::{Options, ReadAdvice, SyncPolicy, ZPages};
+use supdb::{Options, ReadAdvice, ZPages};
 
 use buffer::Savepoint;
 use cursor::{Cursor, Shape};
@@ -299,6 +299,8 @@ struct Settings {
     read_advice: ReadAdvice,
     zpages: ZPages,
     scan_prefetch: bool,
+    /// None is as supdb reads the machine.
+    memory_budget: Option<u64>,
 }
 
 fn settings() -> &'static RwLock<Settings> {
@@ -308,6 +310,7 @@ fn settings() -> &'static RwLock<Settings> {
             read_advice: ReadAdvice::default(),
             zpages: ZPages::default(),
             scan_prefetch: false,
+            memory_budget: None,
         })
     })
 }
@@ -324,6 +327,10 @@ fn set_option(name: &str, value: &str) -> Res<()> {
         ("zpages", "always") => s.zpages = ZPages::Always,
         ("scan_prefetch", "off") => s.scan_prefetch = false,
         ("scan_prefetch", "on") => s.scan_prefetch = true,
+        ("memory_budget", bytes) => {
+            let bytes = bytes.parse().map_err(|e| format!("{name} {bytes}: {e}"))?;
+            s.memory_budget = (bytes > 0).then_some(bytes);
+        }
         _ => return Err(format!("no option {name} with the value {value}")),
     }
     Ok(())
@@ -332,14 +339,13 @@ fn set_option(name: &str, value: &str) -> Res<()> {
 fn options() -> Res<Options> {
     let s = *settings().read().map_err(text)?;
     Ok(Options {
-        // An answered commit is on the device.
-        sync: SyncPolicy::Always,
         read_advice: s.read_advice,
         zpages: s.zpages,
         // supdb's experiment: a scan through the compact form asks the kernel
         // for the pages it will cross. Off is supdb's default.
         zpages_scan_prefetch: s.scan_prefetch,
-        ..Options::default()
+        memory_budget: s.memory_budget,
+        ..store::fixed_options()
     })
 }
 

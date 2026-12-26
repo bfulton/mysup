@@ -86,8 +86,12 @@ typedef struct mysup_host
      read_advice    adaptive, random, normal, prefetch  (supdb's ReadAdvice)
      zpages         auto, off, always                   (supdb's ZPages)
      scan_prefetch  off, on
+     memory_budget  bytes, from 16 MiB up: what the store may take of the
+                    machine's memory (supdb's Options::memory_budget).
+                    0: as supdb reads the machine, or the control group
 
-   Until it is set, an option is supdb's default: the first of its list. */
+   Until it is set, an option is supdb's default: the first of its list, and
+   for memory_budget 0. */
 int mysup_option(const char *name, const char *value);
 
 /* The directory is made where it is not there. */

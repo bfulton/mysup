@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use supdb::{Options, SyncPolicy};
+use supdb::Options;
 
 use crate::buffer::NUMBER;
 use crate::cursor::{Cursor, Shape};
@@ -75,11 +75,10 @@ impl Client for Calm {}
 
 pub fn options() -> Options {
     Options {
-        sync: SyncPolicy::Always,
         // Small, so that a short test sees seals, merges and partitions.
         seal_bytes: 64 << 10,
         partition_bytes: Some(256 << 10),
-        ..Options::default()
+        ..crate::store::fixed_options()
     }
 }
 

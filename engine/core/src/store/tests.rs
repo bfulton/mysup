@@ -101,6 +101,80 @@ fn a_dropped_tables_keys_go_and_nobody_elses() {
     assert_eq!(home.store.purging(), 0, "and it is done for good");
 }
 
+/// Keys that supdb has in memory only.
+fn unsealed(home: &Home) -> usize {
+    home.store.with_template(|reader| reader.unsealed_keys()).unwrap()
+}
+
+/// A server that was killed for its memory is not killed for it at every start.
+#[test]
+fn what_the_log_held_is_written_out_at_the_open() {
+    let mut home = Home::new("recovered");
+    home.small("t");
+    for turn in 0..3 {
+        let t = home.store.table("t").unwrap();
+        fill(&home, &t, turn * 100..(turn + 1) * 100);
+        assert!(unsealed(&home) > 0, "nothing is in memory, so this shows nothing");
+        home.again(true);
+        assert_eq!(unsealed(&home), 0, "turn {turn}");
+        assert_eq!(home.rows(&t).len(), (turn as usize + 1) * 100);
+    }
+}
+
+#[test]
+fn what_a_purge_deleted_is_written_out_once_nobody_commits() {
+    let home = Home::new("held");
+    let (stays, goes) = (home.small("stays"), home.small("goes"));
+    fill(&home, &stays, 0..100);
+    fill(&home, &goes, 0..PURGE_HELD as u32);
+    home.store.settle().unwrap();
+    home.store.drop_table("goes").unwrap();
+    // As long as somebody commits it waits.
+    let began = Instant::now();
+    while began.elapsed() < QUIET * 10 {
+        home.store.write(vec![Write::Put(b"~".to_vec(), Vec::new())]).unwrap();
+        std::thread::sleep(QUIET / 10);
+    }
+    assert_eq!(home.store.purging(), 0, "not purged yet, so this shows nothing");
+    assert!(unsealed(&home) >= PURGE_HELD);
+    while unsealed(&home) > 0 {
+        assert!(began.elapsed() < LONG, "{} keys in memory", unsealed(&home));
+        std::thread::sleep(QUIET);
+    }
+    assert_eq!(home.rows(&stays).len(), 100);
+}
+
+/// Writing it out can fail at any step.
+#[test]
+fn a_purge_goes_on_where_writing_out_fails() {
+    let home = Home::new("unsealed");
+    let stays = home.small("stays");
+    fill(&home, &stays, 0..300);
+    for turn in 0..9 {
+        let goes = home.small("goes");
+        fill(&home, &goes, 0..PURGE_HELD as u32);
+        let before = home.store.reopened();
+        home.store.drop_table("goes").unwrap();
+        {
+            let mut writer = home.store.writer.lock().unwrap();
+            let db = writer.db.as_mut().unwrap();
+            match turn % 3 {
+                0 => db.fail_next_seal_sync(),
+                1 => db.fail_next_landing(),
+                _ => db.fail_next_slot_sync(),
+            }
+        }
+        purged(&home);
+        let began = Instant::now();
+        while home.store.reopened() == before {
+            assert!(began.elapsed() < LONG, "turn {turn}: nothing failed");
+            std::thread::sleep(QUIET);
+        }
+        assert_eq!(home.rows(&stays).len(), 300, "turn {turn}");
+        assert_eq!(strays(&home), Vec::<Vec<u8>>::new(), "turn {turn}");
+    }
+}
+
 #[test]
 fn a_table_replaced_is_another_and_empty() {
     let home = Home::new("replace");
