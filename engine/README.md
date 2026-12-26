@@ -100,6 +100,7 @@ sh engine/build.sh /opt/servers/mariadb-12.3.4-dev      # ha_mysup.so in engine/
 (cd engine/core && cargo test --release)                # the core alone
 python3 engine/test.py /opt/servers/mariadb-12.3.4      # the plugin in a server
 python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statements
+python3 engine/tests/crowd.py /opt/servers/mariadb-12.3.4    # many sessions at once
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
 ```
@@ -132,6 +133,12 @@ in it:
 `tests/random_sql.py` makes random tables, changes them and asks them, in
 transactions and without, on InnoDB and on MySup: some thousand statements a
 second, and each answer has to be the same.
+
+`tests/crowd.py` has eleven sessions change, move and read the same two dozen rows
+while their statements are killed at random. At the end nothing may be lost or
+done twice, and every read has to have been of one moment. The core's own tests
+do the same without a server, and compare all that was read and locked with
+the states that the commits went through (`core/src/trans/history.rs`).
 
 `tests/killed.py` kills a server under load, 25 times in a minute, and looks
 after each start for everything its clients had been told.
