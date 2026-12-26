@@ -148,6 +148,52 @@ def disk_read_floor(directory, block=16384, count=2000, size=1 << 30):
     }
 
 
+def disk_sync_floor(directory, block=4096, count=1000):
+    """What one durable write of `block` bytes costs on this device.
+
+    Each is a write over bytes already there and an fdatasync, one after
+    another: what a log of fixed size costs at a commit. An engine that
+    waits for its log at one client thread waits for one of these at least.
+    """
+    path = os.path.join(directory, "syncfloor.dat")
+    data = os.urandom(block)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    samples = []
+    try:
+        for _ in range(count):
+            os.write(fd, data)
+        os.fsync(fd)
+        for i in range(count):
+            t = time.perf_counter_ns()
+            os.pwrite(fd, data, i * block)
+            os.fdatasync(fd)
+            samples.append(time.perf_counter_ns() - t)
+    finally:
+        os.close(fd)
+        os.unlink(path)
+    samples.sort()
+    return {
+        "block_bytes": block,
+        "syncs": count,
+        "mean_us": sum(samples) / count / 1e3,
+        "p50_us": samples[count // 2] / 1e3,
+        "p99_us": samples[count * 99 // 100] / 1e3,
+    }
+
+
+def mount_of(path):
+    """The mount a path lies on: where, of what kind, with what options."""
+    path = os.path.realpath(path)
+    best = None
+    with open("/proc/self/mounts") as f:
+        for line in f:
+            _dev, where, kind, options = line.split()[:4]
+            if (path + "/").startswith(where.rstrip("/") + "/") and \
+                    (best is None or len(where) >= len(best["at"])):
+                best = {"at": where, "type": kind, "options": options}
+    return best
+
+
 def cpu_floor(seconds=3.0):
     """A fixed single-thread loop, timed: how fast this vCPU is right now.
 

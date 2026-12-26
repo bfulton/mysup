@@ -11,9 +11,11 @@ Load (`prepare`):
 Measure (`measure`):
     the snapshot copied back; the page cache dropped; the server started
     inside its cgroup, under the condition's limit; then per workload a
-    warm-up run and `reps` measured runs. A workload that writes starts
-    from the snapshot again, so each write test sees the loaded table and
-    not what the test before it left.
+    warm-up run and `reps` measured runs. The cell after one that writes
+    starts from the snapshot again, so each test sees the loaded table and
+    not what the test before it left. After a cell that writes, the table
+    has to hold as many rows as it should, and the same by its rows as by
+    its index.
 """
 
 import datetime
@@ -78,6 +80,7 @@ def host_meta(workdir):
         "kernel": platform.release(),
         "os": osname,
         "block_device": dev,
+        "mount": probes.mount_of(workdir),
     }
 
 
@@ -139,6 +142,7 @@ class Run:
         self.doc["floors"][label] = {
             "cpu": probes.cpu_floor(),
             "disk_read_16k": probes.disk_read_floor(self.workdir),
+            "disk_sync_4k": probes.disk_sync_floor(self.workdir),
         }
         self.save()
 
@@ -204,6 +208,9 @@ class Run:
             if engine == "rocksdb":
                 inst.sql("SET GLOBAL rocksdb_force_flush_memtable_now=1")
                 inst.sql("SET GLOBAL rocksdb_compact_cf='default'")
+            if engine == "mysup":
+                # Everything written gets its place in the files.
+                inst.sql("OPTIMIZE TABLE sbtest1", db="sbtest")
             inst.sql("ANALYZE TABLE sbtest1", db="sbtest")
             settle = time.monotonic() - t0
             load = {
@@ -327,11 +334,10 @@ class Run:
             self._know(inst, arm, load, cells)
             fresh = True
             for seq, (workload, threads) in enumerate(cells):
-                writes = plan.WORKLOADS[workload]["writes"]
-                if writes and not fresh:
+                if not fresh:
                     inst.stop()
                     self._start(inst, arm, restore=True)
-                fresh = not writes
+                fresh = not plan.WORKLOADS[workload]["writes"]
                 if not self._cell(inst, arm, workload, threads, seq):
                     # The server is gone. Say so in the rows and go on
                     # with the next cell from the snapshot.
@@ -339,7 +345,7 @@ class Run:
                     self._start(inst, arm, restore=True)
                     fresh = True
             for workload in profile_cells:
-                if plan.WORKLOADS[workload]["writes"] and not fresh:
+                if not fresh:
                     inst.stop()
                     self._start(inst, arm, restore=True)
                 fresh = not plan.WORKLOADS[workload]["writes"]
@@ -540,6 +546,7 @@ class Run:
         # start, so a cell is measured on what the cells before it left.
         ident["seq"] = seq
         warm = self.cond["warmup"]
+        done = 0
         for rep in range(-1 if warm else 0, self.reps):
             # rep -1 is the warm-up: the same command, not kept.
             secs = warm if rep < 0 else self.seconds
@@ -547,10 +554,12 @@ class Run:
             cmd = self._cmd(inst, arm, workload, threads, secs, seed)
             try:
                 if rep < 0:
-                    sysbench.run(cmd)
+                    text, _client, _wall = sysbench.run(cmd)
+                    done += sysbench.parse(text)["transactions"]
                     inst.check()
                     continue
                 row = sysbench.measured(inst, self.dev, cmd)
+                done += row["transactions"]
             except (ServerDied, sysbench.SysbenchFailed) as e:
                 died = inst.proc is None or inst.proc.poll() is not None
                 if not died:
@@ -572,7 +581,30 @@ class Run:
                 f" tps, {row['server']['cpu_s'] / q * 1e6:.1f} us cpu/query,"
                 f" {row['block']['read_ios'] / q:.2f} reads/query,"
                 f" peak {row['cgroup']['peak'] / 2**20:.0f} MiB")
+        if plan.WORKLOADS[workload]["writes"] and \
+                plan.ARMS[arm]["engine"] != "blackhole":
+            self._written(inst, arm, workload, threads, done)
         return True
+
+    def _written(self, inst, arm, workload, threads, done):
+        """What `done` transactions of a workload left behind, or the run
+        stops: a fast write that loses rows is not a result."""
+        by_row, by_key = (
+            inst.sql(f"SELECT COUNT(*), SUM(k), SUM(CRC32(CONCAT(k, ':', "
+                     f"id))) FROM sbtest1 FORCE INDEX ({index}) WHERE "
+                     f"{column} > -1", db="sbtest")[0]
+            for index, column in (("PRIMARY", "id"), ("k_1", "k")))
+        if by_row != by_key:
+            sys.exit(f"{arm} {workload} x{threads}: the rows say {by_row} "
+                     f"and the index says {by_key}")
+        rows, want = int(by_row[0]), self.cond["rows"]
+        if workload == "oltp_insert":
+            want += done
+        if rows != want:
+            sys.exit(f"{arm} {workload} x{threads}: {rows} rows where "
+                     f"{want} should be")
+        log(f"{self.condition} {arm} {workload} x{threads}: {done} "
+            f"transactions left {rows} rows, by the rows and by the index")
 
     def _profile(self, inst, arm, workload, seconds=20):
         threads = self.profile_threads
@@ -629,7 +661,7 @@ class Run:
 
 
 def _variables(inst):
-    keep = ("innodb_", "rocksdb_")
+    keep = ("innodb_", "rocksdb_", "mysup_")
     names = {"version", "version_comment", "character_set_server",
              "collation_server", "query_cache_type", "query_cache_size",
              "performance_schema", "thread_handling", "log_bin",
@@ -687,8 +719,7 @@ def _sizes(datadir, engine):
         table = tree_bytes(datadir, lambda p: p.startswith("sbtest")
                            and p.endswith(".ibd"))
     elif engine == "mysup":
-        table = tree_bytes(datadir, lambda p: p.startswith("sbtest")
-                           and ".supdb/" in p)
+        table = tree_bytes(datadir, lambda p: p.startswith("#mysup/"))
     else:
         table = 0
     return {"table": table, "datadir": tree_bytes(datadir)}

@@ -256,8 +256,14 @@ should.
 server started inside a memory cgroup of its own, under the condition's
 limit. Where the table fits in the cache it is read through once on each
 index. Then, per workload: a warm-up run of the workload itself, and `--reps`
-measured runs of `--time` seconds. A workload that writes starts from the
-snapshot again, so each write test sees the table as loaded.
+measured runs of `--time` seconds. The cell after one that writes starts from
+the snapshot again, so each test sees the table as loaded.
+
+**What was written.** After a write cell the table has to hold as many rows as
+sysbench's own count of transactions says, and the same ids and values of `k`
+by its rows as by its index, or the run stops. By turns (`--turns`) nothing is
+measured that writes: what one engine put off to do later it would do in the
+other's turn.
 
 The read cells of a pass share one server start, in the suite's order. A
 cell is measured on the cache the cells before it left, and on whatever

@@ -152,8 +152,7 @@ ARMS = {
     },
     # MySup, from engine/. It has no cache of its own to size: supdb maps
     # its files and reads the memory it may use from the server's cgroup.
-    # sysbench is told to send each row's id, since the engine does not
-    # number rows itself yet; the rows are the same ones.
+    # Its log is on the device at every commit; no setting says otherwise.
     "mysup": {
         "engine": "mysup",
         "title": "MySup",
@@ -164,7 +163,6 @@ ARMS = {
             ("plugin_maturity", "experimental"),
             ("plugin-load-add", "ha_mysup.so"),
         ],
-        "prepare": ["--auto_inc=off"],
         # supdb builds its compact form when it sees memory pressure. A
         # load has none, so under a limit the load ends with the table
         # read under that limit until its files stop changing.
@@ -186,7 +184,6 @@ ARMS = {
             ("plugin-load-add", "ha_mysup.so"),
             ("mysup_read_advice", "prefetch"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     "mysup-off": {
@@ -198,7 +195,6 @@ ARMS = {
             ("plugin-load-add", "ha_mysup.so"),
             ("mysup_zpages", "off"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     "mysup-always": {
@@ -210,7 +206,6 @@ ARMS = {
             ("plugin-load-add", "ha_mysup.so"),
             ("mysup_zpages", "always"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     "mysup-always-prefetch": {
@@ -224,7 +219,6 @@ ARMS = {
             ("mysup_zpages", "always"),
             ("mysup_read_advice", "prefetch"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     # A range read from the compact form asked for ahead at every range
@@ -242,7 +236,6 @@ ARMS = {
             ("plugin-load-add", "ha_mysup.so"),
             ("mysup_scan_prefetch", "on"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     "mysup-always-scanahead": {
@@ -256,7 +249,6 @@ ARMS = {
             ("mysup_zpages", "always"),
             ("mysup_scan_prefetch", "on"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     # MySup over another commit of supdb, reading the same table in the same
@@ -271,7 +263,6 @@ ARMS = {
             ("plugin_maturity", "experimental"),
             ("plugin-load-add", "ha_mysup.so"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     "mysup-review": {
@@ -282,7 +273,6 @@ ARMS = {
             ("plugin_maturity", "experimental"),
             ("plugin-load-add", "ha_mysup.so"),
         ],
-        "prepare": ["--auto_inc=off"],
         "rested_table_of": "mysup",
     },
     # No lookup, no row: what a query costs before any engine.

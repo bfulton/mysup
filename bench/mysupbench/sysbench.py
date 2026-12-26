@@ -88,7 +88,7 @@ def run(cmd, tick=None):
 
 
 _SUPDB = "Mysup_z_"
-_STATUS_PREFIXES = ("Innodb_", "Rocksdb_", _SUPDB, "Handler_", "Com_",
+_STATUS_PREFIXES = ("Innodb_", "Rocksdb_", "Mysup_", "Handler_", "Com_",
                     "Select_", "Sort_", "Created_tmp", "Questions", "Queries",
                     "Bytes_", "Table_locks", "Opened_")
 
