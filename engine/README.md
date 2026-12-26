@@ -99,6 +99,7 @@ dpkg-deb -x libmariadb-dev_12.3.4+maria~ubu2404_amd64.deb /opt/servers/mariadb-1
 sh engine/build.sh /opt/servers/mariadb-12.3.4-dev      # ha_mysup.so in engine/build
 (cd engine/core && cargo test --release)                # the core alone
 python3 engine/test.py /opt/servers/mariadb-12.3.4      # the plugin in a server
+python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statements
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
 ```
@@ -127,6 +128,10 @@ in it:
   name on a server that runs already.
 - What the list above says is not there has to be refused with an error.
 - The server is killed under an open transaction and started again.
+
+`tests/random_sql.py` makes random tables, changes them and asks them, in
+transactions and without, on InnoDB and on MySup: some thousand statements a
+second, and each answer has to be the same.
 
 `tests/killed.py` kills a server under load, 25 times in a minute, and looks
 after each start for everything its clients had been told.
