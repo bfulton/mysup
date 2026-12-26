@@ -424,8 +424,7 @@ impl Locks {
 /// Take a lock that is free for it, or say that it is not.
 fn at_once(shard: &mut Shard, owner: &Arc<Owner>, key: &[u8], mode: Mode) -> Option<Taken> {
     let Some(lock) = shard.get_mut(key) else {
-        let lock =
-            Lock { mode, first: owner.clone(), more: Vec::new(), queue: VecDeque::new() };
+        let lock = Lock { mode, first: owner.clone(), more: Vec::new(), queue: VecDeque::new() };
         shard.insert(Key::new(key), lock);
         return Some(Taken::New);
     };

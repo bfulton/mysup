@@ -283,8 +283,16 @@ mod tests {
     fn what_is_no_record_is_refused() {
         let mut run = Run::default();
         run.begin(2);
-        let bad: [&[u8]; 8] =
-            [&[], &[HAS], &[HAS, 1], &[HAS, 1, 2, 3, 4], &[ROWS], &[ROWS, 1], &[0, 1, 2], &[4, 1, 2]];
+        let bad: [&[u8]; 8] = [
+            &[],
+            &[HAS],
+            &[HAS, 1],
+            &[HAS, 1, 2, 3, 4],
+            &[ROWS],
+            &[ROWS, 1],
+            &[0, 1, 2],
+            &[4, 1, 2],
+        ];
         for bad in bad {
             assert!(!run.push(bad), "{bad:?}");
         }

@@ -94,8 +94,16 @@ fn insert(table: *const Table, trx: *const Trx, row: &Small) -> c_int {
     let (key, runs, image) = (row.key(of), row.runs(of), row.image());
     unsafe {
         mysup_insert(
-            table, trx, key.as_ptr(), key.len(), image.as_ptr(), IMAGE, runs.as_ptr(),
-            runs.len(), 0, NO_WAIT,
+            table,
+            trx,
+            key.as_ptr(),
+            key.len(),
+            image.as_ptr(),
+            IMAGE,
+            runs.as_ptr(),
+            runs.len(),
+            0,
+            NO_WAIT,
         )
     }
 }
@@ -105,7 +113,11 @@ fn get(cursor: *mut Cursor, trx: *const Trx, want: &WantOf, id: u32) -> Result<S
     let key = crate::testing::key(unsafe { &*cursor }.table(), id);
     let answer =
         unsafe { mysup_get(cursor, trx, want, key.as_ptr(), key.len(), row.as_mut_ptr(), IMAGE) };
-    if answer == FOUND { Ok(Small::read(&row)) } else { Err(answer) }
+    if answer == FOUND {
+        Ok(Small::read(&row))
+    } else {
+        Err(answer)
+    }
 }
 
 const A: Small = Small { id: 1, k: 10, g: 1, pay: 5 };
@@ -136,9 +148,17 @@ fn a_statement_goes_through_the_line() {
         let update = |new: Option<&Small>, row: &Small, changed: u64, runs: &[u8]| {
             let new = new.map(|n| n.key(of));
             mysup_update(
-                table, trx, key.as_ptr(), key.len(),
+                table,
+                trx,
+                key.as_ptr(),
+                key.len(),
                 new.as_ref().map_or(null(), |n| n.as_ptr()),
-                row.image().as_ptr(), IMAGE, changed, runs.as_ptr(), runs.len(), NO_WAIT,
+                row.image().as_ptr(),
+                IMAGE,
+                changed,
+                runs.as_ptr(),
+                runs.len(),
+                NO_WAIT,
             )
         };
         assert_eq!(update(None, &to, 1, &runs), OK, "{}", said());
@@ -169,7 +189,16 @@ fn a_statement_goes_through_the_line() {
         assert_eq!(mysup_next(cursor, trx, null_mut(), 0, &mut entry), OK);
         let from = &from[..1];
         let last = mysup_last(
-            cursor, trx, 1, &PLAIN, from.as_ptr(), 1, null(), 0, row.as_mut_ptr(), IMAGE,
+            cursor,
+            trx,
+            1,
+            &PLAIN,
+            from.as_ptr(),
+            1,
+            null(),
+            0,
+            row.as_mut_ptr(),
+            IMAGE,
             &mut entry,
         );
         assert_eq!((last, Small::read(&row)), (FOUND, B));
@@ -184,8 +213,7 @@ fn a_statement_goes_through_the_line() {
         // goes on.
         assert_eq!(get(cursor, trx, &EXCLUSIVE, 1), Ok(A));
         let (key, runs) = (A.key(of), A.runs(of));
-        let deleted =
-            mysup_delete(table, trx, key.as_ptr(), key.len(), runs.as_ptr(), runs.len());
+        let deleted = mysup_delete(table, trx, key.as_ptr(), key.len(), runs.as_ptr(), runs.len());
         assert_eq!((deleted, mysup_trx_commit(trx)), (OK, OK));
         assert_eq!(mysup_auto_reserve(table, 1, 1, 5, 127), 1);
         mysup_auto_raise(table, 9, 1, 1, 127);
@@ -310,8 +338,7 @@ fn each_refusal_has_its_answer() {
         assert_eq!(said(), "a change of a row that was not locked");
         let mut short = [0; 3];
         let key = B.key(of);
-        let got =
-            mysup_get(cursors[0], a, &PLAIN, key.as_ptr(), key.len(), short.as_mut_ptr(), 3);
+        let got = mysup_get(cursors[0], a, &PLAIN, key.as_ptr(), key.len(), short.as_mut_ptr(), 3);
         assert_eq!((got, said().as_str()), (DAMAGED, "a row is 11 bytes long and not 3"));
 
         // A copy, and one that is given up.
@@ -352,7 +379,13 @@ fn a_check_asks_the_plugin_for_a_rows_keys() {
         for (wrong, answer) in [(false, OK), (true, FOUND)] {
             let (mut arg, mut why) = ((table, wrong), [0u8; 40]);
             let got = mysup_check(
-                cursor, trx, IMAGE, keys_of, (&raw mut arg).cast(), why.as_mut_ptr().cast(), 40,
+                cursor,
+                trx,
+                IMAGE,
+                keys_of,
+                (&raw mut arg).cast(),
+                why.as_mut_ptr().cast(),
+                40,
             );
             assert_eq!(got, answer);
             let why = CStr::from_bytes_until_nul(&why).unwrap().to_str().unwrap();

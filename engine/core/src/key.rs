@@ -204,7 +204,10 @@ mod tests {
             key.push(7);
             assert_eq!(index_of(&key), Some((id, len)));
         }
-        assert_eq!([of(0), of(239), of(240), of(300)], [vec![0], vec![239], vec![240, 0], vec![240, 60]]);
+        assert_eq!(
+            [of(0), of(239), of(240), of(300)],
+            [vec![0], vec![239], vec![240, 0], vec![240, 60]]
+        );
         assert_eq!([of(4_079), of(4_080)], [vec![254, 255], vec![255, 0, 0, 15, 240]]);
     }
 

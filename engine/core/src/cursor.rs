@@ -515,14 +515,17 @@ impl Cursor {
                         current = Some(push(bytes, of));
                         run.begin(width);
                     }
-                    run.push_own(if let Change::Entry { has: true, .. } = change { HAS } else { HAD }, name);
+                    run.push_own(
+                        if let Change::Entry { has: true, .. } = change { HAS } else { HAD },
+                        name,
+                    );
                 }
             };
         }
         let keys = trans
             .reader(self.by_view)
             .scan_range(from, &self.to, self.ask, |k, v| {
-                if current.map_or(true, |c| part(bytes, c) != k) {
+                if current.is_none_or(|c| part(bytes, c) != k) {
                     own_until!(|of: &[u8]| of < k);
                     if let Some(c) = current {
                         end(bytes, run, c);
@@ -587,7 +590,7 @@ impl Cursor {
                     return Ok(Some(why));
                 }
                 entries += 1;
-                if entries % LOOK == 0 && trans.killed() {
+                if entries.is_multiple_of(LOOK) && trans.killed() {
                     return Err(Stop::Killed);
                 }
             }

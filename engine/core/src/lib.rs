@@ -224,10 +224,12 @@ impl Trx {
         let trans = unsafe { &mut *self.trans.get() };
         let answer = caught(|| body(trans).unwrap_or_else(stopped));
         answer.unwrap_or_else(|why| {
-            let undone = !self.store.poisoned() && caught(|| {
-                trans.give_up();
-                OK
-            }).is_ok();
+            let undone = !self.store.poisoned()
+                && caught(|| {
+                    trans.give_up();
+                    OK
+                })
+                .is_ok();
             if !undone {
                 self.store.host.die(&why);
             }
@@ -328,19 +330,23 @@ fn set_option(name: &str, value: &str) -> Res<()> {
 
 fn options() -> Res<Options> {
     let s = *settings().read().map_err(text)?;
-    let mut o = Options::default();
-    // An answered commit is on the device.
-    o.sync = SyncPolicy::Always;
-    o.read_advice = s.read_advice;
-    o.zpages = s.zpages;
-    // supdb's experiment: a scan through the compact form asks the kernel
-    // for the pages it will cross. Off is supdb's default.
-    o.zpages_scan_prefetch = s.scan_prefetch;
-    Ok(o)
+    Ok(Options {
+        // An answered commit is on the device.
+        sync: SyncPolicy::Always,
+        read_advice: s.read_advice,
+        zpages: s.zpages,
+        // supdb's experiment: a scan through the compact form asks the kernel
+        // for the pages it will cross. Off is supdb's default.
+        zpages_scan_prefetch: s.scan_prefetch,
+        ..Options::default()
+    })
 }
 
+/// Names, each with how to read its number from a `T`.
+type Stats<T> = &'static [(&'static str, fn(&T) -> u64)];
+
 /// What the core counts itself.
-const STATS: &[(&str, fn(&Store) -> u64)] = &[
+const STATS: Stats<Store> = &[
     ("commits\0", |s| s.grouped.load(Ordering::Relaxed)),
     ("commit_groups\0", |s| s.groups.load(Ordering::Relaxed)),
     ("folds\0", |s| s.folds.load(Ordering::Relaxed)),
@@ -356,7 +362,7 @@ const STATS: &[(&str, fn(&Store) -> u64)] = &[
 /// What supdb counts about its compact form and the reads around it, as the
 /// server shows them: the names are supdb's own (`supdb::db::ZCounts`, which
 /// supdb keeps for its tests and may change).
-const ZSTATS: &[(&str, fn(&supdb::db::ZCounts) -> u64)] = &[
+const ZSTATS: Stats<supdb::db::ZCounts> = &[
     ("z_gate\0", |c| c.gate as u64),
     ("z_phase\0", |c| c.phase as u64),
     ("z_auto_inert\0", |c| c.auto_inert),
@@ -646,11 +652,7 @@ pub unsafe extern "C" fn mysup_table_close(table: *const Table) {
 /// # Safety
 /// `table` must be open, index `i` one of its own, and `out` valid for 5 bytes.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_index_prefix(
-    table: *const Table,
-    i: usize,
-    out: *mut u8,
-) -> usize {
+pub unsafe extern "C" fn mysup_index_prefix(table: *const Table, i: usize, out: *mut u8) -> usize {
     let prefix = unsafe { &(&(*table).indexes)[i].prefix };
     unsafe { std::ptr::copy_nonoverlapping(prefix.as_ptr(), out, prefix.len()) };
     prefix.len()
@@ -661,10 +663,7 @@ pub unsafe extern "C" fn mysup_index_prefix(
 /// # Safety
 /// `opened` must be open; `session` is handed back to the host's functions.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_trx_new(
-    opened: *const Opened,
-    session: *mut c_void,
-) -> *mut Trx {
+pub unsafe extern "C" fn mysup_trx_new(opened: *const Opened, session: *mut c_void) -> *mut Trx {
     let opened = unsafe { &*opened };
     let client = Box::new(Session { session, host: opened.host });
     let trans = Trans::new(opened.store.clone(), client);
@@ -873,9 +872,7 @@ pub unsafe extern "C" fn mysup_next(
     row_len: usize,
     entry: *mut EntryOf,
 ) -> c_int {
-    unsafe {
-        (*trx).with(|trans| Ok(lend((*cursor).next(trans, room(row, row_len))?, entry)))
-    }
+    unsafe { (*trx).with(|trans| Ok(lend((*cursor).next(trans, room(row, row_len))?, entry))) }
 }
 
 /// # Safety
@@ -1002,9 +999,7 @@ pub unsafe extern "C" fn mysup_copy_end(table: *const Table, trx: *const Trx) ->
 /// As `mysup_copy_begin`.
 #[no_mangle]
 pub unsafe extern "C" fn mysup_copy_abort(table: *const Table, trx: *const Trx) -> c_int {
-    unsafe {
-        (*trx).with(|trans| Ok(if trans.abort_copy(&table_of(table)) { FOUND } else { OK }))
-    }
+    unsafe { (*trx).with(|trans| Ok(if trans.abort_copy(&table_of(table)) { FOUND } else { OK })) }
 }
 
 /// # Safety

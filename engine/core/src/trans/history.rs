@@ -189,7 +189,11 @@ impl Player<'_> {
 
     /// Keys the range has at most, where the caller says so.
     fn known(&mut self, range: &Range) -> u64 {
-        if range.index == 0 && self.dice.one_in(2) { u64::from(range.b - range.a) } else { 0 }
+        if range.index == 0 && self.dice.one_in(2) {
+            u64::from(range.b - range.a)
+        } else {
+            0
+        }
     }
 
     /// A row that is locked now, and stays so: nobody else can have changed it
@@ -210,7 +214,12 @@ impl Player<'_> {
         let last = self.dice.one_in(5);
         if last {
             let found = self.cursors[0].last(
-                &mut self.trans, range.index, &from, Some(&to), Want::PLAIN, Some(&mut out),
+                &mut self.trans,
+                range.index,
+                &from,
+                Some(&to),
+                Want::PLAIN,
+                Some(&mut out),
             )?;
             rows.extend(found.is_some().then(|| Small::read(&out)));
         } else if range.index == 0 && range.b == range.a + 1 {
@@ -252,9 +261,8 @@ impl Player<'_> {
         let (locks, from) = (self.trans.locks(), self.committed());
         let by = self.dice.roll(2) as usize;
         let key = key(&self.round.table, id);
-        let row = self.cursors[by]
-            .get(&mut self.trans, &key, want, &mut out)?
-            .then(|| Small::read(&out));
+        let row =
+            self.cursors[by].get(&mut self.trans, &key, want, &mut out)?.then(|| Small::read(&out));
         if row.is_none() && (want.skip || !self.repeatable) {
             // Passed over, or not locked.
             return Ok(None);
@@ -271,7 +279,8 @@ impl Player<'_> {
     fn duplicate(&mut self, id: u32, mode: Mode) -> Result<(), Stop> {
         let want = Want { lock: Some(mode), most: NOW, skip: false };
         let mut out = [0; IMAGE];
-        let found = self.trans.get(NOBODY, &self.round.table, &key(&self.round.table, id), &want, &mut out);
+        let found =
+            self.trans.get(NOBODY, &self.round.table, &key(&self.round.table, id), &want, &mut out);
         assert_eq!(found, Ok(true), "a duplicate that is not there, or not locked");
         self.keep(id, Some(Small::read(&out)));
         self.count("duplicate");
@@ -441,8 +450,7 @@ impl Player<'_> {
     fn transaction(&mut self, nth: u32) -> Story {
         self.repeatable = self.dice.one_in(2);
         let alone = self.dice.one_in(4);
-        let isolation =
-            if self.repeatable { Isolation::Repeatable } else { Isolation::Committed };
+        let isolation = if self.repeatable { Isolation::Repeatable } else { Isolation::Committed };
         self.trans.begin(isolation, alone, usize::MAX);
         self.views = 0;
         let mut savepoints: Vec<(Savepoint, Own)> = Vec::new();
@@ -525,7 +533,9 @@ impl Past<'_> {
     fn new(stories: &[Story], base: u64, last: u64) -> Past<'_> {
         let mut by: BTreeMap<u64, Vec<&Story>> = BTreeMap::new();
         for story in stories {
-            story.commit.map(|n| by.entry(n).or_default().push(story));
+            if let Some(n) = story.commit {
+                by.entry(n).or_default().push(story);
+            }
         }
         let mut states = vec![State::new()];
         for n in base + 1..=last {
@@ -623,7 +633,7 @@ fn play(seed: u64) -> HashMap<&'static str, u64> {
             .map(|who| {
                 let (round, killed, owners) = (&round, kills[who as usize].clone(), &owners);
                 s.spawn(move || {
-                    if seed % 3 != 0 {
+                    if !seed.is_multiple_of(3) {
                         with_pauses(seed * 100 + who);
                     }
                     let mut player = Player::new(round, who, seed * 1000 + who, killed.clone());
@@ -637,7 +647,7 @@ fn play(seed: u64) -> HashMap<&'static str, u64> {
                 })
             })
             .collect();
-        if seed % 2 == 0 {
+        if seed.is_multiple_of(2) {
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     let owners = owners.lock().unwrap().clone();
@@ -681,9 +691,22 @@ fn every_note_fits_the_states_that_were() {
         play(seed).into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
     }
     for what in [
-        "plain read", "row locked", "let go", "duplicate", "insert", "delete", "update",
-        "update that moves", "walk", "view in a walk", "timeout", "killed", "deadlock",
-        "conflict", "rollback", "commit",
+        "plain read",
+        "row locked",
+        "let go",
+        "duplicate",
+        "insert",
+        "delete",
+        "update",
+        "update that moves",
+        "walk",
+        "view in a walk",
+        "timeout",
+        "killed",
+        "deadlock",
+        "conflict",
+        "rollback",
+        "commit",
     ] {
         assert!(seen.get(what).is_some_and(|n| *n >= 10), "{what}: {:?}", seen.get(what));
     }

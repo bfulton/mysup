@@ -378,9 +378,7 @@ impl Buffer {
 /// change is.
 fn weigh(change: Option<Change>) -> (usize, usize, i64) {
     match change {
-        Some(Change::Row { len, replaces, .. }) => {
-            (1, len as usize + NUMBER, i64::from(!replaces))
-        }
+        Some(Change::Row { len, replaces, .. }) => (1, len as usize + NUMBER, i64::from(!replaces)),
         Some(Change::Gone) => (1, 0, -1),
         Some(Change::Entry { .. }) | None => (0, 0, 0),
     }

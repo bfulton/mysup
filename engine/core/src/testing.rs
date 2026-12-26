@@ -74,12 +74,13 @@ pub struct Calm;
 impl Client for Calm {}
 
 pub fn options() -> Options {
-    let mut o = Options::default();
-    o.sync = SyncPolicy::Always;
-    // Small, so that a short test sees seals, merges and partitions.
-    o.seal_bytes = 64 << 10;
-    o.partition_bytes = Some(256 << 10);
-    o
+    Options {
+        sync: SyncPolicy::Always,
+        // Small, so that a short test sees seals, merges and partitions.
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(256 << 10),
+        ..Options::default()
+    }
 }
 
 /// A store in a directory that goes with it.
@@ -156,7 +157,7 @@ impl Home {
             for value in &values {
                 assert!(run.push(value), "a record of a run");
             }
-            for name in run.finish().chunks_exact(4) {
+            for name in run.finish().as_chunks::<4>().0 {
                 assert!(entries[i].insert((key.clone(), name.to_vec())), "twice in a run");
             }
         }

@@ -164,10 +164,9 @@ impl Table {
         if *n == 0 || rest.len() != usize::from(*n) * 6 {
             return None;
         }
-        let index = |c: &[u8]| {
-            Index::new(word(&c[..4]).unwrap(), u16::from_le_bytes(c[4..].try_into().unwrap()))
-        };
-        Some(Table::new(rest.chunks_exact(6).map(index).collect(), 1))
+        let index =
+            |c: &[u8; 6]| Index::new(word(&c[..4]).unwrap(), u16::from_le_bytes([c[4], c[5]]));
+        Some(Table::new(rest.as_chunks().0.iter().map(index).collect(), 1))
     }
 
     pub fn rows(&self) -> i64 {
@@ -244,12 +243,9 @@ impl Table {
         if value.len() != self.indexes.len() * 16 {
             return false;
         }
-        let counted = value.chunks_exact(16);
-        self.set_counted(
-            counted
-                .map(|c| Counted { rows: long(&c[..8]).unwrap(), keys: long(&c[8..]).unwrap() })
-                .collect(),
-        );
+        let counted =
+            |c: &[u8; 16]| Counted { rows: long(&c[..8]).unwrap(), keys: long(&c[8..]).unwrap() };
+        self.set_counted(value.as_chunks().0.iter().map(counted).collect());
         true
     }
 

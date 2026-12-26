@@ -882,7 +882,7 @@ impl Trans {
         self.dice ^= self.dice << 13;
         self.dice ^= self.dice >> 17;
         self.dice ^= self.dice << 5;
-        if self.dice % LOOKS == 0 {
+        if self.dice.is_multiple_of(LOOKS) {
             self.grown.push((Key::new(run), name.len()));
         }
     }

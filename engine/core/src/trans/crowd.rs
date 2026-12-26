@@ -39,8 +39,7 @@ fn transfer(trans: &mut Trans, table: &Arc<Table>, dice: &mut Dice, n: u32, plai
     let (from, to) = (dice.roll(u64::from(n)) as u32, dice.roll(u64::from(n)) as u32);
     let mut refused = 0;
     loop {
-        let isolation =
-            if dice.one_in(2) { Isolation::Repeatable } else { Isolation::Committed };
+        let isolation = if dice.one_in(2) { Isolation::Repeatable } else { Isolation::Committed };
         trans.begin(isolation, false, usize::MAX);
         let mut once = || -> Result<(), Stop> {
             if plain {
@@ -109,9 +108,9 @@ fn a_sum_stays_what_it_is_in_every_view() {
                     let isolation =
                         if who == 0 { Isolation::Committed } else { Isolation::Repeatable };
                     trans.begin(isolation, false, usize::MAX);
-                    for index in 0..3 {
+                    for (index, of) in table.indexes.iter().enumerate() {
                         let mut rows = BTreeMap::new();
-                        let from = table.indexes[index].prefix.clone();
+                        let from = of.prefix.clone();
                         cursor.seek(index, &from, None, 0, Want::PLAIN);
                         while cursor.next(&mut trans, Some(&mut out)).unwrap().is_some() {
                             let row = Small::read(&out);

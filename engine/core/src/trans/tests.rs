@@ -79,7 +79,11 @@ impl Model {
             return Took::Refused;
         }
         self.twins[who].locks.insert(id, mode);
-        if own.is_some() { Took::Had } else { Took::New }
+        if own.is_some() {
+            Took::Had
+        } else {
+            Took::New
+        }
     }
 
     /// What a plain read sees, and the view it takes.
@@ -201,7 +205,11 @@ impl Players {
     }
 
     fn mode(&mut self) -> Mode {
-        if self.dice.one_in(3) { Mode::Shared } else { Mode::Exclusive }
+        if self.dice.one_in(3) {
+            Mode::Shared
+        } else {
+            Mode::Exclusive
+        }
     }
 
     fn row(&mut self, id: u32) -> Small {
@@ -581,7 +589,10 @@ impl Players {
         match (&expected, got) {
             (Ok(Some(row)), Ok(Some((key, name)))) => {
                 assert_eq!(Small::read(&out), *row);
-                assert_eq!((key, name), (row.at(&self.table, index), row.id.to_be_bytes().to_vec()));
+                assert_eq!(
+                    (key, name),
+                    (row.at(&self.table, index), row.id.to_be_bytes().to_vec())
+                );
                 assert!(cursor.next(trans, None).unwrap().is_none(), "it stands nowhere after");
                 self.note("last");
             }
@@ -687,12 +698,33 @@ fn transactions_are_as_the_model_has_them() {
         }
     });
     for what in [
-        "get", "get: changed", "get: timeout", "unlocked", "insert", "insert: duplicate",
-        "insert: changed", "insert: timeout", "update", "update: moved", "update: duplicate",
-        "delete", "scan", "scan, locking", "scan: changed", "scan: timeout",
-        "scan left in the middle", "last", "last of nothing", "back to a savepoint",
-        "statement undone", "undone, then over", "commit", "rollback", "again",
-        "a duplicate", "a duplicate others keep",
+        "get",
+        "get: changed",
+        "get: timeout",
+        "unlocked",
+        "insert",
+        "insert: duplicate",
+        "insert: changed",
+        "insert: timeout",
+        "update",
+        "update: moved",
+        "update: duplicate",
+        "delete",
+        "scan",
+        "scan, locking",
+        "scan: changed",
+        "scan: timeout",
+        "scan left in the middle",
+        "last",
+        "last of nothing",
+        "back to a savepoint",
+        "statement undone",
+        "undone, then over",
+        "commit",
+        "rollback",
+        "again",
+        "a duplicate",
+        "a duplicate others keep",
     ] {
         assert!(seen.get(what).is_some_and(|n| *n >= 10), "{what}: {:?}", seen.get(what));
     }
@@ -867,9 +899,8 @@ fn keys_that_are_not_the_tables_are_refused() {
     let mut trans = trans_of(&home);
     let row = small(7);
     let wrong = Err(Stop::Failed("a row's keys are not of this table".to_string()));
-    let mut insert = |key: &[u8], runs: &[u8]| {
-        trans.insert(&t, key, &row.image(), runs, Mode::Shared, NOW)
-    };
+    let mut insert =
+        |key: &[u8], runs: &[u8]| trans.insert(&t, key, &row.image(), runs, Mode::Shared, NOW);
     assert_eq!(insert(&row.key(&u), &row.runs(&t)), wrong);
     assert_eq!(insert(&row.key(&t), &row.runs(&u)), wrong);
     assert_eq!(insert(&row.key(&t)[..4], &row.runs(&t)), wrong);

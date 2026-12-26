@@ -169,7 +169,8 @@ mod tests {
     fn each_job_is_done_once_and_answered_to_its_owner() {
         const EACH: u64 = 3_000;
         let queue: Queue<u64, u64> = Queue::default();
-        let (at_work, groups, largest) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+        let (at_work, groups, largest) =
+            (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
         let done = Mutex::new(Vec::new());
         thread::scope(|s| {
             for who in 0..8 {
@@ -179,17 +180,22 @@ mod tests {
                     let seat = Arc::default();
                     for i in 0..EACH {
                         let job = who * EACH + i;
-                        let answer = queue.run(&seat, job, |_| 1, |jobs| {
-                            assert!(!at_work.swap(true, Ordering::SeqCst), "two at once");
-                            groups.fetch_add(1, Ordering::Relaxed);
-                            largest.fetch_max(jobs.len() as u64, Ordering::Relaxed);
-                            if jobs[0] % 50 == 0 {
-                                thread::sleep(Duration::from_micros(50));
-                            }
-                            done.lock().unwrap().extend(&jobs);
-                            at_work.store(false, Ordering::SeqCst);
-                            jobs.into_iter().map(|j| j * 2 + 1).collect()
-                        });
+                        let answer = queue.run(
+                            &seat,
+                            job,
+                            |_| 1,
+                            |jobs| {
+                                assert!(!at_work.swap(true, Ordering::SeqCst), "two at once");
+                                groups.fetch_add(1, Ordering::Relaxed);
+                                largest.fetch_max(jobs.len() as u64, Ordering::Relaxed);
+                                if jobs[0] % 50 == 0 {
+                                    thread::sleep(Duration::from_micros(50));
+                                }
+                                done.lock().unwrap().extend(&jobs);
+                                at_work.store(false, Ordering::SeqCst);
+                                jobs.into_iter().map(|j| j * 2 + 1).collect()
+                            },
+                        );
                         assert_eq!(answer, job * 2 + 1);
                     }
                 });

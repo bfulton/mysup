@@ -286,8 +286,8 @@ fn a_ring_of_waits_is_broken_at_its_lightest() {
         let locks = Locks::new(8);
         let o = owners(N as u64);
         let key = |i: usize| [b'k', (i % N) as u8];
-        for i in 0..N {
-            now(&locks, &o[i], &key(i), X).unwrap();
+        for (i, owner) in o.iter().enumerate() {
+            now(&locks, owner, &key(i), X).unwrap();
         }
         thread::scope(|s| {
             let asks: Vec<_> = (0..N)
@@ -308,8 +308,7 @@ fn a_ring_of_waits_is_broken_at_its_lightest() {
                 })
                 .collect();
             let got: Vec<_> = asks.into_iter().map(|a| a.join().unwrap()).collect();
-            let lost: Vec<usize> =
-                (0..N).filter(|i| got[*i] == Err(Refused::Deadlock)).collect();
+            let lost: Vec<usize> = (0..N).filter(|i| got[*i] == Err(Refused::Deadlock)).collect();
             assert_eq!(lost.len(), 1, "{got:?}");
             assert!(lost[0] == victim || victim == 9 && lost[0] < 2, "{lost:?} of {weights:?}");
             assert_eq!(got.iter().filter(|g| g.is_ok()).count(), N - 1);

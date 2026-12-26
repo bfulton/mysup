@@ -566,9 +566,10 @@ impl Store {
     /// fails, nobody may be told anything, and the server must not go on.
     fn reopen(&self, writer: &mut Writer) -> Res<u64> {
         drop(writer.db.take());
-        let opened = patiently(|| Db::open(&self.dir, self.options.clone()))
-            .map_err(text)
-            .and_then(|db| Ok((last_of(&db)?.ok_or("no commit number")?, db.reader().map_err(text)?, db)));
+        let opened =
+            patiently(|| Db::open(&self.dir, self.options.clone())).map_err(text).and_then(|db| {
+                Ok((last_of(&db)?.ok_or("no commit number")?, db.reader().map_err(text)?, db))
+            });
         match opened {
             Ok((last, reader, db)) => {
                 let mut template = self.template.lock().unwrap();
@@ -779,7 +780,13 @@ impl Store {
 
     /// Delete some of what is left of a dropped index, from `from` on.
     /// Whether that was the last of it.
-    fn purge_some(&self, reader: &Reader, id: u32, from: &mut Vec<u8>, ask: &mut usize) -> Res<bool> {
+    fn purge_some(
+        &self,
+        reader: &Reader,
+        id: u32,
+        from: &mut Vec<u8>,
+        ask: &mut usize,
+    ) -> Res<bool> {
         let to = past(&Index::new(id, 0).prefix).ok_or("an index past the last")?;
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(*ask + 1);
         let found = reader
@@ -885,7 +892,9 @@ fn purge_all(store: &Weak<Store>, purge: &Purge) {
                 }
                 Ok(false) => {}
                 Err(why) => {
-                    let what = format!("deleting a dropped index ({id}) failed, and is tried again: {why}");
+                    let what = format!(
+                        "deleting a dropped index ({id}) failed, and is tried again: {why}"
+                    );
                     store.host.log(Level::Warning, &what);
                     drop(store);
                     purge.pause(Duration::from_secs(10));
