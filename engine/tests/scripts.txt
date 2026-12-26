@@ -1,0 +1,580 @@
+# Scripts that beside_innodb.py runs on InnoDB and on MySup, step by step.
+#
+#   ## a name | the isolation levels to run it at, RR where none are given
+#   0: a statement before the sessions begin
+#   ab: a statement; and another            in session a, and then in b
+#   a: a statement => what MySup answers, where InnoDB answers otherwise
+#
+# {e} is the engine and {wait} its variable for how long a row is waited for.
+# Each script has a table of its own, t(id INT PRIMARY KEY, k INT NOT NULL,
+# v INT, KEY(k)), with the rows (1,10,1), (2,20,2) and (3,30,3).
+#
+# Every => is one of the differences docs/m3.md lists, by its name behind ;; or,
+# where it says so, a fault of InnoDB's.
+
+# -- the anomalies, after Hermitage -------------------------------------------
+
+## dirty write | RC RR
+ab: BEGIN
+a: UPDATE t SET v=11 WHERE id=1
+b: UPDATE t SET v=12 WHERE id=1
+a: UPDATE t SET v=21 WHERE id=2; COMMIT; SELECT * FROM t
+b: UPDATE t SET v=22 WHERE id=2; COMMIT
+ab: SELECT * FROM t
+
+## aborted read | RC RR
+ab: BEGIN
+a: UPDATE t SET v=101 WHERE id=1
+b: SELECT * FROM t
+a: ROLLBACK
+b: SELECT * FROM t; COMMIT
+
+## aborted read, uncommitted | RU
+ab: BEGIN
+a: UPDATE t SET v=101 WHERE id=1
+b: SELECT * FROM t => (1,10,1) (2,20,2) (3,30,3) ;; read uncommitted
+a: ROLLBACK
+b: SELECT * FROM t; COMMIT
+
+## intermediate read | RC RR
+ab: BEGIN
+a: UPDATE t SET v=101 WHERE id=1
+b: SELECT * FROM t
+a: UPDATE t SET v=11 WHERE id=1; COMMIT
+b: SELECT * FROM t; COMMIT; SELECT * FROM t
+
+## circular information | RC RR
+ab: BEGIN
+a: UPDATE t SET v=11 WHERE id=1
+b: UPDATE t SET v=22 WHERE id=2
+a: SELECT * FROM t WHERE id=2
+b: SELECT * FROM t WHERE id=1
+ab: COMMIT
+
+## observed transaction vanishes | RC RR
+abc: BEGIN
+a: UPDATE t SET v=11 WHERE id=1; UPDATE t SET v=19 WHERE id=2
+b: UPDATE t SET v=12 WHERE id=1
+a: COMMIT
+c: SELECT * FROM t
+b: UPDATE t SET v=18 WHERE id=2
+c: SELECT * FROM t
+b: COMMIT
+c: SELECT * FROM t; COMMIT
+
+## a predicate read twice | RC RR
+ab: BEGIN
+a: SELECT * FROM t WHERE v=30
+b: INSERT INTO t VALUES (4,40,30); COMMIT
+a: SELECT * FROM t WHERE v%3=0; COMMIT
+
+## a predicate written after a change under it | RC RR
+ab: BEGIN
+a: UPDATE t SET v=v+10
+b: DELETE FROM t WHERE v=2
+a: COMMIT
+b: SELECT * FROM t; COMMIT
+
+## lost update | RC RR
+ab: BEGIN; SELECT * FROM t WHERE id=1
+a: UPDATE t SET v=11 WHERE id=1
+b: UPDATE t SET v=11 WHERE id=1
+a: COMMIT
+b: COMMIT
+a: SELECT * FROM t
+
+## read skew | RC RR
+ab: BEGIN
+a: SELECT * FROM t WHERE id=1
+b: SELECT * FROM t WHERE id=1; SELECT * FROM t WHERE id=2; UPDATE t SET v=12 WHERE id=1; UPDATE t SET v=18 WHERE id=2; COMMIT
+a: SELECT * FROM t WHERE id=2; COMMIT
+
+## read skew, a predicate | RC RR
+ab: BEGIN
+a: SELECT * FROM t WHERE v%5=0
+b: UPDATE t SET v=12 WHERE v=1; COMMIT
+a: SELECT * FROM t WHERE v%3=0; COMMIT
+
+## read skew, a write predicate | RC RR
+ab: BEGIN
+a: SELECT * FROM t WHERE id=1
+b: SELECT * FROM t; UPDATE t SET v=12 WHERE id=1; UPDATE t SET v=18 WHERE id=2; COMMIT
+a: DELETE FROM t WHERE v=2; SELECT * FROM t; COMMIT; SELECT * FROM t
+
+## write skew | RC RR
+ab: BEGIN; SELECT * FROM t WHERE id IN (1,2)
+a: UPDATE t SET v=11 WHERE id=1
+b: UPDATE t SET v=21 WHERE id=2
+ab: COMMIT
+a: SELECT * FROM t
+
+## write skew, a predicate | RC RR
+ab: BEGIN; SELECT * FROM t WHERE v%3=0
+a: INSERT INTO t VALUES (4,40,30)
+b: INSERT INTO t VALUES (5,50,42)
+ab: COMMIT
+a: SELECT * FROM t WHERE v%3=0
+
+# -- views ----------------------------------------------------------------------
+
+## the view is made by the first plain read | RC RR
+a: BEGIN
+b: UPDATE t SET v=100 WHERE id=1
+a: SELECT * FROM t WHERE id=1
+b: UPDATE t SET v=200 WHERE id=1; INSERT INTO t VALUES (4,40,4); DELETE FROM t WHERE id=2
+a: SELECT * FROM t; SELECT v FROM t WHERE id=1; SELECT id FROM t FORCE INDEX(k) WHERE k>5; COMMIT; SELECT * FROM t
+
+## a locking read makes no view | RC RR
+a: BEGIN; SELECT * FROM t WHERE id=3 FOR UPDATE
+b: UPDATE t SET v=100 WHERE id=1
+a: SELECT * FROM t WHERE id=1 FOR UPDATE; UPDATE t SET v=v+1 WHERE id=1; SELECT * FROM t; COMMIT
+
+## a write makes no view | RC RR
+a: BEGIN; UPDATE t SET v=33 WHERE id=3
+b: UPDATE t SET v=100 WHERE id=1
+a: UPDATE t SET v=v+1 WHERE id=1; COMMIT; SELECT * FROM t
+
+## own changes are seen by a view from before them | RC RR
+a: BEGIN; SELECT * FROM t; UPDATE t SET v=v+1; INSERT INTO t VALUES (0,5,0),(4,40,4); DELETE FROM t WHERE id=2; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>0; SELECT COUNT(*) FROM t; ROLLBACK; SELECT * FROM t
+
+## a consistent snapshot | RC RR
+a: START TRANSACTION WITH CONSISTENT SNAPSHOT
+b: UPDATE t SET v=100 WHERE id=1
+a: SELECT * FROM t; COMMIT
+
+## a changed row under a view: every way to ask for it | RC RR
+0: CREATE TABLE o(id INT PRIMARY KEY, v INT) ENGINE={e}; INSERT INTO o VALUES (1,1)
+a: BEGIN; SELECT * FROM o
+b: UPDATE t SET v=100 WHERE id=1
+a: SELECT * FROM t WHERE id=1; UPDATE t SET v=v+1 WHERE id=1; SELECT * FROM t; ROLLBACK
+a: BEGIN; SELECT * FROM o
+b: UPDATE t SET v=101 WHERE id=1
+a: SELECT * FROM t WHERE id=1 FOR UPDATE; ROLLBACK
+a: BEGIN; SELECT * FROM o
+b: UPDATE t SET v=102 WHERE id=1
+a: SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE; ROLLBACK
+a: BEGIN; SELECT * FROM o
+b: UPDATE t SET v=103 WHERE id=1
+a: DELETE FROM t WHERE id=1; ROLLBACK
+a: BEGIN; SELECT * FROM o
+b: UPDATE t SET v=104 WHERE id=1
+a: REPLACE INTO t VALUES (1,1,1); ROLLBACK
+a: BEGIN; SELECT * FROM o
+b: UPDATE t SET v=105 WHERE id=1
+a: INSERT INTO t VALUES (1,1,1) ON DUPLICATE KEY UPDATE v=0; ROLLBACK
+a: SELECT * FROM t
+
+## a row that has come to the key since the view | RR
+a: BEGIN; SELECT * FROM t
+b: UPDATE t SET k=20 WHERE id=1
+a: UPDATE t SET v=0 WHERE k=20 => ok 1 ;; a view's rows
+
+## a row changed and changed back is changed | RC RR
+a: BEGIN; SELECT * FROM t
+b: UPDATE t SET v=100 WHERE id=1; UPDATE t SET v=1 WHERE id=1
+a: UPDATE t SET v=v+1 WHERE id=1; ROLLBACK
+
+## a row deleted since the view | RC RR
+a: BEGIN; SELECT * FROM t
+b: DELETE FROM t WHERE id=1
+a: SELECT * FROM t WHERE id=1; SELECT * FROM t WHERE id=1 FOR UPDATE; ROLLBACK; SELECT * FROM t WHERE id=1
+
+## a row deleted since the view is inserted | RC RR
+a: BEGIN; SELECT * FROM t
+b: DELETE FROM t WHERE id=1
+a: INSERT INTO t VALUES (1,1,1); ROLLBACK; SELECT * FROM t
+
+## a row inserted since the view | RC RR
+a: BEGIN; SELECT * FROM t
+b: INSERT INTO t VALUES (4,40,4)
+a: INSERT INTO t VALUES (4,4,4); ROLLBACK; SELECT * FROM t
+
+## a row inserted since the view is updated by its key | RC RR
+a: BEGIN; SELECT * FROM t
+b: INSERT INTO t VALUES (4,40,4)
+a: UPDATE t SET v=0 WHERE id=4; SELECT * FROM t; ROLLBACK
+
+## a conflict ends the transaction | RR
+a: BEGIN; INSERT INTO t VALUES (9,9,9); SELECT * FROM t
+b: UPDATE t SET v=100 WHERE id=1
+a: UPDATE t SET v=v+1 WHERE id=1; SELECT * FROM t; COMMIT; SELECT * FROM t
+
+## a table made after the view | RR
+a: BEGIN; SELECT * FROM t
+b: CREATE TABLE n(id INT PRIMARY KEY) ENGINE={e}; INSERT INTO n VALUES (1)
+a: SELECT * FROM n; SELECT * FROM t; COMMIT; SELECT * FROM n
+
+## a table altered after the view | RR
+0: CREATE TABLE o(id INT PRIMARY KEY, v INT) ENGINE={e}; INSERT INTO o VALUES (1,1)
+a: BEGIN; SELECT * FROM t
+b: ALTER TABLE o ADD COLUMN w INT DEFAULT 5, ALGORITHM=COPY
+a: SELECT * FROM o; COMMIT; SELECT * FROM o
+
+# -- locks ------------------------------------------------------------------------
+
+## readers do not wait for writers | RU RC RR
+a: BEGIN; UPDATE t SET v=100; DELETE FROM t WHERE id=2; INSERT INTO t VALUES (4,40,4)
+b: SELECT id FROM t WHERE id IN (1,3)
+a: COMMIT
+b: SELECT * FROM t
+
+## shared locks go together, exclusive ones do not
+abc: BEGIN
+a: SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+b: SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+c: SELECT * FROM t WHERE id=1 FOR UPDATE
+a: COMMIT
+b: COMMIT
+c: UPDATE t SET v=5 WHERE id=1; COMMIT
+a: SELECT * FROM t
+
+## a shared lock is made exclusive before those who wait
+abc: BEGIN
+a: SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+b: SELECT * FROM t WHERE id=1 FOR UPDATE
+a: UPDATE t SET v=100 WHERE id=1; COMMIT
+b: COMMIT
+
+## two who share a lock and both want it whole
+ab: BEGIN; SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+a: UPDATE t SET v=100 WHERE id=1
+b: UPDATE t SET v=200 WHERE id=1
+ab: COMMIT
+a: SELECT * FROM t
+
+## a shared lock behind one who waits for the whole
+abc: BEGIN
+a: SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+b: SELECT * FROM t WHERE id=1 FOR UPDATE
+c: SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+a: COMMIT
+b: COMMIT
+c: COMMIT
+
+## first come, first served
+abcd: BEGIN
+a: UPDATE t SET v=1 WHERE id=1
+b: UPDATE t SET v=v*10+2 WHERE id=1
+c: UPDATE t SET v=v*10+3 WHERE id=1
+d: UPDATE t SET v=v*10+4 WHERE id=1
+a: COMMIT
+b: COMMIT
+c: COMMIT
+d: COMMIT; SELECT * FROM t
+
+## a deadlock: the one that changed less gives way
+ab: BEGIN
+a: UPDATE t SET v=11 WHERE id=1; INSERT INTO t VALUES (11,1,1),(12,1,1),(13,1,1)
+b: UPDATE t SET v=22 WHERE id=2
+a: UPDATE t SET v=12 WHERE id=2
+b: UPDATE t SET v=21 WHERE id=1
+a: COMMIT
+b: SELECT v FROM t WHERE id=2; UPDATE t SET v=0 WHERE id=3; COMMIT; SELECT * FROM t
+
+## a deadlock: the one that waits gives way when it changed less
+ab: BEGIN
+a: UPDATE t SET v=11 WHERE id=1
+b: UPDATE t SET v=22 WHERE id=2; INSERT INTO t VALUES (11,1,1),(12,1,1),(13,1,1)
+a: UPDATE t SET v=12 WHERE id=2
+b: UPDATE t SET v=21 WHERE id=1; COMMIT
+a: COMMIT; SELECT * FROM t
+
+## a deadlock of three
+abc: BEGIN
+a: UPDATE t SET v=11 WHERE id=1; INSERT INTO t VALUES (11,1,1),(12,1,1),(13,1,1)
+b: UPDATE t SET v=22 WHERE id=2; INSERT INTO t VALUES (21,1,1),(22,1,1),(23,1,1)
+c: UPDATE t SET v=33 WHERE id=3
+a: UPDATE t SET v=0 WHERE id=2
+b: UPDATE t SET v=0 WHERE id=3
+c: UPDATE t SET v=0 WHERE id=1
+b: COMMIT
+a: COMMIT
+c: COMMIT; SELECT * FROM t
+
+## a deadlock in autocommit against a transaction
+a: BEGIN; UPDATE t SET v=11 WHERE id=3; INSERT INTO t VALUES (11,1,1),(12,1,1),(13,1,1),(14,1,1)
+b: UPDATE t SET v=22 WHERE id IN (1,3)
+a: UPDATE t SET v=12 WHERE id=1; COMMIT
+b: SELECT * FROM t
+
+## a wait that takes too long
+ab: SET {wait}=1
+a: BEGIN; UPDATE t SET v=11 WHERE id=1
+b: BEGIN; UPDATE t SET v=22 WHERE id=2; UPDATE t SET v=21 WHERE id=1
++1.2
+b: SELECT * FROM t; COMMIT
+a: COMMIT; SELECT * FROM t
+
+## a wait that takes too long, in autocommit
+ab: SET {wait}=1
+a: BEGIN; UPDATE t SET v=11 WHERE id=3
+b: UPDATE t SET v=v+100
++1.2
+b: SELECT * FROM t
+a: COMMIT; SELECT * FROM t
+
+## NOWAIT, WAIT and SKIP LOCKED
+a: BEGIN; SELECT * FROM t WHERE id=2 FOR UPDATE
+b: SELECT * FROM t WHERE id=2 FOR UPDATE NOWAIT; SELECT * FROM t WHERE id=2 LOCK IN SHARE MODE NOWAIT; SELECT * FROM t WHERE id=1 FOR UPDATE NOWAIT
+b: SELECT * FROM t FOR UPDATE SKIP LOCKED; SELECT * FROM t WHERE k>5 LOCK IN SHARE MODE SKIP LOCKED; SELECT * FROM t WHERE id=2 FOR UPDATE SKIP LOCKED
+b: SELECT * FROM t WHERE id=2 FOR UPDATE WAIT 1
++1.2
+b: SELECT * FROM t WHERE id=2
+a: COMMIT
+b: SELECT * FROM t WHERE id=2 FOR UPDATE NOWAIT
+
+## a row that is not there is locked by its key
+a: BEGIN; SELECT * FROM t WHERE id=7 FOR UPDATE
+b: INSERT INTO t VALUES (7,7,7)
+a: COMMIT
+b: SELECT * FROM t
+
+## an insert waits for one of the same key | RC RR
+a: BEGIN; INSERT INTO t VALUES (7,7,7)
+b: INSERT INTO t VALUES (7,8,8)
+a: COMMIT
+b: SELECT * FROM t
+
+## an insert waits for one of the same key that goes back | RC RR
+a: BEGIN; INSERT INTO t VALUES (7,7,7)
+b: INSERT INTO t VALUES (7,8,8)
+a: ROLLBACK
+b: SELECT * FROM t
+
+## an insert waits for a delete of the same key | RC RR
+a: BEGIN; DELETE FROM t WHERE id=1
+b: INSERT INTO t VALUES (1,8,8)
+a: COMMIT
+b: SELECT * FROM t
+
+## an update that finds its row deleted | RC RR
+a: BEGIN; DELETE FROM t WHERE id=1
+b: UPDATE t SET v=100 WHERE id=1
+a: COMMIT
+b: SELECT * FROM t
+
+## an update by an index whose key has gone | RC RR
+a: BEGIN; UPDATE t SET k=99 WHERE id=1
+b: UPDATE t SET v=100 WHERE k=10
+a: COMMIT
+b: SELECT * FROM t
+
+## an update by an index whose key has come | RC RR
+a: BEGIN; UPDATE t SET k=10 WHERE id=3
+b: UPDATE t SET v=v+100 WHERE k=10 => ok 1 ;; no gap locks
+a: COMMIT => ok 0
+b: SELECT * FROM t => (1,10,101) (2,20,2) (3,10,3)
+
+## an update waits, and reads what the other left | RC RR
+a: BEGIN; UPDATE t SET v=v+10 WHERE id=1
+b: UPDATE t SET v=v*2 WHERE id=1
+a: COMMIT
+b: SELECT * FROM t
+
+## locks stay after ROLLBACK TO and after a failed statement
+a: BEGIN; SAVEPOINT s; UPDATE t SET v=100 WHERE id=1; ROLLBACK TO s; INSERT INTO t VALUES (2,2,2)
+b: UPDATE t SET v=200 WHERE id=1
+c: UPDATE t SET v=200 WHERE id=2
+d: SELECT * FROM t WHERE id=2 LOCK IN SHARE MODE
+a: COMMIT
+bcd: SELECT * FROM t
+
+## the row that failed an INSERT IGNORE stays locked
+a: BEGIN; INSERT IGNORE INTO t VALUES (2,2,2),(5,5,5)
+c: UPDATE t SET v=200 WHERE id=2
+a: COMMIT
+c: SELECT * FROM t
+
+## a row that does not match keeps no lock | RC
+a: BEGIN; UPDATE t SET v=100 WHERE v=2
+b: UPDATE t SET v=200 WHERE id=1; UPDATE t SET v=200 WHERE id=3; UPDATE t SET v=200 WHERE id=2
+a: COMMIT
+b: SELECT * FROM t
+
+## what is behind a range is not locked | RC
+a: BEGIN; SELECT * FROM t WHERE id BETWEEN 1 AND 2 FOR UPDATE; SELECT * FROM t WHERE k<20 FOR UPDATE
+b: UPDATE t SET v=200 WHERE id=3
+a: COMMIT
+
+## KILL QUERY of one that waits
+a: BEGIN; UPDATE t SET v=11 WHERE id=1
+b: BEGIN; UPDATE t SET v=22 WHERE id=2; UPDATE t SET v=12 WHERE id=1
+c: KILL QUERY {b}
+b: SELECT * FROM t; COMMIT
+a: COMMIT; SELECT * FROM t
+
+## KILL of one that waits lets its locks go
+a: BEGIN; UPDATE t SET v=11 WHERE id=1
+b: BEGIN; UPDATE t SET v=22 WHERE id=2; UPDATE t SET v=12 WHERE id=1
+c: KILL {b}; UPDATE t SET v=v+5 WHERE id=2
+a: COMMIT; SELECT * FROM t
+
+# -- statements ---------------------------------------------------------------------
+
+## a failed statement is undone, the transaction goes on
+a: BEGIN; INSERT INTO t VALUES (4,40,4); INSERT INTO t VALUES (5,50,5),(1,1,1); UPDATE t SET id=5-id; SELECT * FROM t; UPDATE t SET v=v+1; COMMIT; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>0
+
+## a failed statement in autocommit
+a: INSERT INTO t VALUES (5,50,5),(1,1,1); SELECT * FROM t; UPDATE t SET id=id+1; SELECT * FROM t; UPDATE t SET id=id+1 ORDER BY id DESC; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>0
+
+## INSERT IGNORE, REPLACE and ON DUPLICATE KEY UPDATE
+a: INSERT IGNORE INTO t VALUES (1,0,0),(4,40,4),(4,0,0),(5,50,5); REPLACE INTO t VALUES (1,11,11),(6,60,6),(6,61,61); INSERT INTO t VALUES (1,0,0),(7,70,7),(7,0,0) ON DUPLICATE KEY UPDATE v=v+100, k=VALUES(k)+1; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>=0
+a: BEGIN; REPLACE INTO t VALUES (1,12,12); INSERT INTO t VALUES (1,0,0) ON DUPLICATE KEY UPDATE id=100; INSERT INTO t VALUES (2,0,0) ON DUPLICATE KEY UPDATE id=100; SELECT * FROM t; COMMIT; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>=0
+a: INSERT INTO t VALUES (3,0,0) ON DUPLICATE KEY UPDATE v=v; INSERT IGNORE INTO t VALUES (3,0,0); REPLACE INTO t VALUES (3,30,3); SELECT ROW_COUNT()
+
+## statements that read what they write
+a: INSERT INTO t SELECT id+10,k,v FROM t; INSERT INTO t SELECT id+100,k+1,v FROM t WHERE k<25; UPDATE t SET k=k+1000; UPDATE t SET k=k+1000 WHERE k>1000; UPDATE t SET k=k+1 WHERE k BETWEEN 2010 AND 2020; UPDATE t SET id=id+1000 WHERE id>2; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>=0
+a: DELETE FROM t WHERE id IN (SELECT * FROM (SELECT id FROM t WHERE v=2) x); UPDATE t SET v=(SELECT MAX(v) FROM (SELECT * FROM t) y)+1 WHERE id<2; SELECT * FROM t; DELETE FROM t; SELECT * FROM t; INSERT INTO t VALUES (1,1,1); SELECT * FROM t
+
+## statements over two tables
+0: CREATE TABLE o(id INT PRIMARY KEY, w INT) ENGINE={e}; INSERT INTO o VALUES (1,100),(3,300),(5,500)
+a: UPDATE t JOIN o USING(id) SET t.v=o.w, o.w=o.w+1; SELECT * FROM t; SELECT * FROM o; UPDATE t JOIN o USING(id) SET t.id=t.id+10, o.w=0; SELECT * FROM t; DELETE t,o FROM t JOIN o ON o.id=t.id-10; SELECT * FROM t; SELECT * FROM o; UPDATE t SET v=(SELECT SUM(w) FROM o); SELECT * FROM t
+a: INSERT INTO o SELECT id,v FROM t ON DUPLICATE KEY UPDATE w=-1; SELECT * FROM o; DELETE FROM t WHERE id IN (SELECT id FROM o); SELECT * FROM t; SELECT * FROM o LEFT JOIN t USING(id)
+
+## an update with an order and a limit
+a: UPDATE t SET v=0 ORDER BY id DESC LIMIT 2; SELECT * FROM t; DELETE FROM t ORDER BY k LIMIT 1; SELECT * FROM t; UPDATE t SET id=id-1 ORDER BY id; SELECT * FROM t
+
+## identical images
+a: UPDATE t SET v=v; UPDATE t SET v=1; UPDATE t SET v=1; BEGIN; UPDATE t SET v=1 WHERE id=2
+b: UPDATE t SET v=7 WHERE id=2
+a: COMMIT
+b: SELECT * FROM t
+
+## no rows known yet and rows there
+0: CREATE TABLE n(id INT PRIMARY KEY, v INT) ENGINE={e}
+a: BEGIN; INSERT INTO n VALUES (1,1),(2,2),(3,3); UPDATE n SET v=v+1; DELETE FROM n WHERE v=3; SELECT * FROM n; COMMIT; SELECT * FROM n; BEGIN; DELETE FROM n; UPDATE n SET v=0; SELECT * FROM n; ROLLBACK; SELECT * FROM n
+
+## the ends of a range and of the table
+0: CREATE TABLE n(a TINYINT NOT NULL, b TINYINT UNSIGNED NOT NULL, v INT, PRIMARY KEY(a,b), KEY(b)) ENGINE={e}; INSERT INTO n VALUES (127,255,1),(127,0,2),(-128,0,3),(-128,255,4),(0,0,5),(0,128,6)
+a: SELECT * FROM n; SELECT * FROM n WHERE a=127; SELECT * FROM n WHERE a>=127; SELECT * FROM n WHERE a>127; SELECT * FROM n WHERE a<=-128; SELECT * FROM n WHERE a=127 AND b>=255; SELECT a,b FROM n WHERE b=255; SELECT a,b FROM n WHERE b>=255; SELECT a,b FROM n WHERE b>254; SELECT MAX(a),MIN(a),MAX(b),MIN(b) FROM n; SELECT MAX(b) FROM n WHERE a=0; SELECT MAX(b) FROM n WHERE a=127; SELECT MAX(b) FROM n WHERE a=5; SELECT MAX(a) FROM n WHERE a<127; SELECT MAX(a) FROM n WHERE a<=0; SELECT MIN(a) FROM n WHERE a>0
+a: UPDATE n SET b=b-1 WHERE a=127 AND b=255; DELETE FROM n WHERE a=-128 AND b<=0; SELECT * FROM n; SELECT DISTINCT a FROM n; SELECT a,MAX(b),MIN(b) FROM n GROUP BY a
+
+## what others put into a range that is locked | RR
+a: BEGIN; SELECT * FROM t WHERE id>=2 FOR UPDATE
+b: INSERT INTO t VALUES (9,90,9) => ok 1 ;; no gap locks
+a: COMMIT => ok 0
+
+## MAX and MIN among own changes | RC RR
+a: BEGIN; INSERT INTO t VALUES (10,100,10); SELECT MAX(id),MAX(k) FROM t; DELETE FROM t WHERE id IN (3,10); SELECT MAX(id),MAX(k),MIN(id) FROM t; UPDATE t SET k=5 WHERE id=2; SELECT MAX(k),MIN(k) FROM t
+b: INSERT INTO t VALUES (20,200,20); SELECT MAX(id),MAX(k) FROM t
+a: SELECT MAX(id),MAX(k) FROM t; COMMIT; SELECT MAX(id),MAX(k) FROM t; SELECT MAX(id) FROM t FOR UPDATE; SELECT MAX(id) FROM t WHERE id<20 FOR UPDATE
+
+# -- savepoints --------------------------------------------------------------------
+
+## savepoints, one inside the other
+a: BEGIN; INSERT INTO t VALUES (4,40,4); SAVEPOINT s; UPDATE t SET v=v+10; SAVEPOINT u; DELETE FROM t WHERE id<3; SELECT * FROM t; ROLLBACK TO u; SELECT * FROM t; ROLLBACK TO s; SELECT * FROM t; ROLLBACK TO u; UPDATE t SET v=0 WHERE id=1; ROLLBACK TO s; SELECT * FROM t; COMMIT; SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>0
+
+## a savepoint's name taken again, and released
+a: BEGIN; SAVEPOINT s; INSERT INTO t VALUES (4,40,4); SAVEPOINT s; INSERT INTO t VALUES (5,50,5); ROLLBACK TO s; SELECT * FROM t; RELEASE SAVEPOINT s; ROLLBACK TO s; SAVEPOINT x; DELETE FROM t; SAVEPOINT y; RELEASE SAVEPOINT x; ROLLBACK TO y; SELECT * FROM t; ROLLBACK; SELECT * FROM t
+
+## a savepoint from before the engine was used
+a: BEGIN; SAVEPOINT s; INSERT INTO t VALUES (4,40,4); ROLLBACK TO s; SELECT * FROM t; INSERT INTO t VALUES (5,50,5); ROLLBACK TO s; INSERT INTO t VALUES (6,60,6); COMMIT; SELECT * FROM t
+
+## a savepoint and the view | RC RR
+a: BEGIN; SAVEPOINT s; SELECT * FROM t
+b: UPDATE t SET v=100 WHERE id=1
+a: ROLLBACK TO s; SELECT * FROM t; COMMIT
+
+## a savepoint, a failed statement, and back
+a: BEGIN; INSERT INTO t VALUES (4,40,4); SAVEPOINT s; INSERT INTO t VALUES (5,50,5); INSERT INTO t VALUES (6,60,6),(4,1,1); SELECT * FROM t; ROLLBACK TO s; INSERT INTO t VALUES (6,60,6); COMMIT; SELECT * FROM t
+
+# -- the server's own ways -------------------------------------------------------------
+
+## autocommit off, and implicit commits
+a: SET autocommit=0; INSERT INTO t VALUES (4,40,4)
+b: SELECT * FROM t
+a: SET autocommit=1
+b: SELECT * FROM t
+a: BEGIN; INSERT INTO t VALUES (5,50,5); CREATE TABLE n(id INT PRIMARY KEY) ENGINE={e}; ROLLBACK; SELECT * FROM t; BEGIN; INSERT INTO t VALUES (6,60,6); BEGIN; ROLLBACK; SELECT * FROM t
+
+## a read-only transaction
+a: START TRANSACTION READ ONLY; SELECT * FROM t; UPDATE t SET v=0; SELECT * FROM t WHERE id=1 FOR UPDATE; COMMIT; SELECT * FROM t
+
+## a connection that ends lets everything go
+a: BEGIN; UPDATE t SET v=100; INSERT INTO t VALUES (4,40,4)
+b: UPDATE t SET v=v+5 WHERE id=1
+a: \quit
+b: SELECT * FROM t
+
+## LOCK TABLES
+a: LOCK TABLES t WRITE; UPDATE t SET v=v+1; INSERT INTO t VALUES (1,1,1); INSERT INTO t VALUES (4,40,4); SELECT * FROM t
+b: SELECT * FROM t WHERE id=4
+a: UNLOCK TABLES
+a: LOCK TABLES t READ; SELECT * FROM t WHERE id=1; UPDATE t SET v=0
+b: UPDATE t SET v=v+1 WHERE id=1
+a: SELECT * FROM t WHERE id=1; UNLOCK TABLES
+b: SELECT * FROM t
+
+## LOCK TABLES without autocommit
+a: SET autocommit=0; LOCK TABLES t WRITE; UPDATE t SET v=v+1; ROLLBACK; SELECT * FROM t; UPDATE t SET v=v+10; COMMIT; UNLOCK TABLES
+b: SELECT * FROM t
+
+## a trigger
+0: CREATE TABLE l(n INT AUTO_INCREMENT PRIMARY KEY, id INT, v INT) ENGINE={e}; CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW INSERT INTO l VALUES (NULL, NEW.id, NEW.v); CREATE TRIGGER h BEFORE UPDATE ON t FOR EACH ROW BEGIN INSERT INTO l VALUES (NULL, OLD.id, OLD.v)\; SET NEW.v=NEW.v*2\; END; CREATE TRIGGER i AFTER DELETE ON t FOR EACH ROW INSERT INTO l VALUES (OLD.id, OLD.id, -1)
+a: INSERT INTO t VALUES (4,40,4),(5,50,5); UPDATE t SET v=v+1 WHERE id>3; SELECT * FROM t; SELECT * FROM l; INSERT INTO t VALUES (6,60,6),(1,1,1); SELECT * FROM t; SELECT id,v FROM l; DELETE FROM t WHERE id IN (4,5); SELECT * FROM t; SELECT id,v FROM l
+a: BEGIN; DELETE FROM t; SELECT id,v FROM l; ROLLBACK; SELECT * FROM t; SELECT id,v FROM l
+
+## a stored function that writes, and one that goes on after an error
+0: CREATE FUNCTION f(x INT) RETURNS INT MODIFIES SQL DATA BEGIN INSERT INTO t VALUES (x,x,x)\; RETURN x\; END; CREATE FUNCTION g(x INT) RETURNS INT MODIFIES SQL DATA BEGIN DECLARE CONTINUE HANDLER FOR 1062 SET @d=x\; INSERT INTO t VALUES (x,x,x),(1,1,1)\; INSERT INTO t VALUES (x+1,x,x)\; RETURN x\; END
+a: SELECT f(4),f(5); SELECT * FROM t; SELECT f(6),f(1); SELECT * FROM t; SELECT f(id+20) FROM t; SELECT * FROM t; BEGIN; SELECT f(50); ROLLBACK; SELECT * FROM t; SELECT g(60); SELECT * FROM t; SELECT k,id FROM t FORCE INDEX(k) WHERE k>0
+
+## a procedure with a savepoint and a handler
+0: CREATE PROCEDURE p() BEGIN DECLARE CONTINUE HANDLER FOR 1062 ROLLBACK TO s\; START TRANSACTION\; INSERT INTO t VALUES (4,40,4)\; SAVEPOINT s\; INSERT INTO t VALUES (5,50,5)\; INSERT INTO t VALUES (6,60,6),(1,1,1)\; INSERT INTO t VALUES (7,70,7)\; COMMIT\; END
+a: CALL p(); SELECT * FROM t; CALL p(); SELECT * FROM t
+
+## a cursor over a table that changes under it
+0: CREATE PROCEDURE p() BEGIN DECLARE x,done INT DEFAULT 0\; DECLARE c CURSOR FOR SELECT id FROM t\; DECLARE CONTINUE HANDLER FOR NOT FOUND SET done=1\; OPEN c\; REPEAT FETCH c INTO x\; IF NOT done THEN INSERT INTO t VALUES (x+100,x,x)\; DELETE FROM t WHERE id=x\; END IF\; UNTIL done END REPEAT\; CLOSE c\; END
+a: BEGIN; CALL p(); SELECT * FROM t; COMMIT; SELECT * FROM t
+
+## prepared statements
+a: PREPARE s FROM 'UPDATE t SET v=v+? WHERE id=?'; SET @x=5, @y=2; EXECUTE s USING @x,@y; EXECUTE s USING @x,@y; SELECT * FROM t; PREPARE r FROM 'SELECT * FROM t WHERE k BETWEEN ? AND ?'; SET @x=10, @y=20; EXECUTE r USING @x,@y; SET @y=5; EXECUTE r USING @x,@y
+
+## END_COPY of an INSERT ... SELECT ends no transaction
+0: CREATE TABLE o(id INT PRIMARY KEY, k INT, v INT) ENGINE={e}; INSERT INTO o VALUES (11,1,1),(12,2,2)
+a: BEGIN; INSERT INTO t VALUES (7,7,7); INSERT INTO t SELECT * FROM o
+b: SELECT * FROM t
+a: ROLLBACK; SELECT * FROM t; BEGIN; INSERT INTO t VALUES (7,7,7); INSERT INTO t SELECT * FROM o; INSERT INTO t SELECT id-10,k,v FROM o; SELECT * FROM t; COMMIT; SELECT * FROM t
+
+## CREATE TABLE ... SELECT
+a: CREATE TABLE n(PRIMARY KEY(id)) ENGINE={e} SELECT * FROM t; SELECT * FROM n; CREATE TABLE m(PRIMARY KEY(k)) ENGINE={e} SELECT 1 k FROM t; SELECT * FROM m; CREATE TABLE m(PRIMARY KEY(k)) ENGINE={e} IGNORE SELECT 1 k, id FROM t => ok 1 ;; InnoDB keeps the last row, and IGNORE is to keep the first
+a: SELECT * FROM m => (1,1)
+a: CREATE OR REPLACE TABLE m(PRIMARY KEY(k)) ENGINE={e} REPLACE SELECT 1 k, id FROM t; SELECT * FROM m; CREATE TABLE l LIKE t; INSERT INTO l SELECT * FROM t; SELECT * FROM l
+
+## TRUNCATE, DROP and RENAME
+0: CREATE TABLE o(id INT PRIMARY KEY) ENGINE={e}; INSERT INTO o VALUES (1),(2)
+a: TRUNCATE t; SELECT * FROM t; INSERT INTO t VALUES (1,1,1); SELECT * FROM t; RENAME TABLE t TO x, o TO t, x TO o; SELECT * FROM t; SELECT * FROM o; RENAME TABLE o TO t; DROP TABLE t; SELECT * FROM t; CREATE TABLE t(id INT PRIMARY KEY, k INT NOT NULL, v INT, KEY(k)) ENGINE={e}; SELECT * FROM t; INSERT INTO t VALUES (3,3,3); SELECT * FROM t
+
+## DDL waits for a transaction that used the table
+a: BEGIN; UPDATE t SET v=100 WHERE id=1
+b: ALTER TABLE t ADD COLUMN w INT DEFAULT 5, ALGORITHM=COPY
+a: SELECT * FROM t WHERE id=1; COMMIT
+b: SELECT * FROM t
+
+## ALTER
+a: ALTER TABLE t ADD COLUMN w INT NOT NULL DEFAULT 5 AFTER id, ALGORITHM=COPY; SELECT * FROM t; ALTER TABLE t ADD KEY w(w,k), ALGORITHM=COPY; SELECT id FROM t FORCE INDEX(w) WHERE w=5 AND k>10; ALTER TABLE t DROP KEY k, ALGORITHM=COPY; SELECT * FROM t; ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY(k), ALGORITHM=COPY; SELECT * FROM t; ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY(w), ALGORITHM=COPY; SELECT * FROM t; ALTER TABLE t MODIFY k BIGINT NOT NULL; SELECT * FROM t; ALTER TABLE t RENAME TO n, ADD COLUMN x INT, ALGORITHM=COPY; SELECT * FROM n
+
+## a table of the other engine in the same transaction
+0: CREATE TABLE o(id INT PRIMARY KEY, v INT) ENGINE=InnoDB; INSERT INTO o VALUES (1,1)
+a: BEGIN; UPDATE t SET v=100 WHERE id=1; UPDATE o SET v=100; ROLLBACK; SELECT * FROM t; SELECT * FROM o; BEGIN; UPDATE t SET v=100 WHERE id=1; UPDATE o SET v=100; COMMIT; SELECT * FROM t; SELECT * FROM o
+
+# -- AUTO_INCREMENT ---------------------------------------------------------------------
+
+## AUTO_INCREMENT, the numbers
+0: CREATE TABLE n(id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE={e} AUTO_INCREMENT=7
+a: INSERT INTO n(v) VALUES (1); SELECT LAST_INSERT_ID(); {next}; BEGIN; INSERT INTO n(v) VALUES (2),(3); ROLLBACK; {next}; INSERT INTO n(v) VALUES (4); INSERT INTO n VALUES (20,5); {next}; BEGIN; INSERT INTO n VALUES (30,6); ROLLBACK; {next}; INSERT INTO n VALUES (NULL,7),(40,8),(NULL,9); {next}; SELECT * FROM n
+a: INSERT IGNORE INTO n VALUES (20,1); {next}; INSERT IGNORE INTO n VALUES (NULL,1),(20,2),(NULL,3); {next}; INSERT INTO n VALUES (20,1) ON DUPLICATE KEY UPDATE v=v+1; {next}; INSERT INTO n VALUES (20,1) ON DUPLICATE KEY UPDATE id=60; {next}; REPLACE INTO n VALUES (60,1); {next}; REPLACE INTO n VALUES (70,1); {next}; SELECT * FROM n
+a: UPDATE n SET id=90 WHERE id=70; {next}; UPDATE n SET id=5 WHERE id=90; {next}; INSERT INTO n VALUES (-3,1); {next}; INSERT INTO n(v) SELECT id FROM t; {next}; SELECT * FROM n; DELETE FROM n; {next}; INSERT INTO n(v) VALUES (1); {next}; TRUNCATE n; {next}; INSERT INTO n(v) VALUES (1),(2); {next}
+a: ALTER TABLE n AUTO_INCREMENT=50, ALGORITHM=COPY; {next}; INSERT INTO n(v) VALUES (3); ALTER TABLE n AUTO_INCREMENT=5, ALGORITHM=COPY; {next}; BEGIN; INSERT INTO n(v) VALUES (4),(5),(6); ROLLBACK; ALTER TABLE n ADD COLUMN w INT, ALGORITHM=COPY; {next}; INSERT INTO n(v) VALUES (7); SELECT * FROM n; CREATE TABLE m LIKE n; INSERT INTO m(v) VALUES (1); SELECT * FROM m
+
+## AUTO_INCREMENT, steps and ends
+0: CREATE TABLE n(id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE={e}; CREATE TABLE m(id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE={e}; CREATE TABLE w(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE={e}; CREATE TABLE s(p INT PRIMARY KEY, id INT NOT NULL AUTO_INCREMENT, KEY(id)) ENGINE={e}
+a: SET auto_increment_increment=10, auto_increment_offset=5; INSERT INTO n(v) VALUES (1),(2); {next}; INSERT INTO n VALUES (26,3); INSERT INTO n(v) VALUES (4); {next}; SELECT * FROM n; SET auto_increment_increment=1, auto_increment_offset=1; INSERT INTO n(v) VALUES (5); SELECT * FROM n
+a: INSERT INTO m VALUES (126,1); INSERT INTO m(v) VALUES (2); INSERT INTO m(v) VALUES (3); SELECT * FROM m; INSERT INTO w VALUES (18446744073709551613,1); INSERT INTO w(v) VALUES (2); INSERT INTO w(v) VALUES (3); SELECT * FROM w; INSERT INTO s(p) VALUES (10),(20); INSERT INTO s VALUES (30,7); INSERT INTO s(p) VALUES (40); SELECT * FROM s; SET sql_mode='NO_AUTO_VALUE_ON_ZERO'; INSERT INTO n VALUES (0,9); SELECT * FROM n
+
+## AUTO_INCREMENT in two sessions
+0: CREATE TABLE n(id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE={e}
+ab: BEGIN
+a: INSERT INTO n(v) VALUES (1),(2)
+b: INSERT INTO n(v) VALUES (3); SELECT LAST_INSERT_ID()
+a: INSERT INTO n(v) VALUES (4); ROLLBACK
+b: INSERT INTO n(v) VALUES (5); COMMIT; SELECT * FROM n
