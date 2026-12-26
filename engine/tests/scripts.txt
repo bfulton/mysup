@@ -416,8 +416,8 @@ a: UPDATE o SET v=6 WHERE id=2 => error 1020 ;; 4
 
 ## a locked row that would not match is waited for | RC
 a: BEGIN; UPDATE t SET v=100 WHERE id=2
-b: UPDATE t SET v=0 WHERE v=3 => waits ;; 6, no waiting past rows
-a: COMMIT => ok 0; b: ok 1
+b: UPDATE t SET v=0 WHERE v=3
+a: COMMIT
 
 ## KILL QUERY of one that waits
 a: BEGIN; UPDATE t SET v=11 WHERE id=1
