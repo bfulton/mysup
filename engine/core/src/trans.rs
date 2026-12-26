@@ -938,12 +938,9 @@ impl Trans {
 
     // -- index entries ----------------------------------------------------
 
-    /// Whether the row `name` is in the run, in the newest state and with
+    /// Whether the row `name` is in the run, in the newest state, without
     /// this transaction's changes.
     pub fn in_run(&mut self, run: &[u8], name: &[u8]) -> Result<bool, Stop> {
-        if let Some(own) = self.own_entry(run, name) {
-            return Ok(own);
-        }
         let mut has = false;
         let now = self.newest()?;
         now.read_all(run, |record| has = says(record, name).unwrap_or(has)).map_err(text)?;

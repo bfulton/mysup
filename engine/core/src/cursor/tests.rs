@@ -244,6 +244,35 @@ fn a_page_from_before_the_view() {
     }
 }
 
+/// Rows of a page that others delete, or move out of the range, before the scan
+/// comes to them: it passes over them, and does not keep them locked.
+#[test]
+fn what_is_gone_from_a_page_is_not_kept_locked() {
+    for index in [0, 1] {
+        let home = Home::new("gone");
+        let row = |id: u32, k: u16| Small { id, k, g: 0, pay: 0 };
+        let table = filled(&home, 6, |id| row(id, id as u16));
+        let mut trans = begun(&home);
+        let mut scan = cursor(&table);
+        let want = Want { lock: Some(Mode::Exclusive), ..Want::PLAIN };
+        let to = [&table.indexes[index].prefix[..], &row(0, 50).run(&table, 1)[1..]].concat();
+        let to = (index == 1).then_some(&to[..]);
+        scan.seek(index, &table.indexes[index].prefix, to, 0, want);
+        assert!(scan.next(&mut trans, None).unwrap().is_some());
+        let mut other = begun(&home);
+        let mut out = [0; IMAGE];
+        for id in [2, 4] {
+            assert!(other.get(1, &table, &key(&table, id), &want, &mut out).unwrap());
+        }
+        row(2, 2).delete(&mut other, &table).unwrap();
+        row(4, 4).update(&row(4, 99), &mut other, &table, NOW).unwrap();
+        other.commit().unwrap();
+        let rest = walk(&mut scan, &mut trans);
+        assert_eq!(rest, if index == 0 { vec![1, 3, 4, 5] } else { vec![1, 3, 5] });
+        assert_eq!(trans.locks(), 1 + rest.len(), "index {index}");
+    }
+}
+
 /// What a store that is damaged has: CHECK TABLE says so, and says where.
 #[test]
 fn a_check_finds_what_is_wrong() {

@@ -934,6 +934,19 @@ fn a_transaction_holds_as_much_as_it_may() {
     });
     let locks = locks.count();
     assert_eq!((locks, trans.locks()), (2_000 / LOCK, locks));
+    trans.rollback();
+    // And so is what a savepoint could go back to, of one row that is locked.
+    trans.begin(Isolation::Repeatable, false, 40_000);
+    assert_eq!(trans.get(1, &table, &key(&table, 1), &want, &mut out), Ok(true));
+    trans.savepoint();
+    let changes = (0..10_000u32).take_while(|n| {
+        trans.end_statement(false);
+        let (old, new) = (Small { pay: *n, ..small(1) }, Small { pay: n + 1, ..small(1) });
+        let old = if *n == 0 { small(1) } else { old };
+        old.update(&new, &mut trans, &table, NOW).is_ok()
+    });
+    let changes = changes.count();
+    assert!((100..2_000).contains(&changes), "{changes}");
 }
 
 /// What a handler of another table would send, or a broken one.
