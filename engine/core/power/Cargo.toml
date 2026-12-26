@@ -1,0 +1,26 @@
+[package]
+name = "power"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Power cuts and failing disks under MySup's core, with many threads at work"
+build = "build.rs"
+
+[dependencies]
+# The commit ../Cargo.toml names.
+supdb = { git = "https://github.com/bfulton/supdb", rev = "f8353ebc9e3c5e6365f33f548783af7f8a515efd", features = ["testing"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 1
+debug = 1
+debug-assertions = true
+panic = "unwind"
+
+[profile.release.package.supdb]
+opt-level = 3
+debug-assertions = false
+
+# supdb's file layer has it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_tsan)'] }

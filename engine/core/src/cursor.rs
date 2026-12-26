@@ -270,7 +270,7 @@ impl Cursor {
         let (by_view, _) = trans.scans(&self.table, self.want.lock.is_some())?;
         let length = self.table.indexes[self.index].key_len();
         let own = own.filter(|key| *key < to).map(<[u8]>::to_vec);
-        let reader = trans.reader(by_view);
+        let reader = trans.reader(by_view)?;
         let first = |from: &[u8], to: &[u8]| {
             let mut key: Option<Vec<u8>> = None;
             reader
@@ -419,7 +419,7 @@ impl Cursor {
         let (bytes, entries) = (&mut self.bytes, &mut self.entries);
         let mut whole = true;
         let keys = trans
-            .reader(self.by_view)
+            .reader(self.by_view)?
             .scan_range(from, &self.to, self.ask, |k, v| {
                 let Some(number) = number_of(v) else {
                     whole = false;
@@ -523,7 +523,7 @@ impl Cursor {
             };
         }
         let keys = trans
-            .reader(self.by_view)
+            .reader(self.by_view)?
             .scan_range(from, &self.to, self.ask, |k, v| {
                 if current.is_none_or(|c| part(bytes, c) != k) {
                     own_until!(|of: &[u8]| of < k);

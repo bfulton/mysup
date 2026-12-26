@@ -17,8 +17,8 @@ use crate::buffer::{Change, Savepoint, NUMBER};
 use crate::dict::Table;
 use crate::key::Key;
 use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
-use crate::run::{says, weigh, Run};
-use crate::store::{text, Handle, Place, Store, Work};
+use crate::run::{says, weigh, Grown};
+use crate::store::{text, Handle, Look, Place, Store, Work};
 
 /// How long a view is held, once a plain read has taken one. While it is held,
 /// a row that somebody changed since is not to be locked: that is a conflict.
@@ -123,7 +123,6 @@ pub struct Trans {
     /// Runs that grew, to be looked at before the commit.
     grown: Vec<(Key, usize)>,
     dice: u32,
-    run: Run,
     /// Bytes the changes and the locks may take.
     most: usize,
     /// The number of the last commit, and the last conflict: its key, the
@@ -138,6 +137,15 @@ pub struct Trans {
 const LOCK: usize = 128;
 /// One change in so many is followed by a look at how the run has grown.
 const LOOKS: u32 = 8;
+/// Records of a run that is looked at each of those times.
+const EACH_TIME: u64 = 64;
+
+fn roll(dice: &mut u32) -> u32 {
+    *dice ^= *dice << 13;
+    *dice ^= *dice >> 17;
+    *dice ^= *dice << 5;
+    *dice
+}
 /// Rows a copy puts between commits.
 const COPIED: usize = 10_000;
 /// For a lock that is no cursor's.
@@ -241,7 +249,6 @@ impl Trans {
             copying: None,
             grown: Vec::new(),
             dice: id as u32 | 1,
-            run: Run::default(),
             most: usize::MAX,
             #[cfg(test)]
             number: 0,
@@ -336,6 +343,12 @@ impl Trans {
         }
         self.alive()?;
         self.commit_copied()?;
+        if table.tally(0).is_some() {
+            // The plugin raises the AUTO_INCREMENT value after each row, so after
+            // the commit that the last one filled.
+            self.touch(table);
+            self.write_work()?;
+        }
         self.copying = None;
         // A view from before has only some of the rows.
         table.set_born(self.store.committed());
@@ -380,6 +393,10 @@ impl Trans {
             self.grown.clear();
             return Ok(());
         }
+        self.write_work()
+    }
+
+    fn write_work(&mut self) -> Result<(), Stop> {
         self.look_at_grown();
         let mut work = std::mem::take(&mut self.work);
         self.client.wait_begins(For::Commit);
@@ -446,7 +463,10 @@ impl Trans {
 
     fn end_view(&mut self) {
         if self.seen.take().is_some() {
-            self.view.as_ref().unwrap().reader().release();
+            // Taken back, it holds nothing any more.
+            if let Ok(view) = self.view.as_ref().unwrap().look() {
+                view.release();
+            }
         }
     }
 
@@ -460,12 +480,12 @@ impl Trans {
 
     /// The handle that reads the newest state, for a row that is locked, or for
     /// a page of which only the commits published before this must be in it.
-    fn newest(&mut self) -> Result<&Reader, Stop> {
+    fn newest(&mut self) -> Result<Look<'_>, Stop> {
         Ok(self.store.handle(&mut self.now)?)
     }
 
-    fn view(&self) -> &Reader {
-        self.view.as_ref().unwrap().reader()
+    fn view(&self) -> Result<Look<'_>, Stop> {
+        Ok(self.view.as_ref().unwrap().look()?)
     }
 
     /// A scan of `table` is about to read a page: whether by the view, and the
@@ -488,9 +508,9 @@ impl Trans {
     }
 
     /// The handle `scans` named.
-    pub fn reader(&self, by_view: bool) -> &Reader {
+    pub fn reader(&self, by_view: bool) -> Result<Look<'_>, Stop> {
         let handle = if by_view { &self.view } else { &self.now };
-        handle.as_ref().unwrap().reader()
+        Ok(handle.as_ref().unwrap().look()?)
     }
 
     // -- locks ------------------------------------------------------------
@@ -599,7 +619,7 @@ impl Trans {
         if newest.is_some_and(|n| n <= seen) || self.store.committed() == seen {
             return Ok(());
         }
-        if number_at(self.view(), key)? == newest {
+        if number_at(&*self.view()?, key)? == newest {
             return Ok(());
         }
         Err(self.conflict(key))
@@ -637,7 +657,7 @@ impl Trans {
         let Some(mode) = want.lock else {
             return match self.work.buffer.get(key) {
                 Some(change) => self.own(change, Some(out)).map(|there| there != There::Nothing),
-                None => Ok(row_at(self.view(), key, out)?.is_some()),
+                None => Ok(row_at(&*self.view()?, key, out)?.is_some()),
             };
         };
         if !self.lock(by, key, mode, want)? {
@@ -660,9 +680,10 @@ impl Trans {
         race!();
         let now = self.newest()?;
         let newest = match out {
-            Some(out) => row_at(now, key, out)?,
-            None => number_at(now, key)?,
+            Some(out) => row_at(&now, key, out)?,
+            None => number_at(&now, key)?,
         };
+        drop(now);
         self.unchanged(key, newest)?;
         Ok(newest.map_or(There::Nothing, There::Stored))
     }
@@ -686,7 +707,7 @@ impl Trans {
             return Ok(false);
         }
         // The page is of the view: any other number is a conflict.
-        let newest = number_at(self.newest()?, key)?;
+        let newest = number_at(&*self.newest()?, key)?;
         if newest == Some(number) {
             return Ok(true);
         }
@@ -731,7 +752,7 @@ impl Trans {
         } else if let Some(change) = self.work.buffer.get(key) {
             matches!(change, Change::Row { .. })
         } else {
-            number_at(self.newest()?, key)?.is_some()
+            number_at(&*self.newest()?, key)?.is_some()
         };
         if there {
             return Err(Stop::Duplicate);
@@ -879,27 +900,38 @@ impl Trans {
 
     fn entry(&mut self, run: &[u8], name: &[u8], has: bool) {
         self.work.buffer.set_entry(run, name, has);
-        self.dice ^= self.dice << 13;
-        self.dice ^= self.dice >> 17;
-        self.dice ^= self.dice << 5;
-        if self.dice.is_multiple_of(LOOKS) {
+        if roll(&mut self.dice).is_multiple_of(LOOKS) {
             self.grown.push((Key::new(run), name.len()));
         }
     }
 
-    /// Ask for a fold of the runs that have grown enough. Read here, by the
-    /// transaction, so that whoever leads finds them in memory.
+    /// Ask for a fold of the runs that have grown enough: of those that are
+    /// noted, each looked at once.
+    ///
+    /// A look at a run passes over the records since its last fold, and before
+    /// a long run is folded again there may be a hundred thousand. So the longer
+    /// it is the more seldom it is looked at, and that costs each change the
+    /// same.
     fn look_at_grown(&mut self) {
-        for (key, width) in std::mem::take(&mut self.grown) {
-            self.run.begin(width);
-            let run = &mut self.run;
-            let mut good = true;
-            let Some(now) = self.now.as_ref() else {
+        let mut grown = std::mem::take(&mut self.grown);
+        grown.sort_unstable();
+        for noted in grown.chunk_by(|a, b| a.0 == b.0) {
+            let (key, width) = &noted[0];
+            let roll = u64::from(roll(&mut self.dice));
+            let Ok(now) = self.store.handle(&mut self.now) else {
+                break;
+            };
+            let Ok(records) = now.count(key) else {
                 continue;
             };
-            let read = now.reader().read_all(&key, |record| good &= run.push(record));
-            if read.is_ok() && good && run.wants_fold() {
-                self.work.folds.push((key, width));
+            if roll % records.max(1) >= noted.len() as u64 * EACH_TIME {
+                continue;
+            }
+            // What this transaction is about to write to it, roughly.
+            let own = (noted.len() - 1) * LOOKS as usize + 1;
+            let mut run = Grown { folded: 0, loose: own };
+            if now.read_all(key, |record| run.add(record, *width)).is_ok() && run.wants_fold() {
+                self.work.folds.push((key.clone(), *width));
             }
         }
     }
@@ -934,7 +966,7 @@ impl Trans {
     /// it, and one that leaves it was.
     pub fn count_run(&mut self, run: &[u8], width: usize) -> Result<u64, Stop> {
         let reader = match self.seen {
-            Some(_) => self.view(),
+            Some(_) => self.view()?,
             None => self.newest()?,
         };
         let mut rows = 0;

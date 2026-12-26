@@ -788,7 +788,52 @@ fn a_copy_is_committed_as_it_goes() {
     assert!(trans.abort_copy(&new));
     trans.rollback();
     assert_eq!(home.rows(&new).len(), 0);
+    // The plugin raises the next value behind each row, so once more when all
+    // is committed.
+    let mut trans = trans_of(&home);
+    trans.begin_copy(&new, true);
+    for id in 1..=COPIED as u32 {
+        small(id).insert(&mut trans, &new, NOW).unwrap();
+        new.raise(u64::from(id), 1, 1, u64::MAX);
+    }
+    assert_eq!((trans.has_changes(), trans.end_copy(&new)), (false, Ok(())));
+    drop((new, trans));
     home.again(true);
+    let new = home.store.table("new").unwrap();
+    assert_eq!((new.rows(), new.next()), (COPIED as i64, COPIED as u64 + 1));
+}
+
+/// Every row of a table in one run, and then a row in or out of it at a time.
+#[test]
+fn a_long_run_is_folded_now_and_then() {
+    const N: u32 = 20_000;
+    let home = Home::new("long-run");
+    let table = home.small("t");
+    let row = |id: u32| Small { id, k: 0, g: (id % 2) as u8, pay: 1 };
+    let mut trans = trans_of(&home);
+    for id in 0..N {
+        row(id).insert(&mut trans, &table, NOW).unwrap();
+    }
+    trans.commit().unwrap();
+    let folds = || home.store.folds.load(Ordering::Relaxed);
+    // What one transaction has made that long it folds itself.
+    assert_eq!(folds(), 3);
+    let run = row(0).run(&table, 1);
+    let mut handle = None;
+    let mut longest = 0;
+    for id in 0..8_000 {
+        trans.begin(Isolation::Committed, false, usize::MAX);
+        let mut out = [0; IMAGE];
+        let want = Want { lock: Some(Mode::Exclusive), most: NOW, skip: false };
+        assert_eq!(trans.get(1, &table, &key(&table, id), &want, &mut out), Ok(true));
+        row(id).delete(&mut trans, &table).unwrap();
+        trans.commit().unwrap();
+        longest = home.store.handle(&mut handle).unwrap().count(&run).unwrap().max(longest);
+    }
+    // It wants a fold at an eighth of its rows.
+    assert!((2_500..4_500).contains(&longest), "{longest}");
+    assert!((3 + 2..=3 + 10).contains(&folds()), "{}", folds());
+    assert_eq!(home.rows(&table).len(), N as usize - 8_000);
 }
 
 fn trans_of(home: &Home) -> Trans {

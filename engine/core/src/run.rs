@@ -31,9 +31,34 @@ pub struct Run {
     later: Vec<u8>,
     order: Vec<u32>,
     merged: Vec<u8>,
+    grown: Grown,
+}
+
+/// How far a run has grown since it was folded last. To know this nobody has to
+/// look at its rows.
+#[derive(Default)]
+pub struct Grown {
     /// Rows that came in a fold's record, and records that did not.
-    folded: usize,
-    loose: usize,
+    pub folded: usize,
+    pub loose: usize,
+}
+
+impl Grown {
+    pub fn add(&mut self, record: &[u8], width: usize) {
+        match record.first() {
+            Some(&ROWS) => self.folded += record.len() / width,
+            _ => self.loose += 1,
+        }
+    }
+
+    /// Whether the records written since the last fold are enough to be
+    /// worth another: as many as the rows it left, and an eighth of what is
+    /// past 64. So a row is folded again a few times in its life, and a
+    /// reader passes over no more than it finds.
+    pub fn wants_fold(&self) -> bool {
+        let most = self.folded.min(64) + self.folded.saturating_sub(64) / 8;
+        self.loose >= most.max(4)
+    }
 }
 
 impl Run {
@@ -41,8 +66,7 @@ impl Run {
         self.width = width;
         self.rows.clear();
         self.later.clear();
-        self.folded = 0;
-        self.loose = 0;
+        self.grown = Grown::default();
     }
 
     /// The next record of the run. False where it is none.
@@ -54,16 +78,13 @@ impl Run {
             return false;
         }
         match *kind {
-            ROWS if self.loose + self.folded == 0 => {
+            ROWS if self.grown.loose + self.grown.folded == 0 => {
                 self.rows.extend_from_slice(names);
-                self.folded += names.len() / self.width;
             }
-            HAS | HAD if names.len() == self.width => {
-                self.loose += 1;
-                self.note(*kind, names);
-            }
+            HAS | HAD if names.len() == self.width => self.note(*kind, names),
             _ => return false,
         }
+        self.grown.add(record, self.width);
         true
     }
 
@@ -127,13 +148,8 @@ impl Run {
         self.later.clear();
     }
 
-    /// Whether the records written since the last fold are enough to be
-    /// worth another: as many as the rows it left, and an eighth of what is
-    /// past 64. So a row is folded again a few times in its life, and a
-    /// reader passes over no more than it finds.
     pub fn wants_fold(&self) -> bool {
-        let most = self.folded.min(64) + self.folded.saturating_sub(64) / 8;
-        self.loose >= most.max(4)
+        self.grown.wants_fold()
     }
 
     /// The run as one record, or nothing where no row is left. After

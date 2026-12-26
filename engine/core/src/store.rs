@@ -16,10 +16,11 @@
 //! handle they have; `Store::handle` gives them a new one when they next ask.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -119,15 +120,80 @@ struct Writer {
     said: Option<Instant>,
 }
 
-/// A reader of the store, and which opening of the store it is of.
+/// A reader of the store, which the store takes back when it fails and is
+/// opened again. What a failed write has lost is still to be read as long as the
+/// kernel keeps it in memory, and the opening has it forget that: a reader from
+/// before would go on in files that are not what they were.
 pub struct Handle {
-    reader: Reader,
+    reader: Arc<Lent>,
+    /// The opening of the store that it is of.
     epoch: u64,
 }
 
+type Lent = Mutex<Option<Reader>>;
+
+/// A handle's reader, for one read: as long as this lasts it is not taken back,
+/// and whoever opens the store again waits for that. So never while waiting for
+/// anything.
+pub struct Look<'a>(MutexGuard<'a, Option<Reader>>);
+
+impl Deref for Look<'_> {
+    type Target = Reader;
+    fn deref(&self) -> &Reader {
+        self.0.as_ref().unwrap()
+    }
+}
+
+/// A read that died of a fault has changed nothing in its reader.
+fn have(lent: &Lent) -> MutexGuard<'_, Option<Reader>> {
+    lent.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Handle {
-    pub fn reader(&self) -> &Reader {
-        &self.reader
+    /// The reader, or an error where it was taken back.
+    pub fn look(&self) -> Res<Look<'_>> {
+        let reader = have(&self.reader);
+        if reader.is_none() {
+            return Err(GONE.to_string());
+        }
+        Ok(Look(reader))
+    }
+}
+
+const GONE: &str = "the store failed and was opened again, and what this transaction \
+                    was reading is gone: roll it back and begin anew";
+
+struct Readers {
+    /// The one the others are made from: that needs nothing of the writer. None
+    /// while the store is being opened again.
+    template: Option<Reader>,
+    /// All that were made and may still be there.
+    lent: Vec<Weak<Lent>>,
+    /// Look for those that are gone when there are so many.
+    sweep_at: usize,
+}
+
+impl Readers {
+    fn new(template: Reader) -> Mutex<Readers> {
+        Mutex::new(Readers { template: Some(template), lent: Vec::new(), sweep_at: 64 })
+    }
+
+    fn lend(&mut self) -> Res<Arc<Lent>> {
+        let reader = self.template.as_ref().ok_or(CLOSED)?.reader().map_err(text)?;
+        if self.lent.len() >= self.sweep_at {
+            self.lent.retain(|lent| lent.strong_count() > 0);
+            self.sweep_at = (self.lent.len() * 2).max(64);
+        }
+        let lent = Arc::new(Mutex::new(Some(reader)));
+        self.lent.push(Arc::downgrade(&lent));
+        Ok(lent)
+    }
+
+    fn take_back(&mut self) {
+        self.template = None;
+        for lent in self.lent.drain(..).filter_map(|lent| lent.upgrade()) {
+            *have(&lent) = None;
+        }
     }
 }
 
@@ -218,12 +284,13 @@ pub struct Store {
     queue: Queue<Job, Answer>,
     /// The number of the last commit anybody may rely on.
     committed: AtomicU64,
-    /// The reader the others are made from: that needs nothing of the writer.
-    template: Mutex<Reader>,
-    /// How often the store was opened again. A reader made before that reads
-    /// what the store had then. Moves while `template` is locked.
+    readers: Mutex<Readers>,
+    /// How often the store was opened again. Moves while `readers` is locked.
     epoch: AtomicU64,
     names: Mutex<Names>,
+    /// Held by whoever changes `names`, from before its commit to after it. That
+    /// can wait long, behind an OPTIMIZE, and tables are opened meanwhile.
+    defining: Mutex<()>,
     purge: Arc<Purge>,
     purger: Mutex<Option<JoinHandle<()>>>,
     /// Commits made, and transactions in them.
@@ -351,9 +418,10 @@ impl Store {
             }),
             queue: Queue::default(),
             committed: AtomicU64::new(last),
-            template: Mutex::new(template),
+            readers: Readers::new(template),
             epoch: AtomicU64::new(0),
             names: Mutex::new(Names { tables, next_id }),
+            defining: Mutex::new(()),
             purge: Arc::new(Purge {
                 state: Mutex::new(Dropped { ids: dropped, stop: false }),
                 wake: Condvar::new(),
@@ -407,8 +475,9 @@ impl Store {
     /// Whether a thread died while it held something of everybody's.
     pub fn poisoned(&self) -> bool {
         self.writer.is_poisoned()
-            || self.template.is_poisoned()
+            || self.readers.is_poisoned()
             || self.names.is_poisoned()
+            || self.defining.is_poisoned()
             || self.queue.poisoned()
             || self.locks.poisoned()
     }
@@ -416,22 +485,19 @@ impl Store {
     // -- reading ----------------------------------------------------------
 
     /// A reader of the newest state, made where `handle` has none yet, or one
-    /// from before the store was opened again: that one reads on, in the state
-    /// that the store had then. It has every commit published before this is
-    /// called.
-    pub fn handle<'a>(&self, handle: &'a mut Option<Handle>) -> Res<&'a Reader> {
+    /// from before the store was opened again. It has every commit published
+    /// before this is called.
+    pub fn handle<'a>(&self, handle: &'a mut Option<Handle>) -> Res<Look<'a>> {
         if !handle.as_ref().is_some_and(|h| h.epoch == self.epoch.load(Ordering::Acquire)) {
-            // The old one is let go first, and the files it keeps with it.
-            *handle = None;
-            let template = self.template.lock().unwrap();
-            let reader = template.reader().map_err(text)?;
+            // Where the store is being opened again this waits for that.
+            let reader = self.readers.lock().unwrap().lend()?;
             *handle = Some(Handle { reader, epoch: self.epoch.load(Ordering::Acquire) });
         }
-        Ok(&handle.as_ref().unwrap().reader)
+        handle.as_ref().unwrap().look()
     }
 
-    pub fn with_template<R>(&self, f: impl FnOnce(&Reader) -> R) -> R {
-        f(&self.template.lock().unwrap())
+    pub fn with_template<R>(&self, f: impl FnOnce(&Reader) -> R) -> Option<R> {
+        self.readers.lock().unwrap().template.as_ref().map(f)
     }
 
     /// The last commit's number. A view taken after this answers holds that
@@ -536,13 +602,16 @@ impl Store {
             }
             // After every change of the group: a fold is of the run as it is
             // then.
-            for job in jobs.iter() {
-                if let Job::Commit(work) = job {
-                    for (run, width) in &work.folds {
-                        if fold(db, &mut writer.run, &mut writer.record, run, *width) {
-                            self.folds.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+            let folds = jobs.iter().flat_map(|job| match job {
+                Job::Commit(work) => &work.folds[..],
+                _ => &[],
+            });
+            let mut folds: Vec<&(Key, usize)> = folds.collect();
+            folds.sort_unstable();
+            folds.dedup();
+            for (run, width) in folds {
+                if fold(db, &mut writer.run, &mut writer.record, run, *width) {
+                    self.folds.fetch_add(1, Ordering::Relaxed);
                 }
             }
             race!();
@@ -565,6 +634,10 @@ impl Store {
     /// number: whether one in doubt is there, only this can tell. So where it
     /// fails, nobody may be told anything, and the server must not go on.
     fn reopen(&self, writer: &mut Writer) -> Res<u64> {
+        let mut readers = self.readers.lock().unwrap();
+        // From here on every handle is made anew, and waits for the lock.
+        self.epoch.fetch_add(1, Ordering::Release);
+        readers.take_back();
         drop(writer.db.take());
         let opened =
             patiently(|| Db::open(&self.dir, self.options.clone())).map_err(text).and_then(|db| {
@@ -572,10 +645,7 @@ impl Store {
             });
         match opened {
             Ok((last, reader, db)) => {
-                let mut template = self.template.lock().unwrap();
-                *template = reader;
-                // Before any commit in it is published.
-                self.epoch.fetch_add(1, Ordering::Release);
+                readers.template = Some(reader);
                 writer.db = Some(db);
                 Ok(last)
             }
@@ -635,12 +705,14 @@ impl Store {
         auto: u64,
         replace: bool,
     ) -> Result<(), Refusal> {
-        let mut names = self.names();
-        let old = names.tables.get(name).cloned();
+        let _defining = self.defining.lock().unwrap();
+        let (old, first) = {
+            let names = self.names();
+            (names.tables.get(name).cloned(), names.next_id)
+        };
         if old.is_some() && !replace {
             return Err(Refusal::Exists);
         }
-        let first = names.next_id;
         let next = first + widths.len() as u32;
         let indexes = (first..next).zip(widths).map(|(id, w)| Index::new(id, *w)).collect();
         let table = Table::new(indexes, auto);
@@ -654,6 +726,7 @@ impl Store {
             drop_writes(old, &mut writes);
         }
         table.set_born(self.write(writes)?);
+        let mut names = self.names();
         names.next_id = next;
         names.tables.insert(name.to_string(), Arc::new(table));
         drop(names);
@@ -664,33 +737,33 @@ impl Store {
     }
 
     pub fn drop_table(&self, name: &str) -> Result<(), Refusal> {
-        let mut names = self.names();
-        let table = names.tables.get(name).cloned().ok_or(Refusal::Absent)?;
+        let _defining = self.defining.lock().unwrap();
+        let table = self.table(name).ok_or(Refusal::Absent)?;
         let mut writes = vec![Write::Delete(dict::table_key(name))];
         drop_writes(&table, &mut writes);
         self.write(writes)?;
-        names.tables.remove(name);
-        drop(names);
+        self.names().tables.remove(name);
         self.purge.add(&table);
         Ok(())
     }
 
     /// Drop every table whose name begins with `prefix`: a database's.
     pub fn drop_all(&self, prefix: &str) -> Res<()> {
-        let mut names = self.names();
-        let of = |name: &&String| name.starts_with(prefix);
-        let gone: Vec<String> = names.tables.keys().filter(of).cloned().collect();
+        let _defining = self.defining.lock().unwrap();
+        let mut gone = self.names().tables.clone();
+        gone.retain(|name, _| name.starts_with(prefix));
         if gone.is_empty() {
             return Ok(());
         }
         let mut writes = Vec::new();
-        for name in &gone {
+        for (name, table) in &gone {
             writes.push(Write::Delete(dict::table_key(name)));
-            drop_writes(&names.tables[name], &mut writes);
+            drop_writes(table, &mut writes);
         }
         self.write(writes)?;
-        for name in &gone {
-            self.purge.add(&names.tables.remove(name).unwrap());
+        self.names().tables.retain(|name, _| !gone.contains_key(name));
+        for table in gone.values() {
+            self.purge.add(table);
         }
         Ok(())
     }
@@ -701,15 +774,16 @@ impl Store {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Refusal> {
-        let mut names = self.names();
-        let table = names.tables.get(from).cloned().ok_or(Refusal::Absent)?;
-        if names.tables.contains_key(to) {
+        let _defining = self.defining.lock().unwrap();
+        let table = self.table(from).ok_or(Refusal::Absent)?;
+        if self.table(to).is_some() {
             return Err(Refusal::Exists);
         }
         self.write(vec![
             Write::Delete(dict::table_key(from)),
             Write::Put(dict::table_key(to), table.encode()),
         ])?;
+        let mut names = self.names();
         names.tables.remove(from);
         names.tables.insert(to.to_string(), table);
         Ok(())
@@ -733,7 +807,6 @@ impl Store {
     pub fn count(&self, table: &Arc<Table>, stop: impl Fn() -> bool) -> Res<bool> {
         const PAGE: usize = 1 << 12;
         let mut handle = None;
-        let reader = self.handle(&mut handle)?;
         let width = usize::from(table.primary().width);
         let mut run = Run::default();
         let mut counted = Vec::with_capacity(table.indexes.len());
@@ -748,7 +821,8 @@ impl Store {
                 let mut last: Vec<u8> = Vec::new();
                 let mut names = 0;
                 run.begin(width);
-                let keys = reader
+                let keys = self
+                    .handle(&mut handle)?
                     .scan_range(&from, &to, PAGE, |k, v| {
                         if last != k {
                             last.clear();
@@ -782,14 +856,15 @@ impl Store {
     /// Whether that was the last of it.
     fn purge_some(
         &self,
-        reader: &Reader,
+        handle: &mut Option<Handle>,
         id: u32,
         from: &mut Vec<u8>,
         ask: &mut usize,
     ) -> Res<bool> {
         let to = past(&Index::new(id, 0).prefix).ok_or("an index past the last")?;
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(*ask + 1);
-        let found = reader
+        let found = self
+            .handle(handle)?
             .scan_range(from, &to, *ask, |k, _| {
                 if keys.last().map(|l| &l[..]) != Some(k) {
                     keys.push(k.to_vec());
@@ -882,10 +957,7 @@ fn purge_all(store: &Weak<Store>, purge: &Purge) {
             let Some(store) = store.upgrade() else {
                 return;
             };
-            let some = store
-                .handle(&mut handle)
-                .and_then(|reader| store.purge_some(reader, id, &mut from, &mut ask));
-            match some {
+            match store.purge_some(&mut handle, id, &mut from, &mut ask) {
                 Ok(true) => {
                     purge.state().ids.pop_front();
                     break;

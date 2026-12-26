@@ -517,7 +517,7 @@ pub unsafe extern "C" fn mysup_stats(opened: *const Opened, out: *mut u64, n: us
     guard_store(store, || {
         let form = store.with_template(|reader| reader.zpage_counts());
         let own = STATS.iter().map(|s| s.1(store));
-        let all = own.chain(ZSTATS.iter().map(|s| s.1(&form)));
+        let all = own.chain(ZSTATS.iter().map(|s| form.as_ref().map_or(0, s.1)));
         for (i, value) in all.take(n).enumerate() {
             unsafe { *out.add(i) = value };
         }

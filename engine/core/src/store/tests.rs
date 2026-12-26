@@ -253,6 +253,27 @@ fn a_closed_store_says_so() {
     assert_eq!(t.rows(), 5);
 }
 
+/// A CREATE TABLE can wait long for its commit, behind an OPTIMIZE.
+#[test]
+fn tables_are_opened_while_another_is_made() {
+    let home = Home::new("opened");
+    home.small("t");
+    let busy = home.store.writer.lock().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| home.store.create("u", &WIDTHS, 1, false).unwrap());
+        while home.store.defining.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        let (say, said) = std::sync::mpsc::channel();
+        let store = &home.store;
+        s.spawn(move || say.send((store.table("t").is_some(), store.table("u").is_some())));
+        let there = said.recv_timeout(Duration::from_secs(5));
+        drop(busy);
+        assert_eq!(there, Ok((true, false)));
+    });
+    assert!(home.store.table("u").is_some());
+}
+
 /// Read and lock a row as it is now, and let it go again.
 fn newest(trans: &mut Trans, table: &Table, id: u32) -> Option<Small> {
     let mut out = [0; IMAGE];
@@ -264,7 +285,8 @@ fn newest(trans: &mut Trans, table: &Table, id: u32) -> Option<Small> {
 }
 
 /// supdb writes no more after some failures until its store is opened again.
-/// Nobody here is to notice: not whoever commits, not whoever reads.
+/// Whoever commits is not to notice, nor whoever reads the newest state. A view
+/// from before is gone then, and says so.
 #[test]
 fn a_store_goes_on_after_what_supdb_takes_for_its_end() {
     type Fault = fn(&mut Db);
@@ -310,8 +332,17 @@ fn a_store_goes_on_after_what_supdb_takes_for_its_end() {
         assert!(!home.told.0.lock().unwrap().is_empty(), "{what}: nothing failed");
         // The view is of the time before any of that.
         let mut out = [0; IMAGE];
-        assert!(view.get(1, &table, &key(&table, 7), &Want::PLAIN, &mut out).unwrap());
-        assert_eq!(Small::read(&out).pay, 7, "{what}");
+        let seen = view.get(1, &table, &key(&table, 7), &Want::PLAIN, &mut out);
+        if opened == 0 {
+            assert_eq!((seen, Small::read(&out).pay), (Ok(true), 7), "{what}");
+        } else {
+            let gone = |stop: &Stop| matches!(stop, Stop::Failed(why) if why.contains("is gone"));
+            assert!(seen.is_err_and(|stop| gone(&stop)), "{what}");
+            let mut by = cursor(&table);
+            by.seek(0, &table.primary().prefix, None, 0, Want::PLAIN);
+            let next = by.next(&mut view, Some(&mut out)).map(|_| ());
+            assert!(next.is_err_and(|stop| gone(&stop)), "{what}");
+        }
         view.commit().unwrap();
         view.begin(Isolation::Repeatable, false, usize::MAX);
         assert!(view.get(1, &table, &key(&table, 7), &Want::PLAIN, &mut out).unwrap());

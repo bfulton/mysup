@@ -1492,8 +1492,10 @@ int mysup_init(void *p)
          away the log that unfinished DDL is repaired from, and with it the
          names of tables caught in an ALTER. */
       sql_print_error("MySup: the server does not start without it, so that "
-                      "no table is lost. To start without MySup's tables, "
-                      "start without the plugin");
+                      "no table is lost: an ALTER, RENAME or DROP that a crash "
+                      "has cut short is finished at the next start, and without "
+                      "MySup it cannot be. Start without the plugin, or without "
+                      "this directory, only to give up what is in it: %s", dir);
       fflush(stderr);
       _exit(1);
     }

@@ -133,43 +133,58 @@ impl Home {
         all
     }
 
-    /// The rows of a table as the store has them, each with its number, once
-    /// every index has been found to hold the entries of those rows and no
-    /// others.
+    /// The rows of a table as the store has them, each with its number.
     pub fn rows(&self, table: &Table) -> BTreeMap<u32, (Small, u64)> {
-        let mut rows = BTreeMap::new();
-        let mut entries: Vec<BTreeSet<(Vec<u8>, Vec<u8>)>> = vec![BTreeSet::new(); 3];
-        let mut run = Run::default();
-        for (key, values) in self.dump() {
-            let Some(i) = table.indexes.iter().position(|i| key.starts_with(&i.prefix)) else {
-                continue;
-            };
-            assert_eq!(key.len(), table.indexes[i].key_len());
-            if i == 0 {
-                assert_eq!(values.len(), 1, "one image under a row's key");
-                let number = number_of(&values[0]).unwrap();
-                let row = Small::read(&values[0][..values[0].len() - NUMBER]);
-                assert_eq!(key, row.key(table));
-                rows.insert(row.id, (row, number));
-                continue;
-            }
-            run.begin(4);
-            for value in &values {
-                assert!(run.push(value), "a record of a run");
-            }
-            for name in run.finish().as_chunks::<4>().0 {
-                assert!(entries[i].insert((key.clone(), name.to_vec())), "twice in a run");
-            }
-        }
-        for (i, entries) in entries.iter().enumerate().skip(1) {
-            let expected: BTreeSet<_> = rows
-                .values()
-                .map(|(row, _)| (row.run(table, i), row.id.to_be_bytes().to_vec()))
-                .collect();
-            assert_eq!(*entries, expected, "index {i}");
-        }
-        rows
+        entries_of(&self.dump(), table).unwrap()
     }
+}
+
+/// The rows of a table in a dump of the whole store, each with its number, or
+/// where an index does not hold the entries of those rows and no others.
+pub fn entries_of(
+    all: &[(Vec<u8>, Vec<Vec<u8>>)],
+    table: &Table,
+) -> Result<BTreeMap<u32, (Small, u64)>, String> {
+    let mut rows = BTreeMap::new();
+    let mut entries: Vec<BTreeSet<(&[u8], [u8; 4])>> = vec![BTreeSet::new(); 3];
+    let mut run = Run::default();
+    for (key, values) in all {
+        let Some(i) = table.indexes.iter().position(|i| key.starts_with(&i.prefix)) else {
+            continue;
+        };
+        if key.len() != table.indexes[i].key_len() || (i == 0 && values.len() != 1) {
+            return Err(format!("index {i}: key {key:?} with {} values", values.len()));
+        }
+        if i == 0 {
+            let number = number_of(&values[0]).unwrap();
+            let row = Small::read(&values[0][..values[0].len() - NUMBER]);
+            if *key != row.key(table) {
+                return Err(format!("{row:?} is under {key:?}"));
+            }
+            rows.insert(row.id, (row, number));
+            continue;
+        }
+        run.begin(4);
+        if let Some(value) = values.iter().find(|value| !run.push(value)) {
+            return Err(format!("index {i}: no record of a run: {value:?}"));
+        }
+        for name in run.finish().as_chunks::<4>().0 {
+            if !entries[i].insert((key, *name)) {
+                return Err(format!("index {i}: {name:?} is twice in {key:?}"));
+            }
+        }
+    }
+    for i in 1..table.indexes.len() {
+        let expected: Vec<_> =
+            rows.values().map(|(row, _)| (row.run(table, i), row.id.to_be_bytes())).collect();
+        let expected: BTreeSet<_> = expected.iter().map(|(run, id)| (&run[..], *id)).collect();
+        if entries[i] != expected {
+            let more: Vec<_> = entries[i].difference(&expected).take(4).collect();
+            let less: Vec<_> = expected.difference(&entries[i]).take(4).collect();
+            return Err(format!("index {i}: entries without a row {more:?}, missing {less:?}"));
+        }
+    }
+    Ok(rows)
 }
 
 impl Drop for Home {

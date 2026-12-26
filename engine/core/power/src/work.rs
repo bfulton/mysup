@@ -1,0 +1,368 @@
+//! The threads that work on the store.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::dict::Table;
+use crate::journal::*;
+use crate::locks::Mode;
+use crate::store::{Refusal, Store};
+use crate::testing::*;
+use crate::trans::{Isolation, Stop, Trans, Want};
+
+/// Longer than anybody holds a lock.
+const LONG: Duration = Duration::from_secs(60);
+
+fn begin(store: &Arc<Store>, isolation: Isolation) -> Trans {
+    let mut trans = Trans::new(store.clone(), Box::new(Calm));
+    trans.begin(isolation, false, usize::MAX);
+    trans
+}
+
+fn pair(store: &Store) -> [Arc<Table>; 2] {
+    ["A", "B"].map(|name| store.table(name).unwrap())
+}
+
+/// The tables that are always there.
+pub fn make(store: &Arc<Store>) {
+    for name in ["A", "B", "C"] {
+        store.create(name, &WIDTHS, 1, false).unwrap();
+    }
+    let mut trans = begin(store, Isolation::Repeatable);
+    for table in pair(store) {
+        for id in HOT {
+            Small { id, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+        }
+    }
+    trans.commit().unwrap();
+}
+
+/// Everybody at work, `until` it is enough.
+pub fn work(store: &Arc<Store>, j: &Journal, seed: u64, until: impl FnOnce()) {
+    thread::scope(|s| {
+        let spawn = |n: u64, job: fn(&Arc<Store>, &Journal, u32, Dice), who: u32| {
+            s.spawn(move || {
+                with_pauses(seed * 100 + n);
+                while !j.over() {
+                    job(store, j, who, Dice::new(seed * 1000 + n));
+                }
+            });
+        };
+        (0..WRITERS).for_each(|who| spawn(u64::from(who), writer, who));
+        (0..3).for_each(|n| spawn(10 + n, raiser, 0));
+        (0..2).for_each(|n| spawn(20 + n, viewer, 0));
+        spawn(30, numberer, 0);
+        spawn(31, definer, 0);
+        until();
+        j.stop.store(true, SeqCst);
+    });
+}
+
+/// Lock a row and read it.
+fn locked(trans: &mut Trans, table: &Arc<Table>, id: u32) -> Result<Option<Small>, Stop> {
+    let mut out = [0; IMAGE];
+    let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
+    let found = trans.get(7, table, &key(table, id), &want, &mut out)?;
+    Ok(found.then(|| Small::read(&out)))
+}
+
+/// Changes rows that are its own, in both tables. Row `who` of both says which
+/// of its transactions was the last.
+fn writer(store: &Arc<Store>, j: &Journal, who: u32, mut dice: Dice) {
+    let tables = pair(store);
+    let mut has = Rows::new();
+    while !j.over() {
+        let isolation = if dice.one_in(3) { Isolation::Committed } else { Isolation::Repeatable };
+        let mut trans = begin(store, isolation);
+        let nth = j.tries[who as usize].lock().unwrap().len() as u32 + 1;
+        let mut changed = BTreeMap::new();
+        type Changes = BTreeMap<Place, Option<Small>>;
+        let own_of = |changed: &Changes, place: Place| {
+            changed.get(&place).copied().unwrap_or(has.get(&place).copied())
+        };
+        let mut one = |trans: &mut Trans, side: usize, id: u32, to: Option<Small>| {
+            let place = (side, id);
+            let own = own_of(&changed, place);
+            let old = locked(trans, &tables[side], id)?;
+            if old != own {
+                wrong!("writer {who} at {nth}: row {place:?} is {old:?}, not {own:?}");
+            }
+            let put = match (old, to) {
+                (None, None) => return Ok(()),
+                (None, Some(to)) => to.insert(trans, &tables[side], LONG),
+                (Some(old), None) => old.delete(trans, &tables[side]),
+                (Some(old), Some(to)) => old.update(&to, trans, &tables[side], LONG),
+            };
+            if let (Some(to), Ok(()) | Err(Stop::Duplicate)) = (to.filter(|to| to.id != id), &put) {
+                let taken = own_of(&changed, (side, to.id)).is_some();
+                if taken != put.is_err() {
+                    wrong!("writer {who} at {nth}: {to:?} was answered {put:?}");
+                }
+                if taken {
+                    return Ok(());
+                }
+            }
+            put?;
+            changed.insert(place, None);
+            if let Some(to) = to {
+                changed.insert((side, to.id), Some(to));
+            }
+            Ok::<_, Stop>(())
+        };
+        let mut all = || {
+            for side in 0..2 {
+                let to = Small { id: who, k: 9_999, g: 9, pay: nth };
+                one(&mut trans, side, who, Some(to))?;
+                trans.end_statement(false);
+            }
+            for _ in 0..if dice.one_in(40) { 400 } else { 1 + dice.roll(6) } {
+                let id = FIRST + who + WRITERS * dice.roll(300) as u32;
+                let to = Small {
+                    // One in four goes to another number.
+                    id: if dice.one_in(4) {
+                        FIRST + who + WRITERS * dice.roll(300) as u32
+                    } else {
+                        id
+                    },
+                    k: dice.roll(50) as u16,
+                    g: dice.roll(3) as u8,
+                    pay: dice.roll(1 << 30) as u32,
+                };
+                let to = (!dice.one_in(4)).then_some(to);
+                one(&mut trans, dice.roll(2) as usize, id, to)?;
+                if dice.one_in(3) {
+                    trans.end_statement(false);
+                }
+            }
+            Ok::<_, Stop>(())
+        };
+        if let Err(why) = all() {
+            j.failed("a writer", &why);
+            trans.rollback();
+            continue;
+        }
+        if dice.one_in(15) {
+            trans.rollback();
+            continue;
+        }
+        let tries = &j.tries[who as usize];
+        tries.lock().unwrap().push(Try { rows: changed.clone(), answer: Answer::None });
+        let answer = j.answer(trans.commit());
+        tries.lock().unwrap().last_mut().unwrap().answer = answer;
+        if let Answer::Done(_) = answer {
+            for (place, row) in changed {
+                match row {
+                    Some(row) => drop(has.insert(place, row)),
+                    None => drop(has.remove(&place)),
+                }
+            }
+        }
+    }
+}
+
+/// Raises one of a few rows by one, in both tables, with others behind it.
+fn raiser(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
+    while !j.over() {
+        let n = dice.roll(HOT.len() as u64) as usize;
+        let mut trans = begin(store, Isolation::Committed);
+        let mut both = || {
+            for table in pair(store) {
+                let Some(old) = locked(&mut trans, &table, HOT.start + n as u32)? else {
+                    wrong!("hot row {n} is gone");
+                };
+                if dice.one_in(5) {
+                    thread::sleep(Duration::from_millis(dice.roll(30)));
+                }
+                let to = Small { pay: old.pay + 1, k: (old.pay % 7) as u16, ..old };
+                old.update(&to, &mut trans, &table, LONG)?;
+                trans.end_statement(false);
+            }
+            Ok::<_, Stop>(())
+        };
+        if let Err(why) = both() {
+            j.failed("a raise", &why);
+            trans.rollback();
+            continue;
+        }
+        let raised = &j.raised[n];
+        raised.tried.fetch_add(1, SeqCst);
+        if let Answer::Done(before) = j.answer(trans.commit()) {
+            raised.done.fetch_add(1, SeqCst);
+            raised.sure.fetch_add(u64::from(before), SeqCst);
+        }
+    }
+}
+
+/// All rows of a table by one of its indexes.
+fn all(trans: &mut Trans, table: &Arc<Table>, index: usize) -> Result<Vec<Small>, Stop> {
+    let mut by = cursor(table);
+    by.seek(index, &table.indexes[index].prefix, None, 0, Want::PLAIN);
+    let mut out = [0; IMAGE];
+    let mut rows = Vec::new();
+    while by.next(trans, Some(&mut out))?.is_some() {
+        rows.push(Small::read(&out));
+    }
+    Ok(rows)
+}
+
+/// Holds a view and reads it again and again: it must not move, whatever
+/// becomes of the store beneath it, and has every transaction whole.
+fn viewer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
+    let tables = pair(store);
+    while !j.over() {
+        let mut trans = begin(store, Isolation::Repeatable);
+        let mut first: Option<[Vec<Small>; 2]> = None;
+        let was = store.reopened();
+        let mut look = || {
+            for _ in 0..1 + dice.roll(6) {
+                let now = [all(&mut trans, &tables[0], 0)?, all(&mut trans, &tables[1], 0)?];
+                let first = first.get_or_insert_with(|| now.clone());
+                if *first != now {
+                    wrong!(
+                        "a view moved; the store was reopened {was}, {} times",
+                        store.reopened()
+                    );
+                }
+                for who in (0..WRITERS).chain(HOT) {
+                    let at = |rows: &Vec<Small>| rows.iter().find(|r| r.id == who).map(|r| r.pay);
+                    if at(&now[0]) != at(&now[1]) {
+                        wrong!("a view with half of a transaction: {who}");
+                    }
+                }
+                let side = dice.roll(2) as usize;
+                if let Some(why) = check(&mut trans, &tables[side])? {
+                    wrong!("CHECK in a view: {why}");
+                }
+                let (side, index) = (dice.roll(2) as usize, 1 + dice.roll(2) as usize);
+                let mut by = all(&mut trans, &tables[side], index)?;
+                by.sort();
+                if by != now[side] {
+                    wrong!("index {index} of a view has other rows");
+                }
+                thread::sleep(Duration::from_millis(dice.roll(150)));
+            }
+            Ok::<_, Stop>(())
+        };
+        match look() {
+            Ok(()) => j.count("views"),
+            Err(why) => j.failed("a view", &why),
+        }
+        if store.reopened() != was {
+            j.count("views_over_a_reopening");
+        }
+        trans.rollback();
+    }
+}
+
+/// Inserts rows whose numbers the table gives.
+fn numberer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
+    let table = store.table("C").unwrap();
+    while !j.over() {
+        let n = 1 + dice.roll(4);
+        let first = table.reserve(1, 1, n, u64::from(u32::MAX)) as u32;
+        let mut ids: Vec<u32> = (first..first + n as u32).collect();
+        if dice.one_in(6) {
+            // And one that the client gives.
+            ids.push(first + 40);
+            table.raise(u64::from(first + 40), 1, 1, u64::from(u32::MAX));
+        }
+        let mut trans = begin(store, Isolation::Repeatable);
+        let put = ids.iter().try_for_each(|id| {
+            Small { id: *id, k: (id % 11) as u16, g: 0, pay: *id }.insert(&mut trans, &table, LONG)
+        });
+        match put {
+            Err(Stop::Duplicate) => wrong!("a number was given twice, of {ids:?}"),
+            Err(why) => j.failed("an insert", &why),
+            Ok(()) if !dice.one_in(10) => {
+                let note = |answer| {
+                    ids.iter().for_each(|id| {
+                        j.numbers.lock().unwrap().insert(*id, answer);
+                    })
+                };
+                note(Answer::None);
+                note(j.answer(trans.commit()));
+                continue;
+            }
+            Ok(()) => {}
+        }
+        trans.rollback();
+    }
+}
+
+/// Makes tables, fills, renames, empties and drops them.
+fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
+    while !j.over() {
+        let now = j.defined.lock().unwrap().states.last().unwrap().clone();
+        let fresh = format!("x{}", dice.roll(6));
+        let is_new = !now.contains_key(&fresh);
+        let old = now.keys().nth(dice.roll(now.len().max(1) as u64) as usize).cloned();
+        let mut next = now.clone();
+        let begins = |next: &Tables| j.defined.lock().unwrap().states.push(next.clone());
+        let ddl = |result: Result<(), Refusal>| match result {
+            Err(Refusal::Failed(why)) => Err(why),
+            Err(other) => wrong!("a statement on tables: {other:?}, at {now:?}"),
+            Ok(()) => Ok(()),
+        };
+        let result = match (dice.roll(5), old) {
+            (0, _) if is_new => {
+                next.insert(fresh.clone(), 0);
+                begins(&next);
+                ddl(store.create(&fresh, &WIDTHS, 1, false))
+            }
+            (1, Some(old)) => {
+                next.remove(&old);
+                begins(&next);
+                ddl(store.drop_table(&old))
+            }
+            (2, Some(old)) if is_new => {
+                let rows = next.remove(&old).unwrap();
+                next.insert(fresh.clone(), rows);
+                begins(&next);
+                ddl(store.rename(&old, &fresh))
+            }
+            (3, Some(old)) => {
+                next.insert(old.clone(), 0);
+                begins(&next);
+                ddl(store.create(&old, &WIDTHS, 1, true))
+            }
+            (4, Some(old)) if now[&old] == 0 => {
+                let n = 1 + dice.roll(1500) as u32;
+                let table = store.table(&old).unwrap();
+                let mut trans = begin(store, Isolation::Repeatable);
+                let filled = (0..n).try_for_each(|id| {
+                    let row = Small { id, k: (id % 90) as u16, g: 1, pay: id };
+                    row.insert(&mut trans, &table, LONG)
+                });
+                if let Err(why) = filled {
+                    j.failed("a fill", &why);
+                    trans.rollback();
+                    continue;
+                }
+                next.insert(old, n);
+                begins(&next);
+                trans.commit().map_err(|why| format!("{why:?}"))
+            }
+            _ => continue,
+        };
+        let before = !j.cut.load(SeqCst);
+        let mut defined = j.defined.lock().unwrap();
+        j.count("table_changes");
+        if let Err(why) = result {
+            j.failed("a statement on tables", &why);
+            // It did not happen. After the power went nobody can say which of
+            // the two the disk has.
+            if before {
+                defined.states.pop();
+            } else {
+                defined.states.push(now);
+                defined.unclear = true;
+            }
+        }
+        if before {
+            defined.sure = defined.states.len() - 1;
+        }
+    }
+}
