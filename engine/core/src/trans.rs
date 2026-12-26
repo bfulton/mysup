@@ -392,6 +392,12 @@ impl Trans {
         self.undone = false;
     }
 
+    /// A call of this transaction has died of a fault: what it has is not to be
+    /// relied on.
+    pub fn give_up(&mut self) {
+        self.undo_all();
+    }
+
     /// Undo everything, in the middle of a statement. Until the server says
     /// that the transaction is over, every call of it is refused.
     fn undo_all(&mut self) {

@@ -1,61 +1,60 @@
-//! MySup's core: supdb, and everything of the engine that needs no MySQL
-//! header. `include/mysup_core.h` is the whole of what the plugin sees,
-//! and says what each call means.
+//! MySup's core: supdb, the transactions on top of it, and everything of the
+//! engine that needs no MySQL header. This file is the line between the two
+//! halves: `include/mysup_core.h` is the whole of what the plugin sees, and says
+//! what each call means.
+//!
+//! What crosses is bytes and numbers. No panic does: one is caught here and
+//! answered as an error, and the transaction it happened in is undone. Where
+//! it left something of everybody's half done, the server is stopped.
 
-// The core that M3 is to use. Nothing reaches it yet.
-#[allow(dead_code)]
 mod buffer;
-#[allow(dead_code)]
 mod cursor;
-#[allow(dead_code)]
 mod dict;
-#[allow(dead_code)]
 mod key;
-#[allow(dead_code)]
 mod locks;
-#[allow(dead_code)]
 mod queue;
-#[allow(dead_code)]
 mod run;
-#[allow(dead_code)]
 mod store;
 #[cfg(test)]
 mod testing;
-#[allow(dead_code)]
 mod trans;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::ffi::{c_char, c_int};
+use std::cell::{RefCell, UnsafeCell};
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::mem::ManuallyDrop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
-use supdb::{Db, Options, ReadAdvice, SyncPolicy, ZPages};
+use supdb::{Options, ReadAdvice, SyncPolicy, ZPages};
 
-const ERR: c_int = -1;
+use buffer::Savepoint;
+use cursor::{Cursor, Shape};
+use dict::Table;
+use locks::{Client, For, Mode, Owner};
+use store::{text, Host, Level, Refusal, Res, Store};
+use trans::{Isolation, Stop, Trans, Want};
+
 const OK: c_int = 0;
 const FOUND: c_int = 1;
 const DUPLICATE: c_int = 2;
-const ABI_VERSION: u32 = 4;
+const EXISTS: c_int = 3;
+const ABSENT: c_int = 4;
+const ERR: c_int = -1;
+const TIMEOUT: c_int = -2;
+const DEADLOCK: c_int = -3;
+const CHANGED: c_int = -4;
+const KILLED: c_int = -5;
+const UNDONE: c_int = -6;
+const NEW_TABLE: c_int = -7;
+const FULL: c_int = -8;
+const DAMAGED: c_int = -9;
+
+const ABI_VERSION: u32 = 5;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "f8353ebc9e3c5e6365f33f548783af7f8a515efd\0";
-
-/// Where a table's counts are kept in its store: a key no index's tag
-/// reaches, since a table has far fewer than 254 indexes.
-const COUNTS_KEY: &[u8] = b"\xffcounts";
-const COUNT_BYTES: usize = 1 + 8 + 8;
-
-/// The first page of a scan that was promised no bound, and the most a
-/// page grows to. A page is read whole before its first entry is handed
-/// over, so a short scan should not pay for a long one's page.
-const FIRST_PAGE: usize = 8;
-const MAX_PAGE: usize = 256;
-/// The most keys read in one piece on a promise.
-const MAX_PROMISED_PAGE: u64 = 4096;
-
-type Res<T> = Result<T, String>;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -66,25 +65,56 @@ fn fail(message: String) -> c_int {
     ERR
 }
 
-/// Run a call's body and answer for it: its error, or a panic's, becomes
-/// `ERR` with the reason kept for `mysup_last_error`.
-fn guard(body: impl FnOnce() -> Res<c_int>) -> c_int {
-    match catch_unwind(AssertUnwindSafe(body)) {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(message)) => fail(message),
-        Err(panic) => {
-            let what = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "a panic that is not a message".to_string());
-            fail(format!("mysup core panicked: {what}"))
+fn stopped(stop: Stop) -> c_int {
+    match stop {
+        Stop::Timeout => TIMEOUT,
+        Stop::Deadlock => DEADLOCK,
+        Stop::Changed => CHANGED,
+        Stop::Killed => KILLED,
+        Stop::Undone => UNDONE,
+        Stop::NewTable => NEW_TABLE,
+        Stop::Duplicate => DUPLICATE,
+        Stop::Full => FULL,
+        Stop::Damaged(why) => {
+            fail(why);
+            DAMAGED
         }
+        Stop::Failed(why) => fail(why),
     }
 }
 
-fn text(e: impl std::fmt::Display) -> String {
-    e.to_string()
+fn refused(refusal: Refusal) -> c_int {
+    match refusal {
+        Refusal::Exists => EXISTS,
+        Refusal::Absent => ABSENT,
+        Refusal::Failed(why) => fail(why),
+    }
+}
+
+/// Run a call's body. Where it panics: why.
+fn caught(body: impl FnOnce() -> c_int) -> Result<c_int, String> {
+    catch_unwind(AssertUnwindSafe(body)).map_err(|panic| {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic that is not a message".to_string());
+        format!("mysup core panicked: {what}")
+    })
+}
+
+fn guard(body: impl FnOnce() -> c_int) -> c_int {
+    caught(body).unwrap_or_else(fail)
+}
+
+/// The same for a call that uses a store.
+fn guard_store(store: &Store, body: impl FnOnce() -> c_int) -> c_int {
+    caught(body).unwrap_or_else(|why| {
+        if store.poisoned() {
+            store.host.die(&why);
+        }
+        fail(why)
+    })
 }
 
 /// # Safety
@@ -98,18 +128,160 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 }
 
 /// # Safety
-/// `ptr` must be valid for `len` bytes.
-unsafe fn path_of(ptr: *const c_char, len: usize) -> Res<PathBuf> {
-    if ptr.is_null() {
-        return Err("a null path".to_string());
-    }
-    std::str::from_utf8(unsafe { bytes(ptr.cast(), len) })
-        .map(PathBuf::from)
-        .map_err(|_| "a path that is not UTF-8".to_string())
+/// `ptr` must be valid for `len` bytes, or null: then there is no room.
+unsafe fn room<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
-/// What the server asked of the stores opened from now on (`mysup_option`).
-/// Both are supdb's defaults until it asks.
+/// # Safety
+/// `ptr` must be valid for `len` bytes.
+unsafe fn name_of<'a>(ptr: *const c_char, len: usize) -> Res<&'a str> {
+    std::str::from_utf8(unsafe { bytes(ptr.cast(), len) })
+        .map_err(|_| "a name that is not UTF-8".to_string())
+}
+
+// -- the server ---------------------------------------------------------
+
+/// `mysup_host` of the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostCalls {
+    wait_begins: extern "C" fn(*mut c_void, c_int),
+    wait_ends: extern "C" fn(*mut c_void, c_int),
+    killed: extern "C" fn(*mut c_void) -> c_int,
+    log: extern "C" fn(c_int, *const c_char, usize),
+    die: extern "C" fn(*const c_char, usize),
+}
+
+impl Host for HostCalls {
+    fn log(&self, level: Level, message: &str) {
+        (self.log)(level as c_int, message.as_ptr().cast(), message.len());
+    }
+    fn die(&self, message: &str) {
+        (self.die)(message.as_ptr().cast(), message.len());
+        std::process::abort();
+    }
+}
+
+/// A session of the server's, by the pointer it gave.
+struct Session {
+    session: *mut c_void,
+    host: HostCalls,
+}
+
+// SAFETY: the pointer is the server's and is only handed back to it, in the
+// thread that has the session.
+unsafe impl Send for Session {}
+
+fn waited_for(what: For) -> c_int {
+    match what {
+        For::Row => 0,
+        For::Commit => 1,
+    }
+}
+
+impl Client for Session {
+    fn killed(&self) -> bool {
+        (self.host.killed)(self.session) != 0
+    }
+    fn wait_begins(&self, what: For) {
+        (self.host.wait_begins)(self.session, waited_for(what));
+    }
+    fn wait_ends(&self, what: For) {
+        (self.host.wait_ends)(self.session, waited_for(what));
+    }
+}
+
+/// What the plugin holds a store by.
+pub struct Opened {
+    store: Arc<Store>,
+    host: HostCalls,
+}
+
+/// What it holds a session's transactions by. `trans` is of the thread that has
+/// the session, `owner` of any.
+pub struct Trx {
+    owner: Arc<Owner>,
+    store: Arc<Store>,
+    trans: UnsafeCell<Trans>,
+}
+
+impl Trx {
+    /// Run a call's body with the transaction.
+    ///
+    /// # Safety
+    /// Only the thread that has the session, one call at a time.
+    unsafe fn with(&self, body: impl FnOnce(&mut Trans) -> Result<c_int, Stop>) -> c_int {
+        let trans = unsafe { &mut *self.trans.get() };
+        let answer = caught(|| body(trans).unwrap_or_else(stopped));
+        answer.unwrap_or_else(|why| {
+            let undone = !self.store.poisoned() && caught(|| {
+                trans.give_up();
+                OK
+            }).is_ok();
+            if !undone {
+                self.store.host.die(&why);
+            }
+            fail(why)
+        })
+    }
+}
+
+/// `mysup_want` of the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WantOf {
+    lock: u8,
+    skip: u8,
+    wait_ms: u64,
+}
+
+impl WantOf {
+    fn read(&self) -> Want {
+        Want {
+            lock: match self.lock {
+                0 => None,
+                1 => Some(Mode::Shared),
+                _ => Some(Mode::Exclusive),
+            },
+            most: Duration::from_millis(self.wait_ms),
+            skip: self.skip != 0,
+        }
+    }
+}
+
+/// `mysup_entry` of the header.
+#[repr(C)]
+pub struct EntryOf {
+    key: *const u8,
+    key_len: usize,
+    name: *const u8,
+    name_len: usize,
+}
+
+type KeysOf = extern "C" fn(*mut c_void, *const u8, *mut u8, *mut u8);
+
+/// The plugin's function that knows a row's keys.
+struct Asked(KeysOf, *mut c_void);
+
+impl Shape for Asked {
+    fn keys(&self, image: &[u8], key: &mut [u8], runs: &mut [u8]) {
+        (self.0)(self.1, image.as_ptr(), key.as_mut_ptr(), runs.as_mut_ptr());
+    }
+}
+
+/// A table by the pointer the plugin has: on loan, as its count is not moved.
+///
+/// # Safety
+/// The pointer must be from `mysup_table_open`, and not closed.
+unsafe fn table_of(table: *const Table) -> ManuallyDrop<Arc<Table>> {
+    ManuallyDrop::new(unsafe { Arc::from_raw(table) })
+}
+
+// -- settings and counters ----------------------------------------------
+
+/// What the server asked of a store opened from now on (`mysup_option`): supdb's
+/// defaults until it asks.
 #[derive(Clone, Copy)]
 struct Settings {
     read_advice: ReadAdvice,
@@ -148,9 +320,8 @@ fn set_option(name: &str, value: &str) -> Res<()> {
 fn options() -> Res<Options> {
     let s = *settings().read().map_err(text)?;
     let mut o = Options::default();
-    // The engine does not yet promise a commit to the device: a load is
-    // on the device from its settle, or the table's close.
-    o.sync = SyncPolicy::Explicit;
+    // An answered commit is on the device.
+    o.sync = SyncPolicy::Always;
     o.read_advice = s.read_advice;
     o.zpages = s.zpages;
     // supdb's experiment: a scan through the compact form asks the kernel
@@ -159,351 +330,24 @@ fn options() -> Res<Options> {
     Ok(o)
 }
 
-/// An open table: one supdb store.
-pub struct Table {
-    dir: PathBuf,
-    /// The writer's handle. Readers are made from it and read beside it.
-    db: Mutex<Db>,
-    /// Keys and values under each tag. Values are counted as they are put.
-    /// Keys are counted at a settle, but for the rows' own tag, where a
-    /// key holds one value: so the rows are always known, and how many
-    /// rows share an index's key is known as of the last settle.
-    counts: RwLock<HashMap<u8, (u64, u64)>>,
-    /// Puts the counts in the store do not have yet.
-    uncounted: AtomicU64,
-}
+/// What the core counts itself.
+const STATS: &[(&str, fn(&Store) -> u64)] = &[
+    ("commits\0", |s| s.grouped.load(Ordering::Relaxed)),
+    ("commit_groups\0", |s| s.groups.load(Ordering::Relaxed)),
+    ("folds\0", |s| s.folds.load(Ordering::Relaxed)),
+    ("rows_locked\0", |s| s.locks.held() as u64),
+    ("lock_waits\0", |s| s.locks.counts.waits.load(Ordering::Relaxed)),
+    ("lock_wait_us\0", |s| s.locks.counts.wait_micros.load(Ordering::Relaxed)),
+    ("lock_timeouts\0", |s| s.locks.counts.timeouts.load(Ordering::Relaxed)),
+    ("deadlocks\0", |s| s.locks.counts.deadlocks.load(Ordering::Relaxed)),
+    ("dropped_indexes\0", |s| s.purging() as u64),
+    ("store_reopened\0", |s| s.reopened()),
+];
 
-impl Table {
-    fn db(&self) -> Res<MutexGuard<'_, Db>> {
-        self.db.lock().map_err(text)
-    }
-}
-
-/// The tables open now, by directory. supdb locks a store's directory, so
-/// two opens of one table in the server have to be one open here.
-fn open_tables() -> &'static Mutex<HashMap<PathBuf, Weak<Table>>> {
-    static TABLES: OnceLock<Mutex<HashMap<PathBuf, Weak<Table>>>> = OnceLock::new();
-    TABLES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn is_open(tables: &HashMap<PathBuf, Weak<Table>>, dir: &Path) -> bool {
-    tables.get(dir).and_then(Weak::upgrade).is_some()
-}
-
-fn create(dir: &Path) -> Res<()> {
-    let db = Db::create(dir, options()?).map_err(text)?;
-    db.close().map_err(text)
-}
-
-fn parse_counts(value: &[u8]) -> HashMap<u8, (u64, u64)> {
-    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
-    value
-        .chunks_exact(COUNT_BYTES)
-        .map(|c| (c[0], (word(&c[1..9]), word(&c[9..17]))))
-        .collect()
-}
-
-fn open(dir: &Path) -> Res<Arc<Table>> {
-    let mut tables = open_tables().lock().map_err(text)?;
-    if let Some(table) = tables.get(dir).and_then(Weak::upgrade) {
-        return Ok(table);
-    }
-    let db = Db::open(dir, options()?).map_err(text)?;
-    let mut counts = HashMap::new();
-    db.read_all(COUNTS_KEY, |v| counts = parse_counts(v)).map_err(text)?;
-    let table = Arc::new(Table {
-        dir: dir.to_path_buf(),
-        db: Mutex::new(db),
-        counts: RwLock::new(counts),
-        uncounted: AtomicU64::new(0),
-    });
-    tables.insert(dir.to_path_buf(), Arc::downgrade(&table));
-    Ok(table)
-}
-
-fn close(table: Arc<Table>) -> Res<()> {
-    // Under the map's lock, so that an open of the same directory either
-    // finds this table alive or finds it gone, its store closed.
-    let mut tables = open_tables().lock().map_err(text)?;
-    match Arc::try_unwrap(table) {
-        Ok(last) => {
-            tables.remove(&last.dir);
-            let mut db = last.db.into_inner().map_err(text)?;
-            if last.uncounted.load(Ordering::Relaxed) > 0 {
-                keep_counts(&mut db, &*last.counts.read().map_err(text)?);
-            }
-            db.commit().map_err(text)?;
-            db.close().map_err(text)
-        }
-        Err(_still_open) => Ok(()),
-    }
-}
-
-fn drop_dir(dir: &Path) -> Res<()> {
-    let tables = open_tables().lock().map_err(text)?;
-    if is_open(&tables, dir) {
-        return Err(format!("{} is open", dir.display()));
-    }
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", dir.display())),
-    }
-}
-
-fn rename(from: &Path, to: &Path) -> Res<()> {
-    let tables = open_tables().lock().map_err(text)?;
-    for dir in [from, to] {
-        if is_open(&tables, dir) {
-            return Err(format!("{} is open", dir.display()));
-        }
-    }
-    std::fs::rename(from, to).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
-}
-
-fn put(table: &Table, key: &[u8], row: &[u8], mut index_keys: &[u8]) -> Res<c_int> {
-    let mut db = table.db()?;
-    if db.count(key).map_err(text)? > 0 {
-        return Ok(DUPLICATE);
-    }
-    db.append(key, row);
-    let mut counts = table.counts.write().map_err(text)?;
-    let rows = counts.entry(key[0]).or_default();
-    *rows = (rows.0 + 1, rows.1 + 1);
-    while let [lo, hi, rest @ ..] = index_keys {
-        let n = usize::from(u16::from_le_bytes([*lo, *hi]));
-        if n == 0 || rest.len() < n {
-            return Err("an index key cut short".to_string());
-        }
-        db.append(&rest[..n], key);
-        counts.entry(rest[0]).or_default().1 += 1;
-        index_keys = &rest[n..];
-    }
-    table.uncounted.fetch_add(1, Ordering::Relaxed);
-    Ok(OK)
-}
-
-/// Stage the counts under their key in the store.
-fn keep_counts(db: &mut Db, counts: &HashMap<u8, (u64, u64)>) {
-    let mut value = Vec::with_capacity(counts.len() * COUNT_BYTES);
-    for (tag, (keys, values)) in counts {
-        value.push(*tag);
-        value.extend_from_slice(&keys.to_le_bytes());
-        value.extend_from_slice(&values.to_le_bytes());
-    }
-    db.put(COUNTS_KEY, &value);
-}
-
-/// Keys and values under each of `tags`, by a walk of the whole store.
-fn count_tags(db: &Db, tags: &[u8]) -> Res<HashMap<u8, (u64, u64)>> {
-    const PAGE: usize = 1 << 16;
-    let mut counts: HashMap<u8, (u64, u64)> = tags.iter().map(|t| (*t, (0, 0))).collect();
-    let mut from = vec![0u8];
-    let mut last: Vec<u8> = Vec::new();
-    loop {
-        let keys = db
-            .scan(&from, PAGE, |k, _v| {
-                if let Some(c) = counts.get_mut(&k[0]) {
-                    if last != k {
-                        last.clear();
-                        last.extend_from_slice(k);
-                        c.0 += 1;
-                    }
-                    c.1 += 1;
-                } else if last != k {
-                    last.clear();
-                    last.extend_from_slice(k);
-                }
-            })
-            .map_err(text)?;
-        if keys < PAGE {
-            return Ok(counts);
-        }
-        from.clear();
-        from.extend_from_slice(&last);
-        from.push(0);
-    }
-}
-
-fn settle(table: &Table, tags: &[u8]) -> Res<()> {
-    let mut db = table.db()?;
-    db.commit().map_err(text)?;
-    db.flush().map_err(text)?;
-    db.settle().map_err(text)?;
-    let counts = count_tags(&db, tags)?;
-    keep_counts(&mut db, &counts);
-    db.commit().map_err(text)?;
-    db.flush().map_err(text)?;
-    db.settle().map_err(text)?;
-    // Under `zpages=always` the compact form is built here; under the
-    // other two this does nothing.
-    db.zpages_settle().map_err(text)?;
-    *table.counts.write().map_err(text)? = counts;
-    table.uncounted.store(0, Ordering::Relaxed);
-    Ok(())
-}
-
-/// One entry of a cursor's page: where its key and its value lie in the
-/// page's bytes.
-#[derive(Clone, Copy)]
-struct Entry {
-    key: (usize, usize),
-    value: (usize, usize),
-}
-
-/// A reading handle and its one cursor.
-pub struct Reader {
-    r: supdb::Reader,
-    /// The page: the bytes of its keys and values, and its entries.
-    page: Vec<u8>,
-    entries: Vec<Entry>,
-    at: usize,
-    tag: u8,
-    /// Where the page after this one starts, or None at the cursor's end.
-    next_from: Option<Vec<u8>>,
-    /// Keys to ask for in the next page.
-    ask: usize,
-    /// Keys still wanted, where the scan was promised a bound.
-    promised: Option<u64>,
-    // Last, so the store outlives the handle that reads it.
-    _table: Arc<Table>,
-}
-
-impl Reader {
-    fn get(&self, key: &[u8], out: &mut [u8]) -> Res<Option<usize>> {
-        let mut found = None;
-        let mut too_long = 0;
-        self.r
-            .read_all(key, |v| {
-                if found.is_none() && too_long == 0 {
-                    if v.len() <= out.len() {
-                        out[..v.len()].copy_from_slice(v);
-                        found = Some(v.len());
-                    } else {
-                        too_long = v.len();
-                    }
-                }
-            })
-            .map_err(text)?;
-        if too_long > 0 {
-            return Err(format!("a value of {too_long} bytes for room of {}", out.len()));
-        }
-        Ok(found)
-    }
-
-    fn clear(&mut self, tag: u8) {
-        self.page.clear();
-        self.entries.clear();
-        self.at = 0;
-        self.tag = tag;
-        self.next_from = None;
-        self.promised = None;
-    }
-
-    fn seek(&mut self, from: &[u8], max_keys: u64) -> Res<()> {
-        let Some(tag) = from.first() else {
-            return Err("a seek with no tag".to_string());
-        };
-        self.clear(*tag);
-        self.next_from = Some(from.to_vec());
-        if max_keys > 0 {
-            self.promised = Some(max_keys);
-            self.ask = max_keys.min(MAX_PROMISED_PAGE) as usize;
-        } else {
-            self.ask = FIRST_PAGE;
-        }
-        Ok(())
-    }
-
-    fn seek_key(&mut self, key: &[u8]) -> Res<()> {
-        self.clear(key.first().copied().unwrap_or(0));
-        let (page, entries) = (&mut self.page, &mut self.entries);
-        page.extend_from_slice(key);
-        let k = (0, key.len());
-        self.r
-            .read_all(key, |v| {
-                let at = page.len();
-                page.extend_from_slice(v);
-                entries.push(Entry { key: k, value: (at, v.len()) });
-            })
-            .map_err(text)?;
-        Ok(())
-    }
-
-    /// Read the next page, if there is one.
-    fn turn(&mut self) -> Res<()> {
-        let Some(from) = self.next_from.take() else {
-            return Ok(());
-        };
-        self.page.clear();
-        self.entries.clear();
-        self.at = 0;
-        let (tag, ask) = (self.tag, self.ask);
-        let (page, entries) = (&mut self.page, &mut self.entries);
-        let mut last: Option<(usize, usize)> = None;
-        let mut past = false;
-        let keys = self
-            .r
-            .scan(&from, ask, |k, v| {
-                if past || k.first() != Some(&tag) {
-                    past = true;
-                    return;
-                }
-                let key = match last {
-                    Some((at, len)) if &page[at..at + len] == k => (at, len),
-                    _ => {
-                        let at = page.len();
-                        page.extend_from_slice(k);
-                        last = Some((at, k.len()));
-                        (at, k.len())
-                    }
-                };
-                let at = page.len();
-                page.extend_from_slice(v);
-                entries.push(Entry { key, value: (at, v.len()) });
-            })
-            .map_err(text)?;
-        if past || keys < ask {
-            return Ok(());
-        }
-        let left = self.promised.map(|n| n.saturating_sub(keys as u64));
-        if left == Some(0) {
-            return Ok(());
-        }
-        if let Some((at, len)) = last {
-            // The least key above the last one read.
-            let mut next = self.page[at..at + len].to_vec();
-            next.push(0);
-            self.next_from = Some(next);
-        }
-        match left {
-            Some(n) => {
-                self.promised = Some(n);
-                self.ask = n.min(MAX_PROMISED_PAGE) as usize;
-            }
-            None => self.ask = (ask * 4).min(MAX_PAGE),
-        }
-        Ok(())
-    }
-
-    fn next(&mut self) -> Res<Option<Entry>> {
-        if self.at == self.entries.len() {
-            // A page can come back with keys of the next tag only, or
-            // empty short of its limit: either way the cursor has ended.
-            self.turn()?;
-        }
-        let entry = self.entries.get(self.at).copied();
-        self.at += entry.is_some() as usize;
-        Ok(entry)
-    }
-}
-
-/// What supdb counts about its compact form and the reads around it, as
-/// the server shows them: the names are supdb's own (`supdb::db::ZCounts`,
-/// which supdb keeps for its tests and may change). Summed over the tables
-/// open now, so `gate` and `phase` mean something with one table open.
-type Stat = (&'static str, fn(&supdb::db::ZCounts) -> u64);
-const STATS: &[Stat] = &[
+/// What supdb counts about its compact form and the reads around it, as the
+/// server shows them: the names are supdb's own (`supdb::db::ZCounts`, which
+/// supdb keeps for its tests and may change).
+const ZSTATS: &[(&str, fn(&supdb::db::ZCounts) -> u64)] = &[
     ("z_gate\0", |c| c.gate as u64),
     ("z_phase\0", |c| c.phase as u64),
     ("z_auto_inert\0", |c| c.auto_inert),
@@ -564,19 +408,6 @@ const STATS: &[Stat] = &[
     ("z_cover_looks\0", |c| c.cover_looks),
 ];
 
-fn stats(out: &mut [u64]) -> Res<()> {
-    out.fill(0);
-    let tables: Vec<Arc<Table>> =
-        open_tables().lock().map_err(text)?.values().filter_map(Weak::upgrade).collect();
-    for table in tables {
-        let counts = table.db()?.reader().map_err(text)?.zpage_counts();
-        for (slot, (_, read)) in out.iter_mut().zip(STATS) {
-            *slot += read(&counts);
-        }
-    }
-    Ok(())
-}
-
 // -- the boundary -------------------------------------------------------
 
 #[no_mangle]
@@ -611,287 +442,684 @@ pub unsafe extern "C" fn mysup_last_error(buf: *mut c_char, cap: usize) -> usize
 #[no_mangle]
 pub unsafe extern "C" fn mysup_option(name: *const c_char, value: *const c_char) -> c_int {
     guard(|| {
-        if name.is_null() || value.is_null() {
-            return Err("a null option".to_string());
+        let of = |s: *const c_char| unsafe { CStr::from_ptr(s) }.to_str().map_err(text);
+        let set = || set_option(of(name)?, of(value)?);
+        set().map_or_else(fail, |()| OK)
+    })
+}
+
+/// # Safety
+/// `dir` must be valid for `dir_len` bytes, `host` and `out` for their types.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_start(
+    dir: *const c_char,
+    dir_len: usize,
+    host: *const HostCalls,
+    out: *mut *mut Opened,
+) -> c_int {
+    guard(|| {
+        let host = unsafe { *host };
+        let open = || {
+            let dir = PathBuf::from(unsafe { name_of(dir, dir_len) }?);
+            Store::open(&dir, options()?, Arc::new(host))
+        };
+        match open() {
+            Ok(store) => {
+                unsafe { *out = Box::into_raw(Box::new(Opened { store, host })) };
+                OK
+            }
+            Err(why) => fail(why),
         }
-        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().map_err(text)?;
-        let value = unsafe { std::ffi::CStr::from_ptr(value) }.to_str().map_err(text)?;
-        set_option(name, value).map(|()| OK)
+    })
+}
+
+/// # Safety
+/// `opened` must be from `mysup_start`, and nobody may use it any more.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_stop(opened: *mut Opened) -> c_int {
+    guard(|| {
+        let opened = unsafe { Box::from_raw(opened) };
+        opened.store.close().map_or_else(fail, |()| OK)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mysup_stat_count() -> usize {
-    STATS.len()
+    STATS.len() + ZSTATS.len()
 }
 
-/// The name of counter `i`, static and NUL-terminated, or null past the
-/// last.
 #[no_mangle]
 pub extern "C" fn mysup_stat_name(i: usize) -> *const c_char {
-    STATS.get(i).map_or(std::ptr::null(), |(name, _)| name.as_ptr().cast())
+    let names = STATS.iter().map(|s| s.0).chain(ZSTATS.iter().map(|s| s.0));
+    names.into_iter().nth(i).map_or(std::ptr::null(), |name| name.as_ptr().cast())
 }
 
 /// # Safety
-/// `out` must be valid for `n` words.
+/// `opened` must be open and `out` valid for `n` words.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_stats(out: *mut u64, n: usize) -> c_int {
-    guard(|| {
-        if n == 0 {
-            return Ok(OK);
+pub unsafe extern "C" fn mysup_stats(opened: *const Opened, out: *mut u64, n: usize) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let form = store.with_template(|reader| reader.zpage_counts());
+        let own = STATS.iter().map(|s| s.1(store));
+        let all = own.chain(ZSTATS.iter().map(|s| s.1(&form)));
+        for (i, value) in all.take(n).enumerate() {
+            unsafe { *out.add(i) = value };
         }
-        stats(unsafe { std::slice::from_raw_parts_mut(out, n) }).map(|()| OK)
+        OK
     })
 }
 
-/// # Safety
-/// `dir` must be valid for `dir_len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_table_create(dir: *const c_char, dir_len: usize) -> c_int {
-    guard(|| create(&unsafe { path_of(dir, dir_len) }?).map(|()| OK))
-}
+// -- tables --
 
 /// # Safety
-/// `dir` must be valid for `dir_len` bytes and `out` for a write.
+/// `opened` must be open, `name` valid for `name_len` bytes and `widths` for `n`
+/// numbers.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_table_open(
-    dir: *const c_char,
-    dir_len: usize,
-    out: *mut *const Table,
+pub unsafe extern "C" fn mysup_table_create(
+    opened: *const Opened,
+    name: *const c_char,
+    name_len: usize,
+    widths: *const u16,
+    n: usize,
+    next: u64,
+    replace: c_int,
 ) -> c_int {
-    guard(|| {
-        let table = open(&unsafe { path_of(dir, dir_len) }?)?;
-        unsafe { *out = Arc::into_raw(table) };
-        Ok(OK)
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let create = || {
+            let name = unsafe { name_of(name, name_len) }?;
+            let widths = unsafe { std::slice::from_raw_parts(widths, n) };
+            store.create(name, widths, next, replace != 0)
+        };
+        create().map_or_else(refused, |()| OK)
     })
 }
 
 /// # Safety
-/// `table` must be one `mysup_table_open` handed out, closed once.
+/// `opened` must be open and `name` valid for `name_len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_table_close(table: *const Table) {
-    if !table.is_null() {
-        let _ = guard(|| close(unsafe { Arc::from_raw(table) }).map(|()| OK));
-    }
+pub unsafe extern "C" fn mysup_table_drop(
+    opened: *const Opened,
+    name: *const c_char,
+    name_len: usize,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let drop = || store.drop_table(unsafe { name_of(name, name_len) }?);
+        drop().map_or_else(refused, |()| OK)
+    })
 }
 
 /// # Safety
-/// `dir` must be valid for `dir_len` bytes.
+/// As `mysup_table_drop`.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_table_drop(dir: *const c_char, dir_len: usize) -> c_int {
-    guard(|| drop_dir(&unsafe { path_of(dir, dir_len) }?).map(|()| OK))
+pub unsafe extern "C" fn mysup_tables_drop(
+    opened: *const Opened,
+    prefix: *const c_char,
+    prefix_len: usize,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let drop = || store.drop_all(unsafe { name_of(prefix, prefix_len) }?);
+        drop().map_or_else(fail, |()| OK)
+    })
 }
 
 /// # Safety
-/// `from` and `to` must be valid for their lengths.
+/// `opened` must be open, and the names valid for their lengths.
 #[no_mangle]
 pub unsafe extern "C" fn mysup_table_rename(
+    opened: *const Opened,
     from: *const c_char,
     from_len: usize,
     to: *const c_char,
     to_len: usize,
 ) -> c_int {
-    guard(|| {
-        let (from, to) = unsafe { (path_of(from, from_len)?, path_of(to, to_len)?) };
-        rename(&from, &to).map(|()| OK)
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let rename = || {
+            let (from, to) = unsafe { (name_of(from, from_len)?, name_of(to, to_len)?) };
+            store.rename(from, to)
+        };
+        rename().map_or_else(refused, |()| OK)
     })
 }
 
 /// # Safety
-/// `table` must be open, and each pointer valid for its length.
+/// `opened` must be open; `each` is called with `arg`.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_put(
-    table: *const Table,
-    key: *const u8,
-    key_len: usize,
-    row: *const u8,
-    row_len: usize,
-    index_keys: *const u8,
-    index_keys_len: usize,
+pub unsafe extern "C" fn mysup_tables(
+    opened: *const Opened,
+    each: extern "C" fn(*mut c_void, *const c_char, usize),
+    arg: *mut c_void,
 ) -> c_int {
-    guard(|| unsafe {
-        put(&*table, bytes(key, key_len), bytes(row, row_len), bytes(index_keys, index_keys_len))
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        for name in store.all_tables() {
+            each(arg, name.as_ptr().cast(), name.len());
+        }
+        OK
     })
 }
+
+/// # Safety
+/// `opened` must be open, `name` valid for `name_len` bytes and `out` for a
+/// pointer.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_table_open(
+    opened: *const Opened,
+    name: *const c_char,
+    name_len: usize,
+    out: *mut *const Table,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || match unsafe { name_of(name, name_len) }.map(|n| store.table(n)) {
+        Ok(Some(table)) => {
+            unsafe { *out = Arc::into_raw(table) };
+            OK
+        }
+        Ok(None) => ABSENT,
+        Err(why) => fail(why),
+    })
+}
+
+/// # Safety
+/// `table` must be from `mysup_table_open`, and closed once.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_table_close(table: *const Table) {
+    guard(|| {
+        drop(unsafe { Arc::from_raw(table) });
+        OK
+    });
+}
+
+/// # Safety
+/// `table` must be open, index `i` one of its own, and `out` valid for 5 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_index_prefix(
+    table: *const Table,
+    i: usize,
+    out: *mut u8,
+) -> usize {
+    let prefix = unsafe { &(&(*table).indexes)[i].prefix };
+    unsafe { std::ptr::copy_nonoverlapping(prefix.as_ptr(), out, prefix.len()) };
+    prefix.len()
+}
+
+// -- transactions --
+
+/// # Safety
+/// `opened` must be open; `session` is handed back to the host's functions.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_new(
+    opened: *const Opened,
+    session: *mut c_void,
+) -> *mut Trx {
+    let opened = unsafe { &*opened };
+    let client = Box::new(Session { session, host: opened.host });
+    let trans = Trans::new(opened.store.clone(), client);
+    Box::into_raw(Box::new(Trx {
+        owner: trans.owner.clone(),
+        store: opened.store.clone(),
+        trans: UnsafeCell::new(trans),
+    }))
+}
+
+/// # Safety
+/// `trx` must be from `mysup_trx_new`, and nobody may use it any more.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_free(trx: *mut Trx) {
+    let trx = unsafe { Box::from_raw(trx) };
+    let store = trx.store.clone();
+    guard_store(&store, || {
+        drop(trx);
+        OK
+    });
+}
+
+/// # Safety
+/// `trx` must be alive. From any thread.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_kill(trx: *const Trx) {
+    guard(|| {
+        unsafe { &(*trx).owner }.stir();
+        OK
+    });
+}
+
+/// # Safety
+/// `trx` must be the calling session's: so for every call with one below.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_begin(
+    trx: *const Trx,
+    isolation: c_int,
+    alone: c_int,
+    most: u64,
+) {
+    unsafe { &*trx }.with_nothing(|trans| {
+        let isolation = if isolation == 0 { Isolation::Committed } else { Isolation::Repeatable };
+        trans.begin(isolation, alone != 0, usize::try_from(most).unwrap_or(usize::MAX));
+    });
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_statement(trx: *const Trx, undo: c_int) {
+    unsafe { &*trx }.with_nothing(|trans| trans.end_statement(undo != 0));
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_commit(trx: *const Trx) -> c_int {
+    unsafe { (*trx).with(|trans| trans.commit().map(|()| OK)) }
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_rollback(trx: *const Trx) {
+    unsafe { &*trx }.with_nothing(|trans| trans.rollback());
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_view(trx: *const Trx) -> c_int {
+    unsafe { (*trx).with(|trans| trans.take_view().map(|()| OK)) }
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_locks(trx: *const Trx) -> u64 {
+    unsafe { (*(*trx).trans.get()).locks() as u64 }
+}
+
+/// # Safety
+/// As `mysup_trx_begin`, and `out` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_savepoint_set(trx: *const Trx, out: *mut Savepoint) {
+    unsafe { &*trx }.with_nothing(|trans| unsafe { *out = trans.savepoint() });
+}
+
+/// # Safety
+/// As `mysup_trx_begin`, and `to` must be a savepoint of this transaction.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_savepoint_undo(trx: *const Trx, to: *const Savepoint) {
+    unsafe { &*trx }.with_nothing(|trans| trans.back_to(unsafe { *to }));
+}
+
+/// # Safety
+/// As `mysup_savepoint_undo`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_savepoint_release(trx: *const Trx, which: *const Savepoint) {
+    unsafe { &*trx }.with_nothing(|trans| trans.forget(unsafe { *which }));
+}
+
+impl Trx {
+    /// The same as `with` for what cannot fail.
+    fn with_nothing(&self, body: impl FnOnce(&mut Trans)) {
+        // SAFETY: the callers say so.
+        unsafe {
+            self.with(|trans| {
+                body(trans);
+                Ok(OK)
+            })
+        };
+    }
+}
+
+// -- reading --
 
 /// # Safety
 /// `table` must be open.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_commit(table: *const Table) -> c_int {
-    guard(|| unsafe { &*table }.db()?.commit().map(|()| OK).map_err(text))
+pub unsafe extern "C" fn mysup_cursor_open(table: *const Table) -> *mut Cursor {
+    let table = unsafe { table_of(table) };
+    Box::into_raw(Box::new(Cursor::new(Arc::clone(&table))))
 }
 
 /// # Safety
-/// `table` must be open and `tags` valid for `n` bytes.
+/// `cursor` must be from `mysup_cursor_open`, and closed once.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_settle(table: *const Table, tags: *const u8, n: usize) -> c_int {
-    guard(|| unsafe { settle(&*table, bytes(tags, n)) }.map(|()| OK))
+pub unsafe extern "C" fn mysup_cursor_close(cursor: *mut Cursor) {
+    drop(unsafe { Box::from_raw(cursor) });
 }
 
 /// # Safety
-/// `table` must be open, and `keys` and `values` valid for a write.
+/// `cursor` must be open and nobody else's: so for every call with one below.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_counts(
-    table: *const Table,
-    tag: u8,
-    keys: *mut u64,
-    values: *mut u64,
+pub unsafe extern "C" fn mysup_cursor_stop(cursor: *mut Cursor) {
+    unsafe { &mut *cursor }.stop();
+}
+
+/// # Safety
+/// The pointers must be valid for their lengths: so for every call below.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_get(
+    cursor: *mut Cursor,
+    trx: *const Trx,
+    want: *const WantOf,
+    key: *const u8,
+    key_len: usize,
+    row: *mut u8,
+    row_len: usize,
 ) -> c_int {
-    guard(|| {
-        let counts = unsafe { &*table }.counts.read().map_err(text)?;
-        let (k, v) = counts.get(&tag).copied().unwrap_or((0, 0));
-        unsafe {
-            *keys = k;
-            *values = v;
-        }
-        Ok(OK)
-    })
-}
-
-/// # Safety
-/// `table` must be open and `out` valid for a write.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_reader_open(table: *const Table, out: *mut *mut Reader) -> c_int {
-    guard(|| {
-        // A reference of the reader's own, beside the caller's.
-        let table = unsafe {
-            Arc::increment_strong_count(table);
-            Arc::from_raw(table)
-        };
-        let r = table.db()?.reader().map_err(text)?;
-        let reader = Reader {
-            r,
-            page: Vec::new(),
-            entries: Vec::new(),
-            at: 0,
-            tag: 0,
-            next_from: None,
-            ask: FIRST_PAGE,
-            promised: None,
-            _table: table,
-        };
-        unsafe { *out = Box::into_raw(Box::new(reader)) };
-        Ok(OK)
-    })
-}
-
-/// # Safety
-/// `reader` must be one `mysup_reader_open` handed out, closed once.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_reader_close(reader: *mut Reader) {
-    if !reader.is_null() {
-        let _ = guard(|| {
-            let reader = unsafe { Box::from_raw(reader) };
-            let Reader { r, _table: table, .. } = *reader;
-            drop(r);
-            close(table).map(|()| OK)
-        });
+    unsafe {
+        (*trx).with(|trans| {
+            let (key, want) = (bytes(key, key_len), (*want).read());
+            let row = room(row, row_len).unwrap_or_default();
+            Ok(if (*cursor).get(trans, key, &want, row)? { FOUND } else { OK })
+        })
     }
 }
 
 /// # Safety
-/// `reader` must be open.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_begin(reader: *mut Reader) {
-    let _ = guard(|| {
-        unsafe { &*reader }.r.snapshot();
-        Ok(OK)
-    });
-}
-
-/// # Safety
-/// `reader` must be open.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_end(reader: *mut Reader) {
-    let _ = guard(|| {
-        unsafe { &*reader }.r.release();
-        Ok(OK)
-    });
-}
-
-/// # Safety
-/// `reader` must be open, and each pointer valid for its length.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_get(
-    reader: *mut Reader,
-    key: *const u8,
-    key_len: usize,
-    out: *mut u8,
-    cap: usize,
-    out_len: *mut usize,
-) -> c_int {
-    guard(|| unsafe {
-        let room = if cap == 0 { &mut [][..] } else { std::slice::from_raw_parts_mut(out, cap) };
-        Ok(match (*reader).get(bytes(key, key_len), room)? {
-            Some(n) => {
-                *out_len = n;
-                FOUND
-            }
-            None => OK,
-        })
-    })
-}
-
-/// # Safety
-/// `reader` must be open, `key` valid for `key_len` and `count` for a write.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_count(
-    reader: *mut Reader,
-    key: *const u8,
-    key_len: usize,
-    count: *mut u64,
-) -> c_int {
-    guard(|| unsafe {
-        *count = (*reader).r.count(bytes(key, key_len)).map_err(text)?;
-        Ok(OK)
-    })
-}
-
-/// # Safety
-/// `reader` must be open and `from` valid for `from_len`.
+/// As `mysup_get`.
 #[no_mangle]
 pub unsafe extern "C" fn mysup_seek(
-    reader: *mut Reader,
+    cursor: *mut Cursor,
+    index: usize,
+    want: *const WantOf,
     from: *const u8,
     from_len: usize,
+    to: *const u8,
+    to_len: usize,
     max_keys: u64,
-) -> c_int {
-    guard(|| unsafe { (*reader).seek(bytes(from, from_len), max_keys) }.map(|()| OK))
+) {
+    guard(|| {
+        let (from, to) = unsafe { (bytes(from, from_len), bytes(to, to_len)) };
+        let to = (!to.is_empty()).then_some(to);
+        unsafe { (*cursor).seek(index, from, to, max_keys, (*want).read()) };
+        OK
+    });
+}
+
+/// An entry as the header has it, on loan from the cursor.
+fn lend(found: Option<cursor::Found>, out: *mut EntryOf) -> c_int {
+    let Some(found) = found else {
+        return OK;
+    };
+    let entry = EntryOf {
+        key: found.key.as_ptr(),
+        key_len: found.key.len(),
+        name: found.name.as_ptr(),
+        name_len: found.name.len(),
+    };
+    // SAFETY: the callers say that it is valid.
+    unsafe { *out = entry };
+    FOUND
 }
 
 /// # Safety
-/// `reader` must be open and `key` valid for `key_len`.
-#[no_mangle]
-pub unsafe extern "C" fn mysup_seek_key(
-    reader: *mut Reader,
-    key: *const u8,
-    key_len: usize,
-) -> c_int {
-    guard(|| unsafe { (*reader).seek_key(bytes(key, key_len)) }.map(|()| OK))
-}
-
-/// # Safety
-/// `reader` must be open, and the four outputs valid for a write.
+/// As `mysup_get`; `row` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn mysup_next(
-    reader: *mut Reader,
-    key: *mut *const u8,
-    key_len: *mut usize,
-    value: *mut *const u8,
-    value_len: *mut usize,
+    cursor: *mut Cursor,
+    trx: *const Trx,
+    row: *mut u8,
+    row_len: usize,
+    entry: *mut EntryOf,
 ) -> c_int {
-    guard(|| unsafe {
-        let reader = &mut *reader;
-        let Some(e) = reader.next()? else {
-            return Ok(OK);
-        };
-        let base = reader.page.as_ptr();
-        *key = base.add(e.key.0);
-        *key_len = e.key.1;
-        *value = base.add(e.value.0);
-        *value_len = e.value.1;
-        Ok(FOUND)
-    })
+    unsafe {
+        (*trx).with(|trans| Ok(lend((*cursor).next(trans, room(row, row_len))?, entry)))
+    }
+}
+
+/// # Safety
+/// As `mysup_next`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_last(
+    cursor: *mut Cursor,
+    trx: *const Trx,
+    index: usize,
+    want: *const WantOf,
+    from: *const u8,
+    from_len: usize,
+    to: *const u8,
+    to_len: usize,
+    row: *mut u8,
+    row_len: usize,
+    entry: *mut EntryOf,
+) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let (from, to) = (bytes(from, from_len), bytes(to, to_len));
+            let to = (!to.is_empty()).then_some(to);
+            let row = room(row, row_len);
+            Ok(lend((*cursor).last(trans, index, from, to, (*want).read(), row)?, entry))
+        })
+    }
+}
+
+/// # Safety
+/// As `mysup_get`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_unlock(cursor: *const Cursor, trx: *const Trx) {
+    unsafe { &*trx }.with_nothing(|trans| unsafe { &*cursor }.unlock(trans));
+}
+
+// -- writing --
+
+/// # Safety
+/// As `mysup_get`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_insert(
+    table: *const Table,
+    trx: *const Trx,
+    key: *const u8,
+    key_len: usize,
+    row: *const u8,
+    row_len: usize,
+    runs: *const u8,
+    runs_len: usize,
+    wait_ms: u64,
+) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let (key, row) = (bytes(key, key_len), bytes(row, row_len));
+            let (runs, most) = (bytes(runs, runs_len), Duration::from_millis(wait_ms));
+            trans.insert(&table_of(table), key, row, runs, most).map(|()| OK)
+        })
+    }
+}
+
+/// # Safety
+/// As `mysup_get`; `new_key` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_update(
+    table: *const Table,
+    trx: *const Trx,
+    key: *const u8,
+    key_len: usize,
+    new_key: *const u8,
+    row: *const u8,
+    row_len: usize,
+    changed: u64,
+    runs: *const u8,
+    runs_len: usize,
+    wait_ms: u64,
+) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let new_key = (!new_key.is_null()).then(|| bytes(new_key, key_len));
+            let (key, row) = (bytes(key, key_len), bytes(row, row_len));
+            let (runs, most) = (bytes(runs, runs_len), Duration::from_millis(wait_ms));
+            trans.update(&table_of(table), key, new_key, row, changed, runs, most).map(|()| OK)
+        })
+    }
+}
+
+/// # Safety
+/// As `mysup_get`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_delete(
+    table: *const Table,
+    trx: *const Trx,
+    key: *const u8,
+    key_len: usize,
+    runs: *const u8,
+    runs_len: usize,
+) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let (key, runs) = (bytes(key, key_len), bytes(runs, runs_len));
+            trans.delete(&table_of(table), key, runs).map(|()| OK)
+        })
+    }
+}
+
+/// # Safety
+/// `table` must be open and `trx` the calling session's.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_copy_begin(table: *const Table, trx: *const Trx, still: c_int) {
+    let table = unsafe { table_of(table) };
+    unsafe { &*trx }.with_nothing(|trans| trans.begin_copy(&table, still != 0));
+}
+
+/// # Safety
+/// As `mysup_copy_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_copy_end(table: *const Table, trx: *const Trx) -> c_int {
+    unsafe { (*trx).with(|trans| trans.end_copy(&table_of(table)).map(|()| OK)) }
+}
+
+/// # Safety
+/// As `mysup_copy_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_copy_abort(table: *const Table, trx: *const Trx) -> c_int {
+    unsafe {
+        (*trx).with(|trans| Ok(if trans.abort_copy(&table_of(table)) { FOUND } else { OK }))
+    }
+}
+
+/// # Safety
+/// `table` must be open: so for every call with a table alone below.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_auto_reserve(
+    table: *const Table,
+    offset: u64,
+    increment: u64,
+    n: u64,
+    max: u64,
+) -> u64 {
+    unsafe { &*table }.reserve(offset, increment, n, max)
+}
+
+/// # Safety
+/// As `mysup_auto_reserve`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_auto_raise(
+    table: *const Table,
+    value: u64,
+    offset: u64,
+    increment: u64,
+    max: u64,
+) {
+    unsafe { &*table }.raise(value, offset, increment, max);
+}
+
+/// # Safety
+/// As `mysup_auto_reserve`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_auto_next(table: *const Table) -> u64 {
+    unsafe { &*table }.next()
+}
+
+// -- what the optimizer asks, and upkeep --
+
+/// # Safety
+/// `table` must be open, and `trx` the calling session's or null.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_rows(table: *const Table, trx: *const Trx) -> u64 {
+    let table = unsafe { &*table };
+    if trx.is_null() {
+        return table.rows().max(0) as u64;
+    }
+    unsafe { (*(*trx).trans.get()).rows(table) }
+}
+
+/// # Safety
+/// `table` must be open, and the others valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_counted(
+    table: *const Table,
+    index: usize,
+    rows: *mut u64,
+    keys: *mut u64,
+) {
+    let counted = unsafe { &*table }.counted().get(index).copied().unwrap_or_default();
+    unsafe { (*rows, *keys) = (counted.rows, counted.keys) };
+}
+
+/// # Safety
+/// As `mysup_get`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_count_key(
+    table: *const Table,
+    trx: *const Trx,
+    run: *const u8,
+    run_len: usize,
+    rows: *mut u64,
+) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let width = usize::from((*table).primary().width);
+            *rows = trans.count_run(bytes(run, run_len), width)?;
+            Ok(OK)
+        })
+    }
+}
+
+/// # Safety
+/// As `mysup_copy_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_analyze(table: *const Table, trx: *const Trx) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let counted = trans.store.count(&table_of(table), || trans.killed())?;
+            Ok(if counted { OK } else { KILLED })
+        })
+    }
+}
+
+/// # Safety
+/// `cursor` must be open, `trx` the calling session's, `keys_of` as the header
+/// says it, and `why` valid for `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_check(
+    cursor: *mut Cursor,
+    trx: *const Trx,
+    row_len: usize,
+    keys_of: KeysOf,
+    arg: *mut c_void,
+    why: *mut c_char,
+    cap: usize,
+) -> c_int {
+    unsafe {
+        (*trx).with(|trans| {
+            let Some(wrong) = (*cursor).check(trans, &Asked(keys_of, arg), row_len)? else {
+                return Ok(OK);
+            };
+            if let Some(why) = room(why.cast(), cap).filter(|_| cap > 0) {
+                let n = wrong.len().min(cap - 1);
+                why[..n].copy_from_slice(&wrong.as_bytes()[..n]);
+                why[n] = 0;
+            }
+            Ok(FOUND)
+        })
+    }
+}
+
+/// # Safety
+/// `opened` must be open.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_settle(opened: *const Opened) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || store.settle().map_or_else(fail, |()| OK))
 }
 
 #[cfg(test)]

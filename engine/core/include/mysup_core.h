@@ -1,20 +1,20 @@
 /* The line between MySup's two halves.
 
    On the server's side of it, C++: the handler, the plugin's registration,
-   everything that touches a MySQL object. On the other, Rust: supdb and
-   what is built on it. Only bytes cross: no MySQL type, no Rust type. No
-   Rust panic crosses: one is caught and answered as MYSUP_ERR.
+   everything that touches a MySQL object. On the other, Rust: supdb, the
+   transactions on top of it, and the ways through a table. Only bytes and
+   numbers cross: no MySQL type, no Rust type. No Rust panic crosses: one is
+   caught and answered as MYSUP_ERR, and the transaction it came in is undone.
 
-   A call answers MYSUP_ERR, a negative number, where it failed, and
-   mysup_last_error then has the reason, for the calling thread. What a
-   call answers otherwise is said with it.
+   What the core knows of a table is its indexes, by number, and how many
+   bytes the columns of each take. A key is the index's prefix
+   (mysup_index_prefix) and then bytes that sort as the key's columns do.
+   Under a primary key is the row, bytes that mean nothing to the core. An
+   entry of a secondary index is a key and the name of its row: the row's
+   primary key without the prefix.
 
-   What the core knows of a table is keys and values. A key is a tag byte
-   and then bytes that sort as the key's columns do: tag t+1 is the table's
-   index number t. Under a primary key's bytes is the row. Under a
-   secondary index's key are the keys of the rows that have it, one value
-   each, tag and all. What the bytes of a key or of a row mean is the
-   plugin's business. */
+   Everything handed to a call is the caller's, and is not looked at after the
+   call returns. */
 #ifndef MYSUP_CORE_H
 #define MYSUP_CORE_H
 
@@ -25,14 +25,30 @@
 extern "C" {
 #endif
 
-#define MYSUP_ERR (-1)
-#define MYSUP_OK 0
-#define MYSUP_FOUND 1
-#define MYSUP_DUPLICATE 2
+/* -- answers ----------------------------------------------------------- */
+
+#define MYSUP_OK 0           /* done. Of a read: there is no such row */
+#define MYSUP_FOUND 1        /* of a read: here it is */
+#define MYSUP_DUPLICATE 2    /* the key has a row. It is locked, and nothing
+                                was put */
+#define MYSUP_EXISTS 3       /* there is a table of that name */
+#define MYSUP_ABSENT 4       /* there is no table of that name */
+
+#define MYSUP_ERR (-1)       /* mysup_last_error has why */
+#define MYSUP_TIMEOUT (-2)   /* the lock was not free in time */
+#define MYSUP_DEADLOCK (-3)  /* chosen to give way: the transaction is undone */
+#define MYSUP_CHANGED (-4)   /* the row is newer than the view: the transaction
+                                is undone */
+#define MYSUP_KILLED (-5)    /* the session was told to stop */
+#define MYSUP_UNDONE (-6)    /* the transaction was undone before this call */
+#define MYSUP_NEW_TABLE (-7) /* the table is newer than the view */
+#define MYSUP_FULL (-8)      /* the transaction holds as much as it may */
+#define MYSUP_DAMAGED (-9)   /* the store holds what it should not:
+                                mysup_last_error has what */
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 4u
+#define MYSUP_ABI_VERSION 5u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -42,99 +58,256 @@ const char *mysup_supdb_rev(void);
    cut to fit. Answers the message's whole length. */
 size_t mysup_last_error(char *buf, size_t cap);
 
-/* -- settings and counters ---------------------------------------------
+/* -- the store ---------------------------------------------------------
 
-   An option of supdb's, for every store opened from now on: an error for
-   a name or a value not listed here.
+   One store holds every table. It is opened when the plugin starts, before
+   any other call here, and closed when the server ends. */
+typedef struct mysup_store mysup_store;
 
-     read_advice  adaptive, random, normal, prefetch   (supdb's ReadAdvice)
-     zpages       auto, off, always                    (supdb's ZPages)
+enum { MYSUP_WAIT_ROW= 0, MYSUP_WAIT_COMMIT= 1 };
+enum { MYSUP_LOG_NOTE= 0, MYSUP_LOG_WARNING= 1, MYSUP_LOG_ERROR= 2 };
+
+/* The server, as far as the core has something to ask of it. `session` is
+   what mysup_trx_new was given. The first three are called in the thread that
+   has the session, the others in any, and none with a lock of the core's
+   held. */
+typedef struct mysup_host
+{
+  void (*wait_begins)(void *session, int what);
+  void (*wait_ends)(void *session, int what);
+  int (*killed)(void *session);
+  void (*log)(int level, const char *message, size_t length);
+  void (*die)(const char *message, size_t length); /* does not return */
+} mysup_host;
+
+/* An option of supdb's, for a store opened from now on: an error for a name
+   or a value not listed here.
+
+     read_advice    adaptive, random, normal, prefetch  (supdb's ReadAdvice)
+     zpages         auto, off, always                   (supdb's ZPages)
+     scan_prefetch  off, on
 
    Until it is set, an option is supdb's default: the first of its list. */
 int mysup_option(const char *name, const char *value);
 
-/* What supdb counts about its compact form and the reads around it,
-   summed over the tables open now. mysup_stat_name answers counter i's
-   name, static and NUL-terminated, and null past the last;
-   mysup_stats fills the first n. The names are supdb's own. */
+/* The directory is made where it is not there. */
+int mysup_start(const char *dir, size_t dir_len, const mysup_host *host,
+                mysup_store **out);
+/* Everything on the device and the store closed. Tables and sessions still
+   held can be let go afterwards; whatever would write is refused. */
+int mysup_stop(mysup_store *store);
+
+/* What the core counts, and what supdb counts about its compact form and the
+   reads around it. mysup_stat_name answers counter i's name, static and
+   NUL-terminated, and null past the last; mysup_stats fills the first n. */
 size_t mysup_stat_count(void);
 const char *mysup_stat_name(size_t i);
-int mysup_stats(uint64_t *out, size_t n);
+int mysup_stats(const mysup_store *store, uint64_t *out, size_t n);
+
+/* Everything sealed and merged. Every commit waits until it is done. */
+int mysup_settle(const mysup_store *store);
 
 /* -- tables ------------------------------------------------------------
 
-   A table is one supdb store, a directory, holding its rows and every
-   index on them. An open table is shared by everyone who opens the same
-   directory, and closes with the last of them. */
+   Each of these calls is one commit, on the device when it answers. */
 typedef struct mysup_table mysup_table;
 
-int mysup_table_create(const char *dir, size_t dir_len);
-int mysup_table_open(const char *dir, size_t dir_len, mysup_table **out);
-void mysup_table_close(mysup_table *table);
-/* Both refused while the table is open. To drop a directory that is not
-   there is not an error. */
-int mysup_table_drop(const char *dir, size_t dir_len);
-int mysup_table_rename(const char *from, size_t from_len, const char *to,
-                       size_t to_len);
+/* An index for each of `widths`, the bytes its columns take, the primary
+   key's first. `next` is the first AUTO_INCREMENT value, 0 or 1 where nothing
+   else was asked for. MYSUP_EXISTS, unless `replace`: then the table of that
+   name goes, and this one, empty, takes its place in the same commit. */
+int mysup_table_create(const mysup_store *store, const char *name,
+                       size_t name_len, const uint16_t *widths,
+                       size_t n_indexes, uint64_t next, int replace);
+/* The space comes back later, from a thread of the core's own. */
+int mysup_table_drop(const mysup_store *store, const char *name,
+                     size_t name_len);
+/* Every table whose name begins so. None is not an error. */
+int mysup_tables_drop(const mysup_store *store, const char *prefix,
+                      size_t prefix_len);
+int mysup_table_rename(const mysup_store *store, const char *from,
+                       size_t from_len, const char *to, size_t to_len);
+/* The names of all tables, one call of `each` a name. */
+int mysup_tables(const mysup_store *store,
+                 void (*each)(void *arg, const char *name, size_t name_len),
+                 void *arg);
 
-/* -- writing: enough to load a table, and no more ----------------------
+/* A table held on to stays what it was: one replaced or dropped meanwhile
+   goes when the last who holds it does. */
+int mysup_table_open(const mysup_store *store, const char *name,
+                     size_t name_len, const mysup_table **out);
+void mysup_table_close(const mysup_table *table);
+/* The bytes every key of index i begins with: writes 1, 2 or 5 of them and
+   answers how many. */
+size_t mysup_index_prefix(const mysup_table *table, size_t i, uint8_t out[5]);
 
-   Not transactional and not durable at a commit: what is put is read by
-   others from the next mysup_commit, and is on the device from the next
-   mysup_settle or the table's close. */
+/* -- transactions ------------------------------------------------------
 
-/* Put a row under its key, and its key under each of its index keys.
-   index_keys is those keys one after another, each behind its length as
-   two bytes, low byte first. MYSUP_DUPLICATE where the row's key holds a
-   row already, and nothing is put. */
-int mysup_put(mysup_table *table, const uint8_t *key, size_t key_len,
-              const uint8_t *row, size_t row_len, const uint8_t *index_keys,
-              size_t index_keys_len);
-int mysup_commit(mysup_table *table);
+   A mysup_trx is a session's, for one transaction after another. All calls
+   with it but mysup_trx_kill come from whichever thread has the session. */
+typedef struct mysup_trx mysup_trx;
 
-/* Bring the store to rest, everything sealed and merged, and count what
-   it holds: for each of the n tags, its keys and its values. */
-int mysup_settle(mysup_table *table, const uint8_t *tags, size_t n);
-/* The keys and the values under a tag. Values are counted as they are
-   put, so under the tag of a table's rows both are its rows, always. The
-   keys of an index's tag are as of the last settle, and zero before the
-   first. The counts are kept in the store. */
-int mysup_counts(mysup_table *table, uint8_t tag, uint64_t *keys,
-                 uint64_t *values);
+enum { MYSUP_READ_COMMITTED= 0, MYSUP_REPEATABLE_READ= 1 };
 
-/* -- reading -----------------------------------------------------------
+mysup_trx *mysup_trx_new(const mysup_store *store, void *session);
+/* Undoes what is open. */
+void mysup_trx_free(mysup_trx *trx);
+/* From any thread: a wait looks whether the session was killed, now or as it
+   begins. */
+void mysup_trx_kill(const mysup_trx *trx);
 
-   A reader belongs to one thread at a time. It reads what is committed,
-   and between mysup_begin and mysup_end one state of the store. */
-typedef struct mysup_reader mysup_reader;
+/* Before a statement's first use of a table. Begins a transaction where none
+   is open, and otherwise sets `most` alone. `alone`: the statement is all of
+   the transaction. `most`: bytes its changes and its locks may take. */
+void mysup_trx_begin(const mysup_trx *trx, int isolation, int alone,
+                     uint64_t most);
+/* The statement is over, and stays (0) or is undone (1); the transaction goes
+   on. The view ends with it at READ COMMITTED. */
+void mysup_trx_statement(const mysup_trx *trx, int undo);
+/* Answers when it is on the device. After any other answer nothing of it is
+   there. The transaction is over either way. */
+int mysup_trx_commit(const mysup_trx *trx);
+void mysup_trx_rollback(const mysup_trx *trx);
+/* Take the view now, and not at the first plain read. */
+int mysup_trx_view(const mysup_trx *trx);
+/* Locks held. */
+uint64_t mysup_trx_locks(const mysup_trx *trx);
 
-int mysup_reader_open(mysup_table *table, mysup_reader **out);
-void mysup_reader_close(mysup_reader *reader);
-void mysup_begin(mysup_reader *reader);
-void mysup_end(mysup_reader *reader);
+/* Plain numbers, that can be forgotten without a word. */
+typedef struct mysup_savepoint
+{
+  uint64_t at[3];
+} mysup_savepoint;
+void mysup_savepoint_set(const mysup_trx *trx, mysup_savepoint *out);
+/* What was changed since is undone. The locks and the view stay, and so does
+   the savepoint. */
+void mysup_savepoint_undo(const mysup_trx *trx, const mysup_savepoint *to);
+void mysup_savepoint_release(const mysup_trx *trx,
+                             const mysup_savepoint *which);
 
-/* The first value under a key, copied to out: MYSUP_FOUND and its length,
-   or MYSUP_OK where the key holds none. A value longer than cap is an
-   error. */
-int mysup_get(mysup_reader *reader, const uint8_t *key, size_t key_len,
-              uint8_t *out, size_t cap, size_t *out_len);
-/* How many values a key holds. */
-int mysup_count(mysup_reader *reader, const uint8_t *key, size_t key_len,
-                uint64_t *count);
+/* -- reading ----------------------------------------------------------- */
 
-/* A reader has one cursor. mysup_seek puts it before the first entry
-   whose key is at or above `from` and has from's tag; mysup_seek_key
-   before the entries of one key and no other. max_keys, where it is not
-   zero, is a promise that the scan wants no more than that many keys: it
-   is read in one piece, and the cursor ends after them. */
-int mysup_seek(mysup_reader *reader, const uint8_t *from, size_t from_len,
-               uint64_t max_keys);
-int mysup_seek_key(mysup_reader *reader, const uint8_t *key, size_t key_len);
-/* The next entry: MYSUP_FOUND with its key and value lent until the next
-   mysup_next or seek of this reader, or MYSUP_OK at the end. A key's values
-   come in the order they were put. */
-int mysup_next(mysup_reader *reader, const uint8_t **key, size_t *key_len,
-               const uint8_t **value, size_t *value_len);
+enum { MYSUP_PLAIN= 0, MYSUP_SHARED= 1, MYSUP_EXCLUSIVE= 2 };
+
+/* How a read is meant. MYSUP_PLAIN is by the view, which it takes if there is
+   none. The others lock each row they answer and read it as it is now; they
+   never take the view, but where one is held a row that is newer than it is
+   MYSUP_CHANGED. */
+typedef struct mysup_want
+{
+  uint8_t lock;
+  uint8_t skip;     /* pass over a row that somebody else has */
+  uint64_t wait_ms; /* or wait for it, so long at most */
+} mysup_want;
+
+/* An entry of an index, on loan from the cursor until it is sought, moved,
+   stopped or closed. A write or a commit does not end the loan. */
+typedef struct mysup_entry
+{
+  const uint8_t *key; /* with the index's prefix */
+  size_t key_len;
+  const uint8_t *name; /* the row's primary key, without its prefix */
+  size_t name_len;
+} mysup_entry;
+
+/* A handler's way through a table. It keeps nothing of a transaction. */
+typedef struct mysup_cursor mysup_cursor;
+
+mysup_cursor *mysup_cursor_open(const mysup_table *table);
+void mysup_cursor_close(mysup_cursor *cursor);
+/* Forget where it stands. */
+void mysup_cursor_stop(mysup_cursor *cursor);
+
+/* The row under a primary key, to `row`, which has to be as long as it is. */
+int mysup_get(mysup_cursor *cursor, const mysup_trx *trx,
+              const mysup_want *want, const uint8_t *key, size_t key_len,
+              uint8_t *row, size_t row_len);
+
+/* Stand before the first entry of index `index` at or above `from` and below
+   `to`, or before the index's end where `to_len` is 0. Reads nothing yet.
+   `max_keys`, where it is not 0, promises that there are no more keys than
+   that between the two. */
+void mysup_seek(mysup_cursor *cursor, size_t index, const mysup_want *want,
+                const uint8_t *from, size_t from_len, const uint8_t *to,
+                size_t to_len, uint64_t max_keys);
+/* The next entry and, unless `row` is null, its row. */
+int mysup_next(mysup_cursor *cursor, const mysup_trx *trx, uint8_t *row,
+               size_t row_len, mysup_entry *entry);
+/* The last entry at or above `from` and below `to`. The cursor then stands
+   nowhere. */
+int mysup_last(mysup_cursor *cursor, const mysup_trx *trx, size_t index,
+               const mysup_want *want, const uint8_t *from, size_t from_len,
+               const uint8_t *to, size_t to_len, uint8_t *row, size_t row_len,
+               mysup_entry *entry);
+/* The row this cursor read last was not wanted. Its lock goes if that read
+   took it and nothing of the transaction has met it since. */
+void mysup_unlock(const mysup_cursor *cursor, const mysup_trx *trx);
+
+/* -- writing -----------------------------------------------------------
+
+   `runs` has keys of secondary indexes, whole, one behind the other in the
+   order of the indexes. A row to be changed or deleted has been read under
+   an exclusive lock by this transaction; anything else is refused. */
+
+/* `runs`: a key for each secondary index. */
+int mysup_insert(const mysup_table *table, const mysup_trx *trx,
+                 const uint8_t *key, size_t key_len, const uint8_t *row,
+                 size_t row_len, const uint8_t *runs, size_t runs_len,
+                 uint64_t wait_ms);
+/* `changed` has bit i set where the key of index i + 1 changes, and `runs` has
+   the old and the new key of each of those. `new_key` is null where the
+   primary key stays. Where it does not, every bit is set: the row's name is in
+   every index. MYSUP_DUPLICATE is of `new_key`. */
+int mysup_update(const mysup_table *table, const mysup_trx *trx,
+                 const uint8_t *key, size_t key_len, const uint8_t *new_key,
+                 const uint8_t *row, size_t row_len, uint64_t changed,
+                 const uint8_t *runs, size_t runs_len, uint64_t wait_ms);
+/* `runs`: as for mysup_insert, of the row as it was read. */
+int mysup_delete(const mysup_table *table, const mysup_trx *trx,
+                 const uint8_t *key, size_t key_len, const uint8_t *runs,
+                 size_t runs_len);
+
+/* A copy into a table that nobody else can open. From its beginning to its
+   end, mysup_insert into the table takes no lock and the core commits now and
+   then. `still`: nobody can change what the statement reads, so that it reads
+   on in a new view after each of those commits. An end or an abort without a
+   beginning is nothing; an abort answers MYSUP_FOUND where there was one. */
+void mysup_copy_begin(const mysup_table *table, const mysup_trx *trx,
+                      int still);
+int mysup_copy_end(const mysup_table *table, const mysup_trx *trx);
+int mysup_copy_abort(const mysup_table *table, const mysup_trx *trx);
+
+/* -- AUTO_INCREMENT: from any thread ------------------------------------ */
+
+/* Takes the next n values that are `offset` and a multiple of `increment`:
+   answers the first. Above `max` it is none, and nothing was taken. */
+uint64_t mysup_auto_reserve(const mysup_table *table, uint64_t offset,
+                            uint64_t increment, uint64_t n, uint64_t max);
+/* A row with this value was put. */
+void mysup_auto_raise(const mysup_table *table, uint64_t value,
+                      uint64_t offset, uint64_t increment, uint64_t max);
+uint64_t mysup_auto_next(const mysup_table *table);
+
+/* -- what the optimizer asks, and upkeep --------------------------------- */
+
+/* Rows committed, and with a transaction its own on top. */
+uint64_t mysup_rows(const mysup_table *table, const mysup_trx *trx);
+/* What mysup_analyze last counted of an index: zeros before the first. */
+void mysup_counted(const mysup_table *table, size_t index, uint64_t *rows,
+                   uint64_t *keys);
+/* Rows under one key of a secondary index, for an estimate. Takes no view. */
+int mysup_count_key(const mysup_table *table, const mysup_trx *trx,
+                    const uint8_t *run, size_t run_len, uint64_t *rows);
+/* Count the rows and the keys of every index. */
+int mysup_analyze(const mysup_table *table, const mysup_trx *trx);
+/* Compare every row with every index, in the transaction's view. `keys_of`
+   writes a row's primary key and its keys in the secondary indexes, the latter
+   as mysup_insert takes them. MYSUP_FOUND where something is wrong, with what
+   in `why`. */
+int mysup_check(mysup_cursor *cursor, const mysup_trx *trx, size_t row_len,
+                void (*keys_of)(void *arg, const uint8_t *row, uint8_t *key,
+                                uint8_t *runs),
+                void *arg, char *why, size_t cap);
 
 #ifdef __cplusplus
 }

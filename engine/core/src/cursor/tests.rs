@@ -166,7 +166,7 @@ fn a_check_finds_what_is_wrong() {
         let mut home = Home::new("check");
         let table = filled(&home, 50, small);
         let mut trans = begun(&home);
-        assert_eq!(cursor(&table).check(&mut trans, IMAGE), Ok(None));
+        assert_eq!(check(&mut trans, &table), Ok(None));
         drop(trans);
         home.store.close().unwrap();
         let mut db = supdb::Db::open(&home.dir, options()).unwrap();
@@ -179,7 +179,7 @@ fn a_check_finds_what_is_wrong() {
         home.store = Store::open(&home.dir, options(), home.told.clone()).unwrap();
         let table = home.store.table("t").unwrap();
         let mut trans = begun(&home);
-        let said = cursor(&table).check(&mut trans, IMAGE).unwrap().unwrap_or_default();
+        let said = check(&mut trans, &table).unwrap().unwrap_or_default();
         assert!(said.contains(what), "{what}: {said}");
     }
 }

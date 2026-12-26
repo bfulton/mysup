@@ -260,7 +260,7 @@ impl Small {
 }
 
 /// How the core learns a small row's keys.
-struct Keys(Arc<Table>);
+pub struct Keys(pub Arc<Table>);
 
 impl Shape for Keys {
     fn keys(&self, image: &[u8], key: &mut [u8], runs: &mut [u8]) {
@@ -270,8 +270,13 @@ impl Shape for Keys {
     }
 }
 
+/// Compare a table with its indexes.
+pub fn check(trans: &mut Trans, table: &Arc<Table>) -> Result<Option<String>, Stop> {
+    cursor(table).check(trans, &Keys(table.clone()), IMAGE)
+}
+
 pub fn cursor(table: &Arc<Table>) -> Cursor {
-    Cursor::new(table.clone(), Box::new(Keys(table.clone())))
+    Cursor::new(table.clone())
 }
 
 pub fn key(table: &Table, id: u32) -> Vec<u8> {

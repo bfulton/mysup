@@ -1,291 +1,432 @@
+//! The line, called as the plugin calls it. What lies behind it has tests of its
+//! own.
+
 use super::*;
+use crate::testing::{Small, IMAGE, WIDTHS};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mysup-core-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// The server: a session is a pointer to one of these.
+#[derive(Default)]
+struct Client {
+    killed: AtomicBool,
+    began: AtomicU32,
+    ended: AtomicU32,
 }
 
-fn c(dir: &Path) -> (*const c_char, usize) {
-    let s = dir.to_str().unwrap();
-    (s.as_ptr().cast(), s.len())
+extern "C" fn wait_begins(session: *mut c_void, _: c_int) {
+    unsafe { &*session.cast::<Client>() }.began.fetch_add(1, Ordering::Relaxed);
+}
+extern "C" fn wait_ends(session: *mut c_void, _: c_int) {
+    unsafe { &*session.cast::<Client>() }.ended.fetch_add(1, Ordering::Relaxed);
+}
+extern "C" fn killed(session: *mut c_void) -> c_int {
+    c_int::from(unsafe { &*session.cast::<Client>() }.killed.load(Ordering::Relaxed))
+}
+extern "C" fn log(_: c_int, _: *const c_char, _: usize) {}
+extern "C" fn die(message: *const c_char, length: usize) {
+    let message = unsafe { bytes(message.cast(), length) };
+    eprintln!("the store would have the server die: {}", String::from_utf8_lossy(message));
+    std::process::abort();
 }
 
-fn last_error() -> String {
+const HOST: HostCalls = HostCalls { wait_begins, wait_ends, killed, log, die };
+const REPEATABLE: c_int = 1;
+const NO_WAIT: u64 = 0;
+const PLAIN: WantOf = WantOf { lock: 0, skip: 0, wait_ms: NO_WAIT };
+const EXCLUSIVE: WantOf = WantOf { lock: 2, skip: 0, wait_ms: NO_WAIT };
+
+fn said() -> String {
     let mut buf = [0u8; 512];
     let n = unsafe { mysup_last_error(buf.as_mut_ptr().cast(), buf.len()) };
     String::from_utf8_lossy(&buf[..n.min(buf.len() - 1)]).into_owned()
 }
 
-/// A table of rows under tag 1 by a 4-byte id, each with an entry under
-/// tag 2 by its id modulo `groups`.
-struct Fixture {
+fn at(name: &str) -> (*const c_char, usize) {
+    (name.as_ptr().cast(), name.len())
+}
+
+struct Server {
     dir: PathBuf,
-    table: *const Table,
-    reader: *mut Reader,
+    store: *mut Opened,
 }
 
-fn row_key(id: u32) -> [u8; 5] {
-    let b = id.to_be_bytes();
-    [1, b[0], b[1], b[2], b[3]]
-}
-
-fn group_key(g: u32) -> [u8; 5] {
-    let b = g.to_be_bytes();
-    [2, b[0], b[1], b[2], b[3]]
-}
-
-impl Fixture {
-    fn new(name: &str, rows: u32, groups: u32) -> Fixture {
-        let dir = scratch(name);
-        let (p, n) = c(&dir);
-        let mut table = std::ptr::null();
-        let mut reader = std::ptr::null_mut();
-        unsafe {
-            assert_eq!(mysup_table_create(p, n), OK, "{}", last_error());
-            assert_eq!(mysup_table_open(p, n, &mut table), OK, "{}", last_error());
-            for id in 1..=rows {
-                assert_eq!(put_row(table, id, groups), OK, "{}", last_error());
-            }
-            assert_eq!(mysup_commit(table), OK, "{}", last_error());
-            assert_eq!(mysup_reader_open(table, &mut reader), OK, "{}", last_error());
-        }
-        Fixture { dir, table, reader }
+impl Server {
+    fn new(name: &str) -> Server {
+        let dir = std::env::temp_dir().join(format!("mysup-line-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut server = Server { dir, store: null_mut() };
+        server.start();
+        server
     }
 
-    /// Every entry from `from` on, as (key, value).
-    fn walk(&self, from: &[u8], max_keys: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-        unsafe {
-            assert_eq!(mysup_seek(self.reader, from.as_ptr(), from.len(), max_keys), OK);
-            self.rest()
-        }
+    fn start(&mut self) {
+        let (p, n) = at(self.dir.to_str().unwrap());
+        assert_eq!(unsafe { mysup_start(p, n, &HOST, &mut self.store) }, OK, "{}", said());
     }
 
-    fn rest(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let mut out = Vec::new();
+    fn table(&self, name: &str) -> *const Table {
+        let ((p, n), mut table) = (at(name), null());
         unsafe {
-            loop {
-                let (mut k, mut kl, mut v, mut vl) = (std::ptr::null(), 0, std::ptr::null(), 0);
-                match mysup_next(self.reader, &mut k, &mut kl, &mut v, &mut vl) {
-                    FOUND => out.push((bytes(k, kl).to_vec(), bytes(v, vl).to_vec())),
-                    OK => return out,
-                    _ => panic!("{}", last_error()),
-                }
-            }
+            assert_eq!(mysup_table_create(self.store, p, n, WIDTHS.as_ptr(), 3, 1, 0), OK);
+            assert_eq!(mysup_table_open(self.store, p, n, &mut table), OK);
         }
+        table
+    }
+
+    fn session(&self, client: &Client) -> *mut Trx {
+        let session = std::ptr::from_ref(client).cast_mut().cast();
+        unsafe { mysup_trx_new(self.store, session) }
     }
 }
 
-impl Drop for Fixture {
+impl Drop for Server {
     fn drop(&mut self) {
-        unsafe {
-            mysup_reader_close(self.reader);
-            mysup_table_close(self.table);
+        if !std::thread::panicking() {
+            assert_eq!(unsafe { mysup_stop(self.store) }, OK, "{}", said());
+            std::fs::remove_dir_all(&self.dir).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-unsafe fn put_row(table: *const Table, id: u32, groups: u32) -> c_int {
-    let key = row_key(id);
-    let row = format!("row {id}");
-    let g = group_key(id % groups);
-    let mut index = vec![g.len() as u8, 0];
-    index.extend_from_slice(&g);
+fn insert(table: *const Table, trx: *const Trx, row: &Small) -> c_int {
+    let of = unsafe { &*table };
+    let (key, runs, image) = (row.key(of), row.runs(of), row.image());
     unsafe {
-        mysup_put(table, key.as_ptr(), key.len(), row.as_ptr(), row.len(), index.as_ptr(), index.len())
+        mysup_insert(
+            table, trx, key.as_ptr(), key.len(), image.as_ptr(), IMAGE, runs.as_ptr(),
+            runs.len(), NO_WAIT,
+        )
+    }
+}
+
+fn get(cursor: *mut Cursor, trx: *const Trx, want: &WantOf, id: u32) -> Result<Small, c_int> {
+    let mut row = [0; IMAGE];
+    let key = crate::testing::key(unsafe { &*cursor }.table(), id);
+    let answer =
+        unsafe { mysup_get(cursor, trx, want, key.as_ptr(), key.len(), row.as_mut_ptr(), IMAGE) };
+    if answer == FOUND { Ok(Small::read(&row)) } else { Err(answer) }
+}
+
+const A: Small = Small { id: 1, k: 10, g: 1, pay: 5 };
+const B: Small = Small { id: 2, k: 10, g: 2, pay: 6 };
+
+#[test]
+fn a_statement_goes_through_the_line() {
+    let mut server = Server::new("statement");
+    let table = server.table("./d/t");
+    let client = Client::default();
+    let trx = server.session(&client);
+    unsafe {
+        let cursor = mysup_cursor_open(table);
+        let of = &*table;
+        let mut prefix = [0; 5];
+        assert_eq!((mysup_index_prefix(table, 2, prefix.as_mut_ptr()), prefix[0]), (1, 3));
+        mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        assert_eq!((insert(table, trx, &A), insert(table, trx, &B)), (OK, OK));
+        assert_eq!(insert(table, trx, &A), DUPLICATE);
+        assert_eq!((mysup_rows(table, null()), mysup_rows(table, trx)), (0, 2));
+        mysup_trx_statement(trx, 0);
+        let mut savepoint = Savepoint::default();
+        mysup_savepoint_set(trx, &mut savepoint);
+        // Change B's first index, then its primary key; then go back.
+        assert_eq!(get(cursor, trx, &EXCLUSIVE, 2), Ok(B));
+        let to = Small { k: 11, ..B };
+        let (key, runs) = (B.key(of), [B.run(of, 1), to.run(of, 1)].concat());
+        let update = |new: Option<&Small>, row: &Small, changed: u64, runs: &[u8]| {
+            let new = new.map(|n| n.key(of));
+            mysup_update(
+                table, trx, key.as_ptr(), key.len(),
+                new.as_ref().map_or(null(), |n| n.as_ptr()),
+                row.image().as_ptr(), IMAGE, changed, runs.as_ptr(), runs.len(), NO_WAIT,
+            )
+        };
+        assert_eq!(update(None, &to, 1, &runs), OK, "{}", said());
+        let moved = Small { id: 7, ..to };
+        let runs = [to.run(of, 1), moved.run(of, 1), to.run(of, 2), moved.run(of, 2)].concat();
+        assert_eq!(update(Some(&A), &moved, 3, &runs), DUPLICATE);
+        assert_eq!(update(Some(&moved), &moved, 3, &runs), OK);
+        assert_eq!(get(cursor, trx, &PLAIN, 2), Err(OK));
+        assert_eq!(get(cursor, trx, &PLAIN, 7), Ok(moved));
+        mysup_savepoint_undo(trx, &savepoint);
+        mysup_savepoint_release(trx, &savepoint);
+        assert_eq!(get(cursor, trx, &PLAIN, 2), Ok(B));
+        assert_eq!(mysup_trx_commit(trx), OK);
+        assert_eq!((mysup_rows(table, null()), mysup_trx_locks(trx)), (2, 0));
+
+        // Through an index, and the last of it.
+        mysup_trx_begin(trx, REPEATABLE, 1, u64::MAX);
+        assert_eq!(mysup_trx_view(trx), OK);
+        let (from, mut row) = (A.run(of, 1), [0; IMAGE]);
+        mysup_seek(cursor, 1, &PLAIN, from.as_ptr(), from.len(), null(), 0, 0);
+        let mut entry = EntryOf { key: null(), key_len: 0, name: null(), name_len: 0 };
+        for expected in [A, B] {
+            assert_eq!(mysup_next(cursor, trx, row.as_mut_ptr(), IMAGE, &mut entry), FOUND);
+            assert_eq!(Small::read(&row), expected);
+            assert_eq!(bytes(entry.key, entry.key_len), from);
+            assert_eq!(bytes(entry.name, entry.name_len), expected.id.to_be_bytes());
+        }
+        assert_eq!(mysup_next(cursor, trx, null_mut(), 0, &mut entry), OK);
+        let from = &from[..1];
+        let last = mysup_last(
+            cursor, trx, 1, &PLAIN, from.as_ptr(), 1, null(), 0, row.as_mut_ptr(), IMAGE,
+            &mut entry,
+        );
+        assert_eq!((last, Small::read(&row)), (FOUND, B));
+        let (mut rows, mut keys) = (0, 0);
+        let run = A.run(of, 1);
+        assert_eq!(mysup_count_key(table, trx, run.as_ptr(), run.len(), &mut rows), OK);
+        assert_eq!((rows, mysup_analyze(table, trx)), (2, OK));
+        mysup_counted(table, 1, &mut rows, &mut keys);
+        assert_eq!((rows, keys), (2, 1));
+
+        // A row that is changed as it was read is deleted, and the counter
+        // goes on.
+        assert_eq!(get(cursor, trx, &EXCLUSIVE, 1), Ok(A));
+        let (key, runs) = (A.key(of), A.runs(of));
+        let deleted =
+            mysup_delete(table, trx, key.as_ptr(), key.len(), runs.as_ptr(), runs.len());
+        assert_eq!((deleted, mysup_trx_commit(trx)), (OK, OK));
+        assert_eq!(mysup_auto_reserve(table, 1, 1, 5, 127), 1);
+        mysup_auto_raise(table, 9, 1, 1, 127);
+        assert_eq!(mysup_auto_next(table), 10);
+        assert_eq!(client.began.load(Ordering::Relaxed), 2, "two commits");
+        assert_eq!(client.ended.load(Ordering::Relaxed), 2);
+
+        mysup_cursor_stop(cursor);
+        mysup_cursor_close(cursor);
+        mysup_trx_free(trx);
+        mysup_table_close(table);
+        assert_eq!((mysup_settle(server.store), mysup_stop(server.store)), (OK, OK));
+        server.start();
+        let ((p, n), mut table) = (at("./d/t"), null());
+        assert_eq!(mysup_table_open(server.store, p, n, &mut table), OK);
+        assert_eq!((mysup_rows(table, null()), mysup_auto_next(table)), (1, 10));
+        mysup_table_close(table);
     }
 }
 
 #[test]
-fn a_table_is_created_opened_twice_as_one_and_dropped_once_closed() {
-    let dir = scratch("life");
-    let (p, n) = c(&dir);
+fn tables_go_by_their_names() {
+    let server = Server::new("names");
+    let store = server.store;
     unsafe {
-        assert_eq!(mysup_table_create(p, n), OK, "{}", last_error());
-        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
-        assert_eq!(mysup_table_open(p, n, &mut a), OK, "{}", last_error());
-        assert_eq!(mysup_table_open(p, n, &mut b), OK, "{}", last_error());
-        assert_eq!(a, b, "two opens of one directory are one table");
-        assert_eq!(mysup_table_drop(p, n), ERR);
-        assert!(last_error().ends_with("is open"), "{}", last_error());
-        mysup_table_close(a);
-        assert_eq!(mysup_table_drop(p, n), ERR, "still open by the other");
-        mysup_table_close(b);
-        let moved = scratch("life-moved");
-        let (q, m) = c(&moved);
-        assert_eq!(mysup_table_rename(p, n, q, m), OK, "{}", last_error());
-        assert!(!dir.exists() && moved.exists());
-        assert_eq!(mysup_table_drop(q, m), OK, "{}", last_error());
-        assert!(!moved.exists());
-        assert_eq!(mysup_table_drop(q, m), OK, "a table that is gone is dropped");
+        for name in ["./a/t", "./a/u", "./b/t"] {
+            mysup_table_close(server.table(name));
+        }
+        let ((t, n), (u, m), (v, l)) = (at("./a/t"), at("./a/u"), at("./b/v"));
+        assert_eq!(mysup_table_create(store, t, n, WIDTHS.as_ptr(), 3, 0, 0), EXISTS);
+        assert_eq!(mysup_table_create(store, t, n, WIDTHS.as_ptr(), 3, 0, 1), OK);
+        assert_eq!(mysup_table_rename(store, t, n, u, m), EXISTS);
+        assert_eq!(mysup_table_rename(store, v, l, u, m), ABSENT);
+        assert_eq!(mysup_table_rename(store, t, n, v, l), OK);
+        assert_eq!(mysup_table_drop(store, t, n), ABSENT);
+        let mut table = null();
+        assert_eq!((mysup_table_open(store, t, n, &mut table), table), (ABSENT, null()));
+        extern "C" fn each(arg: *mut c_void, name: *const c_char, n: usize) {
+            let name = unsafe { name_of(name, n) }.unwrap().to_string();
+            unsafe { &mut *arg.cast::<Vec<String>>() }.push(name);
+        }
+        let mut names: Vec<String> = Vec::new();
+        assert_eq!(mysup_tables(store, each, (&raw mut names).cast()), OK);
+        names.sort();
+        assert_eq!(names, ["./a/u", "./b/t", "./b/v"]);
+        let (p, n) = at("./b/");
+        assert_eq!((mysup_tables_drop(store, p, n), mysup_table_drop(store, u, m)), (OK, OK));
+        names.clear();
+        assert_eq!((mysup_tables(store, each, (&raw mut names).cast()), names.len()), (OK, 0));
+        assert_eq!(mysup_table_drop(store, b"\xff".as_ptr().cast(), 1), ERR);
+        assert_eq!(said(), "a name that is not UTF-8");
     }
 }
 
 #[test]
-fn an_error_is_answered_with_its_reason() {
-    let dir = scratch("absent");
-    let (p, n) = c(&dir);
-    let mut t = std::ptr::null();
-    assert_eq!(unsafe { mysup_table_open(p, n, &mut t) }, ERR);
-    assert!(t.is_null());
-    assert!(!last_error().is_empty());
+fn each_refusal_has_its_answer() {
+    let server = Server::new("refusals");
+    let table = server.table("t");
+    let clients = [Client::default(), Client::default()];
+    let trxs = [server.session(&clients[0]), server.session(&clients[1])];
+    let [a, b] = trxs;
+    unsafe {
+        let cursors = [mysup_cursor_open(table), mysup_cursor_open(table)];
+        let begin = |trx| mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        begin(a);
+        assert_eq!((insert(table, a, &A), insert(table, a, &B), mysup_trx_commit(a)), (OK, OK, OK));
+
+        begin(a);
+        begin(b);
+        assert_eq!(get(cursors[0], a, &EXCLUSIVE, 1), Ok(A));
+        assert_eq!(get(cursors[1], b, &EXCLUSIVE, 1), Err(TIMEOUT));
+        assert_eq!(get(cursors[1], b, &WantOf { skip: 1, ..EXCLUSIVE }, 1), Err(OK));
+        mysup_unlock(cursors[0], a);
+        assert_eq!(get(cursors[1], b, &EXCLUSIVE, 1), Ok(A));
+        // A killed session does not wait, and one that waits stops.
+        let patient = WantOf { wait_ms: 20_000, ..EXCLUSIVE };
+        clients[0].killed.store(true, Ordering::Relaxed);
+        assert_eq!(get(cursors[0], a, &patient, 1), Err(KILLED));
+        clients[0].killed.store(false, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            // The pointers are for this thread; the owner is for any.
+            let owner = &(*a).owner;
+            let client = &clients[0];
+            s.spawn(move || {
+                while !owner.waits() {
+                    std::thread::yield_now();
+                }
+                client.killed.store(true, Ordering::Relaxed);
+                owner.stir();
+            });
+            assert_eq!(get(cursors[0], a, &patient, 1), Err(KILLED));
+        });
+        clients[0].killed.store(false, Ordering::Relaxed);
+        mysup_trx_kill(a);
+
+        // Changed since the view: undone, until the server says that it knows.
+        assert_eq!(get(cursors[0], a, &PLAIN, 1), Ok(A));
+        let of = &*table;
+        let (key, runs) = (A.key(of), A.runs(of));
+        let delete =
+            |trx| mysup_delete(table, trx, key.as_ptr(), key.len(), runs.as_ptr(), runs.len());
+        assert_eq!((delete(b), mysup_trx_commit(b)), (OK, OK));
+        assert_eq!(get(cursors[0], a, &EXCLUSIVE, 1), Err(CHANGED));
+        assert_eq!(get(cursors[0], a, &PLAIN, 1), Err(UNDONE));
+        assert_eq!(mysup_trx_commit(a), UNDONE);
+
+        // A view from before a table was made.
+        begin(a);
+        assert_eq!(mysup_trx_view(a), OK);
+        let late = server.table("late");
+        let cursor = mysup_cursor_open(late);
+        assert_eq!(get(cursor, a, &PLAIN, 1), Err(NEW_TABLE));
+        mysup_cursor_close(cursor);
+        mysup_table_close(late);
+        mysup_trx_rollback(a);
+
+        mysup_trx_begin(a, 0, 0, 10);
+        assert_eq!(insert(table, a, &A), FULL);
+        mysup_trx_rollback(a);
+        begin(a);
+        assert_eq!(delete(a), ERR);
+        assert_eq!(said(), "a change of a row that was not locked");
+        let mut short = [0; 3];
+        let key = B.key(of);
+        let got =
+            mysup_get(cursors[0], a, &PLAIN, key.as_ptr(), key.len(), short.as_mut_ptr(), 3);
+        assert_eq!((got, said().as_str()), (DAMAGED, "a row is 11 bytes long and not 3"));
+
+        // A copy, and one that is given up.
+        assert_eq!((mysup_copy_end(table, a), mysup_copy_abort(table, a)), (OK, OK));
+        mysup_copy_begin(table, a, 1);
+        assert_eq!((mysup_copy_end(table, a), mysup_copy_abort(table, a)), (OK, OK));
+        mysup_copy_begin(table, a, 1);
+        assert_eq!(mysup_copy_abort(table, a), FOUND);
+        for (trx, cursor) in trxs.into_iter().zip(cursors) {
+            mysup_cursor_close(cursor);
+            mysup_trx_free(trx);
+        }
+        mysup_table_close(table);
+    }
 }
 
+#[test]
+fn a_check_asks_the_plugin_for_a_rows_keys() {
+    let server = Server::new("check");
+    let table = server.table("t");
+    let client = Client::default();
+    let trx = server.session(&client);
+    extern "C" fn keys_of(arg: *mut c_void, row: *const u8, key: *mut u8, runs: *mut u8) {
+        let (table, wrong) = unsafe { *arg.cast::<(*const Table, bool)>() };
+        let mut row = Small::read(unsafe { bytes(row, IMAGE) });
+        row.k += u16::from(wrong);
+        let (of, copy) = (unsafe { &*table }, std::ptr::copy_nonoverlapping::<u8>);
+        let (k, r) = (row.key(of), row.runs(of));
+        unsafe {
+            copy(k.as_ptr(), key, k.len());
+            copy(r.as_ptr(), runs, r.len());
+        }
+    }
+    unsafe {
+        let cursor = mysup_cursor_open(table);
+        mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        assert_eq!((insert(table, trx, &A), insert(table, trx, &B)), (OK, OK));
+        for (wrong, answer) in [(false, OK), (true, FOUND)] {
+            let (mut arg, mut why) = ((table, wrong), [0u8; 40]);
+            let got = mysup_check(
+                cursor, trx, IMAGE, keys_of, (&raw mut arg).cast(), why.as_mut_ptr().cast(), 40,
+            );
+            assert_eq!(got, answer);
+            let why = CStr::from_bytes_until_nul(&why).unwrap().to_str().unwrap();
+            assert_eq!(why, if wrong { "index 1: under [02, 00, 0a, 00, 00, 00," } else { "" });
+        }
+        mysup_cursor_close(cursor);
+        mysup_trx_free(trx);
+        mysup_table_close(table);
+    }
+}
+
+/// A fault in a call is that call's error and its transaction's end, and the
+/// others go on.
 #[test]
 fn a_panic_does_not_cross() {
     assert_eq!(guard(|| panic!("on purpose")), ERR);
-    assert_eq!(last_error(), "mysup core panicked: on purpose");
-}
-
-#[test]
-fn the_rev_is_the_dependency_s() {
-    let manifest = include_str!("../Cargo.toml");
-    assert!(manifest.contains(SUPDB_REV.trim_end_matches('\0')));
-    assert_eq!(mysup_abi_version(), ABI_VERSION);
-}
-
-#[test]
-fn a_row_is_got_by_its_key_and_a_second_put_of_it_is_refused() {
-    let f = Fixture::new("get", 10, 3);
-    let mut out = [0u8; 16];
-    let mut n = 0;
+    assert_eq!(said(), "mysup core panicked: on purpose");
+    let server = Server::new("panic");
+    let table = server.table("t");
+    let client = Client::default();
+    let trx = server.session(&client);
     unsafe {
-        let k = row_key(7);
-        assert_eq!(mysup_get(f.reader, k.as_ptr(), 5, out.as_mut_ptr(), 16, &mut n), FOUND);
-        assert_eq!(&out[..n], b"row 7");
-        let k = row_key(11);
-        assert_eq!(mysup_get(f.reader, k.as_ptr(), 5, out.as_mut_ptr(), 16, &mut n), OK);
-        let k = row_key(7);
-        assert_eq!(mysup_get(f.reader, k.as_ptr(), 5, out.as_mut_ptr(), 2, &mut n), ERR);
-        assert_eq!(put_row(f.table, 7, 3), DUPLICATE);
-        let (mut keys, mut rows) = (0, 0);
-        assert_eq!(mysup_counts(f.table, 1, &mut keys, &mut rows), OK);
-        assert_eq!((keys, rows), (10, 10), "a refused put is not counted");
-    }
-}
-
-#[test]
-fn a_scan_walks_one_tag_in_key_order_across_pages() {
-    // More rows than the largest page, so the walk turns pages.
-    let rows = (MAX_PAGE * 3 + 5) as u32;
-    let f = Fixture::new("scan", rows, 7);
-    let got = f.walk(&row_key(1), 0);
-    assert_eq!(got.len(), rows as usize);
-    for (i, (key, value)) in got.iter().enumerate() {
-        assert_eq!(key[..], row_key(i as u32 + 1));
-        assert_eq!(value, format!("row {}", i + 1).as_bytes());
-    }
-    // From the middle, and it stops where tag 1 does.
-    assert_eq!(f.walk(&row_key(rows - 2), 0).len(), 3);
-    assert_eq!(f.walk(&row_key(rows + 1), 0).len(), 0);
-    // The other tag: seven keys, each holding the keys of its rows, in
-    // the order they were put.
-    let groups = f.walk(&[2], 0);
-    assert_eq!(groups.len(), rows as usize);
-    assert_eq!(groups[0].0[..], group_key(0));
-    assert_eq!(groups[0].1[..], row_key(7));
-    assert_eq!(groups[1].1[..], row_key(14));
-    assert_eq!(groups.last().unwrap().0[..], group_key(6));
-}
-
-#[test]
-fn a_promised_scan_reads_its_keys_and_ends() {
-    let f = Fixture::new("promise", 50, 5);
-    let got = f.walk(&row_key(10), 4);
-    assert_eq!(got.iter().map(|(k, _)| k[4]).collect::<Vec<_>>(), [10, 11, 12, 13]);
-    // A promise of more keys than there are.
-    assert_eq!(f.walk(&row_key(49), 100).len(), 2);
-    // Keys, not entries: two keys of tag 2 hold twenty entries.
-    assert_eq!(f.walk(&group_key(3), 2).len(), 20);
-}
-
-#[test]
-fn a_seek_of_one_key_holds_that_key_s_entries_alone() {
-    let f = Fixture::new("key", 20, 4);
-    unsafe {
-        let k = group_key(1);
-        assert_eq!(mysup_seek_key(f.reader, k.as_ptr(), k.len()), OK);
-        let got = f.rest();
-        assert_eq!(got.iter().map(|(_, v)| v[4]).collect::<Vec<_>>(), [1, 5, 9, 13, 17]);
-        assert!(got.iter().all(|(key, _)| key[..] == k));
-        let k = group_key(9);
-        assert_eq!(mysup_seek_key(f.reader, k.as_ptr(), k.len()), OK);
-        assert!(f.rest().is_empty());
-        let mut n = 0;
-        let k = group_key(2);
-        assert_eq!(mysup_count(f.reader, k.as_ptr(), k.len(), &mut n), OK);
-        assert_eq!(n, 5);
-    }
-}
-
-#[test]
-fn a_settle_counts_what_the_store_holds_and_the_counts_outlast_a_close() {
-    let f = Fixture::new("counts", 100, 8);
-    let (p, n) = c(&f.dir);
-    let (mut keys, mut values) = (9, 9);
-    unsafe {
-        // Before a settle the rows are known, and an index's entries,
-        // but not how many keys they lie under.
-        assert_eq!(mysup_counts(f.table, 1, &mut keys, &mut values), OK);
-        assert_eq!((keys, values), (100, 100));
-        assert_eq!(mysup_counts(f.table, 2, &mut keys, &mut values), OK);
-        assert_eq!((keys, values), (0, 100));
-        assert_eq!(mysup_settle(f.table, [1u8, 2].as_ptr(), 2), OK, "{}", last_error());
-        assert_eq!(mysup_counts(f.table, 1, &mut keys, &mut values), OK);
-        assert_eq!((keys, values), (100, 100));
-        assert_eq!(mysup_counts(f.table, 2, &mut keys, &mut values), OK);
-        assert_eq!((keys, values), (8, 100));
-        // The counts' own key is no row and no index entry.
-        assert_eq!(f.walk(&row_key(1), 0).len(), 100);
-        assert_eq!(f.walk(&[2], 0).len(), 100);
-        // Close everything, open again.
-        mysup_reader_close(f.reader);
-        mysup_table_close(f.table);
-        let mut table = std::ptr::null();
-        assert_eq!(mysup_table_open(p, n, &mut table), OK, "{}", last_error());
-        assert_eq!(mysup_counts(table, 2, &mut keys, &mut values), OK);
-        assert_eq!((keys, values), (8, 100));
-        let mut reader = std::ptr::null_mut();
-        assert_eq!(mysup_reader_open(table, &mut reader), OK);
-        let f = std::mem::ManuallyDrop::new(f);
-        let again = Fixture { dir: f.dir.clone(), table, reader };
-        assert_eq!(again.walk(&row_key(1), 0).len(), 100);
-    }
-}
-
-#[test]
-fn the_rows_are_counted_through_a_close_with_no_settle() {
-    let dir = scratch("uncounted");
-    {
-        let f = Fixture::new("uncounted", 30, 4);
-        unsafe {
-            mysup_reader_close(f.reader);
-            mysup_table_close(f.table);
-        }
-        std::mem::forget(f);
-    }
-    let (p, n) = c(&dir);
-    let mut table = std::ptr::null();
-    let (mut keys, mut rows) = (0, 0);
-    unsafe {
-        assert_eq!(mysup_table_open(p, n, &mut table), OK, "{}", last_error());
-        assert_eq!(mysup_counts(table, 1, &mut keys, &mut rows), OK);
-        assert_eq!((keys, rows), (30, 30));
+        let cursor = mysup_cursor_open(table);
+        mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        assert_eq!(insert(table, trx, &A), OK);
+        assert_eq!((*trx).with(|_| panic!("in a call")), ERR);
+        assert_eq!(said(), "mysup core panicked: in a call");
+        assert_eq!(mysup_trx_locks(trx), 0);
+        assert_eq!(get(cursor, trx, &PLAIN, 1), Err(UNDONE));
+        mysup_trx_rollback(trx);
+        mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        assert_eq!(get(cursor, trx, &PLAIN, 1), Err(OK));
+        mysup_cursor_close(cursor);
+        mysup_trx_free(trx);
         mysup_table_close(table);
-        assert_eq!(mysup_table_drop(p, n), OK);
     }
 }
 
 #[test]
-fn a_reader_holds_one_state_between_begin_and_end() {
-    let f = Fixture::new("snapshot", 5, 2);
-    unsafe {
-        mysup_begin(f.reader);
-        assert_eq!(put_row(f.table, 6, 2), OK);
-        assert_eq!(mysup_commit(f.table), OK);
-        assert_eq!(f.walk(&row_key(1), 0).len(), 5, "the state it began with");
-        mysup_end(f.reader);
-        assert_eq!(f.walk(&row_key(1), 0).len(), 6, "what is committed now");
+fn the_header_says_what_is_here() {
+    let manifest = include_str!("../Cargo.toml");
+    assert_eq!(manifest.matches(SUPDB_REV.trim_end_matches('\0')).count(), 2);
+    let header = include_str!("../include/mysup_core.h");
+    assert!(header.contains(&format!("#define MYSUP_ABI_VERSION {}u", mysup_abi_version())));
+    // Every function of the one is one of the other's.
+    let line = include_str!("lib.rs");
+    let here = line.matches("#[no_mangle]").count();
+    let names: Vec<&str> = line
+        .split("extern \"C\" fn ")
+        .filter(|f| f.starts_with("mysup_"))
+        .map(|f| f.split('(').next().unwrap())
+        .collect();
+    assert_eq!(names.len(), here);
+    for name in &names {
+        assert!(header.contains(&format!("{name}(")), "{name}");
     }
+    assert_eq!(std::mem::size_of::<Savepoint>(), 24);
+    assert_eq!(std::mem::size_of::<WantOf>(), 16);
+}
+
+#[test]
+fn options_and_counters_have_names() {
+    let server = Server::new("stats");
+    let set = |name: &CStr, value: &CStr| unsafe { mysup_option(name.as_ptr(), value.as_ptr()) };
+    assert_eq!((set(c"zpages", c"auto"), set(c"read_advice", c"adaptive")), (OK, OK));
+    assert_eq!(set(c"zpages", c"sometimes"), ERR);
+    assert_eq!(said(), "no option zpages with the value sometimes");
+    mysup_stat_name(0);
+    let n = mysup_stat_count();
+    let name = |i| unsafe { CStr::from_ptr(mysup_stat_name(i)) }.to_str().unwrap();
+    assert_eq!((name(0), name(STATS.len()), mysup_stat_name(n)), ("commits", "z_gate", null()));
+    let mut values = vec![u64::MAX; n + 1];
+    let table = server.table("t");
+    assert_eq!(unsafe { mysup_stats(server.store, values.as_mut_ptr(), n) }, OK);
+    assert_eq!((values[0], values[1], values[n]), (1, 1, u64::MAX), "one commit made the table");
+    unsafe { mysup_table_close(table) };
 }

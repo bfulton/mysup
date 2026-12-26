@@ -137,7 +137,7 @@ fn a_sum_stays_what_it_is_in_every_view() {
     assert_eq!(rows.values().map(|r| r.0.pay).sum::<u32>(), N * 1_000);
     let mut trans = home.trans();
     trans.begin(Isolation::Repeatable, false, usize::MAX);
-    assert_eq!(cursor(&table).check(&mut trans, IMAGE), Ok(None));
+    assert_eq!(check(&mut trans, &table), Ok(None));
 }
 
 /// Everybody adds one to the same few rows, found by a walk along an index

@@ -52,7 +52,6 @@ pub struct Cursor {
     /// By which a transaction tells the locks of its cursors apart.
     id: u64,
     table: Arc<Table>,
-    shape: Box<dyn Shape>,
     index: usize,
     want: Want,
     bytes: Vec<u8>,
@@ -120,13 +119,12 @@ fn push(bytes: &mut Vec<u8>, part: &[u8]) -> Span {
 }
 
 impl Cursor {
-    pub fn new(table: Arc<Table>, shape: Box<dyn Shape>) -> Cursor {
+    pub fn new(table: Arc<Table>) -> Cursor {
         static CURSORS: AtomicU64 = AtomicU64::new(1);
         Cursor {
             id: CURSORS.fetch_add(1, Ordering::Relaxed),
             to: Vec::new(),
             table,
-            shape,
             index: 0,
             want: Want::PLAIN,
             bytes: Vec::new(),
@@ -457,11 +455,11 @@ impl Cursor {
     }
 
     /// The keys of a row of this table in all its indexes.
-    fn keys(&self, image: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn keys(&self, shape: &dyn Shape, image: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let length = |i: usize| self.table.indexes[i].key_len();
         let mut key = vec![0; length(0)];
         let mut runs = vec![0; (1..self.table.indexes.len()).map(length).sum()];
-        self.shape.keys(image, &mut key, &mut runs);
+        shape.keys(image, &mut key, &mut runs);
         (key, runs)
     }
 
@@ -542,7 +540,12 @@ impl Cursor {
 
     /// Compare every row with every index in one state of the store, the
     /// transaction's: answers what is wrong first. `length` is a row's.
-    pub fn check(&mut self, trans: &mut Trans, length: usize) -> Result<Option<String>, Stop> {
+    pub fn check(
+        &mut self,
+        trans: &mut Trans,
+        shape: &dyn Shape,
+        length: usize,
+    ) -> Result<Option<String>, Stop> {
         const LOOK: u64 = 1 << 10;
         let mut image = vec![0; length];
         let mut rows = 0u64;
@@ -560,7 +563,7 @@ impl Cursor {
                     }
                     Err(other) => return Err(other),
                 }
-                let (key, runs) = self.keys(&image);
+                let (key, runs) = self.keys(shape, &image);
                 let name = &key[self.table.primary().prefix.len()..];
                 let own = match index {
                     0 => [&key[..], name].concat(),

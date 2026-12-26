@@ -711,6 +711,11 @@ impl Store {
         Ok(())
     }
 
+    /// How often the store was opened again after a failure.
+    pub fn reopened(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
     /// Dropped indexes whose keys are not all deleted. For tests, and for
     /// whoever wonders where the space is.
     pub fn purging(&self) -> usize {
