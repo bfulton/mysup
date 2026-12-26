@@ -245,7 +245,20 @@ uint64_t patience(THD *thd)
    known to the server, or null after an error the client has been told. */
 mysup_trx *begin(THD *thd)
 {
-  const auto isolation= thd_tx_isolation(thd);
+  auto isolation= thd_tx_isolation(thd);
+  switch (thd_sql_command(thd)) {
+  case SQLCOM_CHECK:
+  case SQLCOM_ANALYZE:
+  case SQLCOM_OPTIMIZE:
+  case SQLCOM_CHECKSUM:
+    /* They look at a table by itself, in one state of it. And the server
+       takes a table that it cannot lock for them to be corrupt. */
+    if (isolation == ISO_SERIALIZABLE)
+      isolation= ISO_REPEATABLE_READ;
+    break;
+  default:
+    break;
+  }
   if (isolation == ISO_SERIALIZABLE)
   {
     my_printf_error(ER_ISOLATION_MODE_NOT_SUPPORTED,
@@ -531,7 +544,14 @@ class ha_mysup final : public handler
       errkey= m_dup_key= m_pk;
       return HA_ERR_FOUND_DUPP_KEY;
     case MYSUP_TIMEOUT:
+    {
+      /* The transaction stays. In a function or a trigger the whole statement
+         fails all the same, whatever handler there is for the error: what
+         this call says beside its argument. */
+      THD *thd= ha_thd();
+      thd->mark_transaction_to_rollback(thd->transaction_rollback_request);
       return HA_ERR_LOCK_WAIT_TIMEOUT;
+    }
     case MYSUP_DEADLOCK:
       ha_thd()->mark_transaction_to_rollback(true);
       return HA_ERR_LOCK_DEADLOCK;
@@ -1104,13 +1124,25 @@ public:
         bounded= to.step_past(prefix);
     }
     seek(from, bounded ? &to : nullptr, keys_between(k, start, end));
-    return next_entry(table->record[0]);
+    return next_in_range(&SSV::ha_read_key_count);
   }
 
   int read_range_next() override
   {
     return eq_range ? handler::read_range_next()
-                    : next_entry(table->record[0]);
+                    : next_in_range(&SSV::ha_read_next_count);
+  }
+
+  /* The server calls the two above by no wrapper, as it does everything
+     else that reads a row: so this does what the wrapper would. A statement
+     that changes several tables marks the row it has changed in `status`, and
+     passes by every later row that is not marked anew. */
+  int next_in_range(ulong SSV::*counter)
+  {
+    increment_statistics(counter);
+    const int r= next_entry(table->record[0]);
+    table->status= r ? STATUS_NOT_FOUND : 0;
+    return r;
   }
 
   /* The row read last did not match. */

@@ -358,6 +358,17 @@ def main():
             no, why = refused(inst, q)
             check(f"refused: {what}", no, why)
         same(inst, check, QUERIES[:1], tables, "after what was refused")
+        # But a look at the whole table is not refused at SERIALIZABLE: the
+        # server would say that the table is corrupt.
+        looked = Session(inst.sock, "d")
+        looked.sql("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        said = [looked.sql(f"{what} TABLE m")[-1][-1] for what in
+                ("CHECK", "ANALYZE", "OPTIMIZE")]
+        sums = [r[1] for r in looked.sql("CHECKSUM TABLE i, m")]
+        looked.close()
+        check("CHECK, ANALYZE, OPTIMIZE and CHECKSUM at SERIALIZABLE",
+              said == ["OK"] * 3 and sums[0] and sums[0] == sums[1],
+              [said, sums])
 
         failed = beside_innodb.main(inst.sock, say=lambda line: print(
             line if line[:6] in ("ok    ", "FAILED") else "       " + line))
