@@ -295,6 +295,9 @@ fn savepoints_go_as_the_server_has_them_go() {
     buffer.back_to(b);
     assert_eq!(has(&buffer), [1]);
     put(&mut buffer, 4);
+    buffer.undo_statement();
+    assert_eq!(has(&buffer), [1], "the last statement began behind what is undone");
+    put(&mut buffer, 4);
     buffer.back_to(b);
     assert_eq!(has(&buffer), [1]);
     assert_eq!(buffer.savepoints.len(), 1, "what came after it is no more");
