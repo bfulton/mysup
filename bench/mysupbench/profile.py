@@ -88,6 +88,7 @@ _OWN_THREADS = (
     (re.compile(r"^rocksdb:"), "rocksdb_core"),
     (re.compile(r"^myrocks-"), "myrocks"),
     (re.compile(r"^supdb-"), "supdb"),
+    (re.compile(r"^mysup-"), "mysup_core"),
 )
 
 # Threads whose work is set by the clock and not by the queries. supdb's
