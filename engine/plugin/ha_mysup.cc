@@ -478,6 +478,9 @@ class ha_mysup final : public handler
   Place m_at;
   /* AUTO_INCREMENT values this statement was promised and has not used. */
   ulonglong m_promised_ids= 0;
+  /* The statement replaces a row that it finds under a new row's key, or
+     changes it. */
+  bool m_replaces= false;
 
   const KEY &key(uint index) const { return table->key_info[index]; }
 
@@ -519,6 +522,19 @@ class ha_mysup final : public handler
   {
     return std::min<uint>(my_count_bits(map),
                           key(index).user_defined_key_parts);
+  }
+
+  /* The same of a range's end: zero where that is no bound. For a scan in
+     groups the server makes ranges of an index whose first column has none.
+     That column is in the map, and its value is not in the key: which is
+     shorter then than the map says, and what it has is of other columns. */
+  uint columns(uint index, const key_range *end) const
+  {
+    const uint parts= end ? columns(index, end->keypart_map) : 0;
+    uint length= 0;
+    for (uint i= 0; i < parts; i++)
+      length+= key(index).key_part[i].store_length;
+    return parts && end->length == length ? parts : 0;
   }
 
   /* The place before the first columns of a key. */
@@ -861,6 +877,7 @@ public:
     mysup_cursor_stop(m_cursor);
     m_place= NOWHERE;
     m_promised_ids= 0;
+    m_replaces= false;
     return 0;
   }
 
@@ -885,6 +902,13 @@ public:
       if (mysup_trx *trx= trx_of(thd))
         if (mysup_copy_abort(m_table, trx) == MYSUP_FOUND)
           return HA_ERR_ROLLBACK;
+      return 0;
+    case HA_EXTRA_WRITE_CAN_REPLACE:
+    case HA_EXTRA_INSERT_WITH_UPDATE:
+      m_replaces= true;
+      return 0;
+    case HA_EXTRA_WRITE_CANNOT_REPLACE:
+      m_replaces= false;
       return 0;
     default:
       return 0;
@@ -1107,21 +1131,19 @@ public:
     const KEY &k= key(m_index);
     const uint prefix= m_prefix[m_index].length;
     Place from, to;
-    if (start)
+    if (uint parts= columns(m_index, start))
     {
-      place_of(m_index, start->key, columns(m_index, start->keypart_map),
-               &from);
+      place_of(m_index, start->key, parts, &from);
       if (start->flag == HA_READ_AFTER_KEY && !from.step_past(prefix))
         return HA_ERR_END_OF_FILE;
     }
     else
       first_place(m_index, &from);
-    bool bounded= end != nullptr;
-    if (end)
+    bool bounded= false;
+    if (uint parts= columns(m_index, end))
     {
-      place_of(m_index, end->key, columns(m_index, end->keypart_map), &to);
-      if (end->flag == HA_READ_AFTER_KEY)
-        bounded= to.step_past(prefix);
+      place_of(m_index, end->key, parts, &to);
+      bounded= end->flag != HA_READ_AFTER_KEY || to.step_past(prefix);
     }
     seek(from, bounded ? &to : nullptr, keys_between(k, start, end));
     return next_in_range(&SSV::ha_read_key_count);
@@ -1142,6 +1164,17 @@ public:
     increment_statistics(counter);
     const int r= next_entry(table->record[0]);
     table->status= r ? STATUS_NOT_FOUND : 0;
+    return r;
+  }
+
+  /* The server's index merges give up without a word where the first row of a
+     part cannot be read, and the statement would go on as if there were none:
+     whoever reads a range for them is to say what was wrong. */
+  int multi_range_read_next(range_id_t *range) override
+  {
+    const int r= handler::multi_range_read_next(range);
+    if (r && r != HA_ERR_END_OF_FILE && r != HA_ERR_KEY_NOT_FOUND)
+      print_error(r, MYF(0));
     return r;
   }
 
@@ -1196,7 +1229,7 @@ public:
     const size_t length= key_of_row(m_pk, buf, row_key) - row_key;
     int r= mysup_insert(m_table, m_trx, row_key, length, buf,
                         table->s->reclength, runs, runs_of_row(buf, runs),
-                        m_want.wait_ms);
+                        m_replaces, m_want.wait_ms);
     if (numbered)
     {
       if (r == MYSUP_OK || (r == MYSUP_DUPLICATE && goes_on_after_duplicate()))

@@ -52,7 +52,7 @@ const NEW_TABLE: c_int = -7;
 const FULL: c_int = -8;
 const DAMAGED: c_int = -9;
 
-const ABI_VERSION: u32 = 5;
+const ABI_VERSION: u32 = 6;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "f8353ebc9e3c5e6365f33f548783af7f8a515efd\0";
 
@@ -916,13 +916,15 @@ pub unsafe extern "C" fn mysup_insert(
     row_len: usize,
     runs: *const u8,
     runs_len: usize,
+    replaces: c_int,
     wait_ms: u64,
 ) -> c_int {
     unsafe {
         (*trx).with(|trans| {
             let (key, row) = (bytes(key, key_len), bytes(row, row_len));
             let (runs, most) = (bytes(runs, runs_len), Duration::from_millis(wait_ms));
-            trans.insert(&table_of(table), key, row, runs, most).map(|()| OK)
+            let found = if replaces != 0 { Mode::Exclusive } else { Mode::Shared };
+            trans.insert(&table_of(table), key, row, runs, found, most).map(|()| OK)
         })
     }
 }

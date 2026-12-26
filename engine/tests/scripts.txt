@@ -262,6 +262,56 @@ b: COMMIT
 c: COMMIT
 d: COMMIT; SELECT * FROM t
 
+## a row that others keep as it is, and an insert of its key | RC RR
+ab: BEGIN; SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+a: INSERT INTO t VALUES (1,1,1)
+b: INSERT IGNORE INTO t VALUES (1,1,1),(4,40,4); UPDATE IGNORE t SET id=1 WHERE id=4
+a: SELECT * FROM t WHERE id=1 FOR UPDATE
+b: COMMIT
+a: COMMIT; BEGIN; INSERT IGNORE INTO t VALUES (2,2,2); SELECT * FROM t WHERE id=3 FOR UPDATE; INSERT IGNORE INTO t VALUES (3,3,3)
+b: SET {wait}=1; BEGIN; SELECT * FROM t WHERE id=2 LOCK IN SHARE MODE; SELECT * FROM t WHERE id=3 LOCK IN SHARE MODE
++1.2
+b: ROLLBACK
+a: ROLLBACK
+
+## a row that others keep as it is, and a REPLACE of it | RC RR
+ab: BEGIN; SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+a: INSERT INTO t VALUES (1,1,1) ON DUPLICATE KEY UPDATE v=v+1
+b: COMMIT
+a: REPLACE INTO t VALUES (2,2,2)
+b: BEGIN; SELECT * FROM t WHERE id=1 LOCK IN SHARE MODE
+a: COMMIT
+b: ROLLBACK; SELECT * FROM t
+
+## an index merge that meets a deadlock at its first row | RC RR
+0: CREATE TABLE y(id INT PRIMARY KEY, k INT NOT NULL, n INT NOT NULL, KEY(k)) ENGINE={e}; INSERT INTO y SELECT seq,seq%6,0 FROM seq_0_to_23
+b: BEGIN; UPDATE y SET n=n+1 WHERE id>4
+a: BEGIN; UPDATE t SET v=1000 WHERE id=1; UPDATE y SET n=n+1 WHERE k=1 OR id=5
+b: UPDATE y SET n=n+1 WHERE id=1
+a: INSERT INTO t VALUES (77,77,77); COMMIT
+b: COMMIT
+a: SELECT SUM(n) FROM y; SELECT * FROM t
+
+## an index merge that meets a conflict at its first row | RR
+0: CREATE TABLE y(id INT PRIMARY KEY, k INT NOT NULL, n INT NOT NULL, KEY(k)) ENGINE={e}; INSERT INTO y SELECT seq,seq%6,0 FROM seq_0_to_23
+a: BEGIN; SELECT * FROM t
+b: UPDATE y SET n=n+1
+a: INSERT INTO t VALUES (55,55,55); UPDATE y SET n=n+1 WHERE k=1 OR id=5; INSERT INTO t VALUES (66,66,66); COMMIT; SELECT * FROM t; BEGIN; SELECT * FROM t
+b: UPDATE y SET n=n+1
+a: INSERT INTO t VALUES (56,55,55); DELETE FROM y WHERE k=1 OR k>4; INSERT INTO t VALUES (67,66,66); COMMIT; SELECT * FROM t; SELECT COUNT(*), SUM(n) FROM y
+
+## an index merge that waits too long at its first row | RR
+0: CREATE TABLE y(id INT PRIMARY KEY, k INT NOT NULL, n INT NOT NULL, KEY(k)) ENGINE={e}; INSERT INTO y SELECT seq,seq%6,0 FROM seq_0_to_23
+b: BEGIN; UPDATE y SET n=n+1 WHERE id>4
+a: SET {wait}=1; UPDATE y SET n=n+1 WHERE k=1 OR id=5
++1.2
+a: DELETE FROM y WHERE k=1 OR k>4
++1.2
+a: SELECT * FROM y WHERE k=1 OR id=5 FOR UPDATE
++1.2
+b: COMMIT
+a: SELECT COUNT(*), SUM(n) FROM y
+
 ## a deadlock: the one that changed less gives way
 ab: BEGIN
 a: UPDATE t SET v=11 WHERE id=1; INSERT INTO t VALUES (11,1,1),(12,1,1),(13,1,1)
@@ -418,6 +468,27 @@ a: UPDATE o SET v=6 WHERE id=2 => error 1020 ;; 4
 a: BEGIN; UPDATE t SET v=100 WHERE id=2
 b: UPDATE t SET v=0 WHERE v=3
 a: COMMIT
+
+## a view that is made in the middle of a locking scan | RC RR
+0: CREATE TABLE o(id INT PRIMARY KEY, v INT) ENGINE={e}; INSERT INTO o VALUES (1,100),(2,200),(3,300)
+b: BEGIN; UPDATE t SET v=v+10
+a: UPDATE t SET v=v+(SELECT o.v FROM o WHERE o.id=t.id)
+b: COMMIT; BEGIN; UPDATE t SET v=v+10
+a: UPDATE t STRAIGHT_JOIN o ON o.id=t.id SET t.v=t.v+o.v
+b: COMMIT; BEGIN; UPDATE t SET v=v+10
+a: BEGIN; SELECT id,v,(SELECT o.v FROM o WHERE o.id=t.id) FROM t FOR UPDATE
+b: COMMIT; SELECT * FROM t
+a: COMMIT
+b: BEGIN; UPDATE t SET v=v+10
+a: DELETE t FROM t STRAIGHT_JOIN o ON o.id=t.id WHERE o.v>100
+b: COMMIT; SELECT * FROM t
+
+## a view that a trigger makes in the middle of a scan | RC RR
+0: CREATE TABLE o(id INT PRIMARY KEY, v INT) ENGINE={e}; INSERT INTO o VALUES (1,100),(2,200),(3,300); CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW SET NEW.v=NEW.v+(SELECT v FROM o WHERE id=NEW.id)
+b: BEGIN; UPDATE t SET v=v+10
+a: UPDATE t SET v=v+1000
+b: COMMIT
+a: SELECT * FROM t
 
 ## KILL QUERY of one that waits
 a: BEGIN; UPDATE t SET v=11 WHERE id=1

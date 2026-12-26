@@ -340,23 +340,46 @@ impl Players {
         }
     }
 
-    /// Lock a key for a row that is to go there, and find it free.
-    fn take_new(&mut self, who: usize, id: u32) -> Result<(), Stop> {
-        if self.model.take_by(who, None, id, Mode::Exclusive) == Took::Refused {
-            return Err(Stop::Timeout);
+    /// Lock a key for a row that is to go there, and find it free. One that is
+    /// there is locked as `found` says in the end.
+    fn take_new(&mut self, who: usize, id: u32, found: Mode) -> Result<(), Stop> {
+        let had = self.model.twins[who].locks.get(&id) == Some(&Mode::Exclusive);
+        let beside = self.model.take_by(who, None, id, Mode::Exclusive) == Took::Refused;
+        let mut took = Took::Had;
+        if beside {
+            if found == Mode::Shared {
+                took = self.model.take_by(who, None, id, Mode::Shared);
+            }
+            if found == Mode::Exclusive || took == Took::Refused {
+                return Err(Stop::Timeout);
+            }
         }
         self.model.unchanged(who, id)?;
-        match self.model.locked(who, id) {
-            Some(_) => Err(Stop::Duplicate),
-            None => Ok(()),
+        let there = self.model.locked(who, id).is_some();
+        let locks = &mut self.model.twins[who].locks;
+        if there && found == Mode::Shared && !had {
+            locks.insert(id, Mode::Shared);
         }
+        if there {
+            self.note(if beside { "a duplicate others keep" } else { "a duplicate" });
+            return Err(Stop::Duplicate);
+        }
+        if beside {
+            // A key with no row, that somebody else has locked.
+            if took == Took::New {
+                locks.remove(&id);
+            }
+            return Err(Stop::Timeout);
+        }
+        Ok(())
     }
 
     fn insert(&mut self, who: usize) {
         let id = self.id();
         let row = self.row(id);
-        let expected = self.take_new(who, id);
-        let got = row.insert(&mut self.trans[who], &self.table, NOW);
+        let found = self.mode();
+        let expected = self.take_new(who, id, found);
+        let got = row.insert_or(found, &mut self.trans[who], &self.table, NOW);
         assert_eq!(got, expected);
         match expected {
             Ok(()) => {
@@ -405,7 +428,8 @@ impl Players {
         }
         // To change a row is to meet its lock again.
         assert_eq!(self.model.take_by(who, None, row.id, Mode::Exclusive), Took::Had);
-        let expected = if to.id == row.id { Ok(()) } else { self.take_new(who, to.id) };
+        let expected =
+            if to.id == row.id { Ok(()) } else { self.take_new(who, to.id, Mode::Shared) };
         let got = row.update(&to, &mut self.trans[who], &self.table, NOW);
         assert_eq!(got, expected);
         match expected {
@@ -668,6 +692,7 @@ fn transactions_are_as_the_model_has_them() {
         "delete", "scan", "scan, locking", "scan: changed", "scan: timeout",
         "scan left in the middle", "last", "last of nothing", "back to a savepoint",
         "statement undone", "undone, then over", "commit", "rollback", "again",
+        "a duplicate", "a duplicate others keep",
     ] {
         assert!(seen.get(what).is_some_and(|n| *n >= 10), "{what}: {:?}", seen.get(what));
     }
@@ -764,6 +789,52 @@ fn a_copy_beside_other_changes_is_one_commit() {
     assert_eq!((home.rows(&new).len(), home.rows(&old).len()), (N as usize, 1));
 }
 
+/// Several that all insert a row which somebody else has just put: each is told
+/// once that one ends, and none of them waits for another. Where that one's row
+/// is not to be, one of them has the key and the others wait for it.
+#[test]
+fn a_duplicate_is_waited_for_once() {
+    const LONG: Duration = Duration::from_secs(20);
+    let home = Home::new("duplicates");
+    let table = home.small("t");
+    for (id, stays) in [(1, true), (2, false)] {
+        let mut first = trans_of(&home);
+        small(id).insert(&mut first, &table, NOW).unwrap();
+        let ended = std::sync::Barrier::new(4);
+        let had: Vec<_> = std::thread::scope(|s| {
+            let others: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut trans = trans_of(&home);
+                        let got = small(id).insert(&mut trans, &table, LONG);
+                        if stays {
+                            // With each other's locks still there.
+                            ended.wait();
+                        }
+                        trans.commit().unwrap();
+                        got
+                    })
+                })
+                .collect();
+            let waits = |n| home.store.locks.counts.waits.load(Ordering::Relaxed) >= n;
+            while !waits(if stays { 4 } else { 8 }) {
+                std::thread::yield_now();
+            }
+            if stays {
+                first.commit().unwrap();
+            } else {
+                first.rollback();
+            }
+            others.into_iter().map(|o| o.join().unwrap()).collect()
+        });
+        let put = had.iter().filter(|h| h.is_ok()).count();
+        assert_eq!(put, usize::from(!stays), "{had:?}");
+        assert!(had.iter().all(|h| matches!(h, Ok(()) | Err(Stop::Duplicate))), "{had:?}");
+        assert_eq!(home.store.locks.held(), 0);
+    }
+    assert_eq!(home.rows(&table).len(), 2);
+}
+
 #[test]
 fn a_transaction_holds_as_much_as_it_may() {
     let home = Home::new("full");
@@ -796,7 +867,9 @@ fn keys_that_are_not_the_tables_are_refused() {
     let mut trans = trans_of(&home);
     let row = small(7);
     let wrong = Err(Stop::Failed("a row's keys are not of this table".to_string()));
-    let mut insert = |key: &[u8], runs: &[u8]| trans.insert(&t, key, &row.image(), runs, NOW);
+    let mut insert = |key: &[u8], runs: &[u8]| {
+        trans.insert(&t, key, &row.image(), runs, Mode::Shared, NOW)
+    };
     assert_eq!(insert(&row.key(&u), &row.runs(&t)), wrong);
     assert_eq!(insert(&row.key(&t), &row.runs(&u)), wrong);
     assert_eq!(insert(&row.key(&t)[..4], &row.runs(&t)), wrong);

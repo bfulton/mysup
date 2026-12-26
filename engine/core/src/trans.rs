@@ -481,6 +481,16 @@ impl Trans {
     /// Lock a key for the cursor `by`, or for `NOBODY`. False where somebody else
     /// has it and `want` is to pass over it then.
     pub fn lock(&mut self, by: u64, key: &[u8], mode: Mode, want: &Want) -> Result<bool, Stop> {
+        Ok(self.take_lock(by, key, mode, want)?.is_some())
+    }
+
+    fn take_lock(
+        &mut self,
+        by: u64,
+        key: &[u8],
+        mode: Mode,
+        want: &Want,
+    ) -> Result<Option<Taken>, Stop> {
         // What the cursor's last read took is there to stay.
         self.loose.retain(|l| l.0 != by);
         let patience = Patience {
@@ -498,15 +508,15 @@ impl Trans {
                     self.unlock(by);
                     return Err(Stop::Full);
                 }
-                Ok(true)
+                Ok(Some(Taken::New))
             }
-            Ok(_) => {
+            Ok(taken) => {
                 // Met again, whoever took it.
                 let locked = &self.locked;
                 self.loose.retain(|l| locked[l.1][..] != *key);
-                Ok(true)
+                Ok(Some(taken))
             }
-            Err(Refused::Timeout) if want.skip => Ok(false),
+            Err(Refused::Timeout) if want.skip => Ok(None),
             Err(Refused::Timeout) => Err(Stop::Timeout),
             Err(Refused::Killed) => Err(Stop::Killed),
             Err(Refused::Deadlock) => {
@@ -629,13 +639,20 @@ impl Trans {
     }
 
     /// A row of a page that is locked now. The page had it with `number`, in
-    /// the state of `as_of` or later: false where that is not the row any more
-    /// and it has to be read again.
-    pub fn still(&mut self, key: &[u8], number: u64, as_of: u64) -> Result<bool, Stop> {
+    /// the state of `as_of` or later, `by_view` or not: false where that may not
+    /// be the row any more and it has to be read again.
+    pub fn still(
+        &mut self,
+        key: &[u8],
+        number: u64,
+        by_view: bool,
+        as_of: u64,
+    ) -> Result<bool, Stop> {
         if self.store.committed() == as_of {
             return Ok(true);
         }
-        if self.seen.is_none() {
+        // A page from before there was a view says nothing of what that has.
+        if !by_view {
             return Ok(false);
         }
         // The page is of the view: any other number is a conflict.
@@ -665,14 +682,15 @@ impl Trans {
     }
 
     /// A new row. `runs` is its keys in the secondary indexes, one behind the
-    /// other. Where its primary key has a row, that one stays locked, as it was
-    /// found, and nothing is put.
+    /// other. Where its primary key has a row, that one stays locked as `found`
+    /// says, and nothing is put.
     pub fn insert(
         &mut self,
         table: &Arc<Table>,
         key: &[u8],
         image: &[u8],
         runs: &[u8],
+        found: Mode,
         most: Duration,
     ) -> Result<(), Stop> {
         self.alive()?;
@@ -680,8 +698,7 @@ impl Trans {
         checked(table, key, u64::MAX, runs, 1)?;
         let copying = self.copies_into(table);
         let there = if !copying {
-            self.lock_new(key, most)?;
-            self.get_locked(key, None)? != There::Nothing
+            self.lock_new(key, found, most)?
         } else if let Some(change) = self.work.buffer.get(key) {
             matches!(change, Change::Row { .. })
         } else {
@@ -736,8 +753,7 @@ impl Trans {
         }
         self.relied_on(key)?;
         if let Some(new_key) = new_key {
-            self.lock_new(new_key, most)?;
-            if self.get_locked(new_key, None)? != There::Nothing {
+            if self.lock_new(new_key, Mode::Shared, most)? {
                 return Err(Stop::Duplicate);
             }
         }
@@ -783,11 +799,35 @@ impl Trans {
         Ok(())
     }
 
-    /// Lock a key for a row that is to go there. Whatever comes of it, the
-    /// lock stays.
-    fn lock_new(&mut self, key: &[u8], most: Duration) -> Result<(), Stop> {
-        let want = Want { lock: None, most, skip: false };
-        self.lock(NOBODY, key, Mode::Exclusive, &want).map(|_| ())
+    /// Lock a key for a row that is to go there. Whether one is there already:
+    /// that is locked as `found` says then. Whatever comes of it, the lock
+    /// stays.
+    ///
+    /// A row that is there and to be locked shared is not waited for while
+    /// others only keep it as it is.
+    fn lock_new(&mut self, key: &[u8], found: Mode, most: Duration) -> Result<bool, Stop> {
+        let wait = Want { lock: None, most, skip: false };
+        let mut taken = None;
+        if found == Mode::Shared {
+            let at_once = Want { skip: true, ..wait };
+            taken = self.take_lock(NOBODY, key, Mode::Exclusive, &at_once)?;
+            if taken.is_none() {
+                self.lock(NOBODY, key, Mode::Shared, &wait)?;
+                if self.get_locked(key, None)? != There::Nothing {
+                    return Ok(true);
+                }
+                // Not raised: two who both hold it would wait for each other.
+                self.unlock(NOBODY);
+            }
+        }
+        if taken.is_none() {
+            taken = self.take_lock(NOBODY, key, Mode::Exclusive, &wait)?;
+        }
+        let there = self.get_locked(key, None)? != There::Nothing;
+        if there && found == Mode::Shared && taken != Some(Taken::Had) {
+            self.store.locks.lower(&self.owner, key);
+        }
+        Ok(there)
     }
 
     /// The row is locked, exclusively, since it was read. Changed without that

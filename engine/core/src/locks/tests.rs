@@ -168,6 +168,36 @@ fn two_that_raise_one_lock_are_a_deadlock() {
     }
 }
 
+/// A lock made shared goes to those in front who want it shared, and not past a
+/// writer.
+#[test]
+fn a_lowered_lock_is_for_others_too() {
+    let locks = Locks::new(1);
+    let o = owners(4);
+    now(&locks, &o[0], b"k", X).unwrap();
+    thread::scope(|s| {
+        let ask = |who: usize, mode: Mode| {
+            let (locks, o) = (&locks, &o);
+            let one = s.spawn(move || wait(locks, &o[who], b"k", mode, 0));
+            waits(&o[who]);
+            one
+        };
+        let (first, writer, last) = (ask(1, S), ask(2, X), ask(3, S));
+        locks.lower(&o[0], b"k");
+        assert_eq!(first.join().unwrap(), Ok(Taken::New));
+        assert!(o[2].waits() && o[3].waits());
+        assert_eq!(now(&locks, &o[0], b"k", S), Ok(Taken::Had));
+        locks.release(&o[0], b"k");
+        assert!(o[2].waits());
+        locks.release(&o[1], b"k");
+        assert_eq!(writer.join().unwrap(), Ok(Taken::New));
+        locks.release(&o[2], b"k");
+        assert_eq!(last.join().unwrap(), Ok(Taken::New));
+        locks.release(&o[3], b"k");
+    });
+    assert_eq!(locks.held(), 0);
+}
+
 #[test]
 fn a_wait_ends_when_its_time_is_up() {
     let locks = Locks::new(1);

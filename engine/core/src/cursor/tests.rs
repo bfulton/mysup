@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
-use crate::locks::Mode;
+use crate::locks::{Client, Mode};
 use crate::store::Store;
 use crate::testing::*;
 use crate::trans::Isolation;
@@ -102,6 +104,24 @@ fn the_middle_of_two_keys() {
     }
 }
 
+/// A page that is full may be the last all the same, where the caller knows how
+/// many keys there are at most: then there is no look for another.
+#[test]
+fn a_page_is_the_last_where_no_key_is_left() {
+    for (known, keys, on) in [
+        (None, 8, true),
+        (None, 7, false),
+        (Some(9), 8, true),
+        (Some(8), 8, false),
+        (Some(3), 8, false),
+        (Some(9), 7, false),
+    ] {
+        let mut left = known;
+        assert_eq!(more(&mut left, 8, keys), on, "{known:?}, {keys} read");
+        assert_eq!(left, known.map(|k| k.saturating_sub(keys as u64)));
+    }
+}
+
 /// Indexes of other widths before and behind, whose keys a search must not
 /// take for its own.
 #[test]
@@ -137,6 +157,90 @@ fn the_last_entry_is_the_indexs_own() {
     trans.begin(Isolation::Committed, false, usize::MAX);
     for index in 0..3 {
         assert_eq!(last(&mut trans, &high, index), Some(u32::MAX));
+    }
+}
+
+/// The last entry behind many that the transaction has deleted, and not once the
+/// client is told to stop.
+#[test]
+fn the_last_entry_behind_many_deleted() {
+    struct Told(Arc<AtomicUsize>);
+    impl Client for Told {
+        fn killed(&self) -> bool {
+            self.0.fetch_sub(1, Ordering::Relaxed) == 1
+        }
+    }
+    const N: u32 = 6_000;
+    let home = Home::new("last-deleted");
+    let table = filled(&home, N, |id| Small { id, k: (id / 3) as u16, g: 0, pay: 0 });
+    let looks = Arc::new(AtomicUsize::new(usize::MAX));
+    let mut trans = Trans::new(home.store.clone(), Box::new(Told(looks.clone())));
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    let mut scan = cursor(&table);
+    let want = Want { lock: Some(Mode::Exclusive), ..Want::PLAIN };
+    let from = |index: usize| table.indexes[index].prefix.clone();
+    let mut out = [0; IMAGE];
+    scan.seek(0, &key(&table, 10), None, 0, want);
+    while scan.next(&mut trans, Some(&mut out)).unwrap().is_some() {
+        // One of its own is left, far down, for the walk over its changes.
+        let row = Small::read(&out);
+        row.delete(&mut trans, &table).unwrap();
+    }
+    Small { id: 12, k: 4, g: 0, pay: 0 }.insert(&mut trans, &table, NOW).unwrap();
+    for index in 0..2 {
+        looks.store(usize::MAX, Ordering::Relaxed);
+        let found = scan.last(&mut trans, index, &from(index), None, Want::PLAIN, Some(&mut out));
+        assert!(found.unwrap().is_some());
+        assert_eq!(Small::read(&out).id, 12);
+        let looked = usize::MAX - looks.load(Ordering::Relaxed);
+        assert!(looked > 1_000, "{looked}");
+        looks.store(500, Ordering::Relaxed);
+        let found = scan.last(&mut trans, index, &from(index), None, Want::PLAIN, None);
+        assert!(matches!(found, Err(Stop::Killed)));
+    }
+}
+
+/// A statement locks rows, and takes its view only as it reads another table
+/// for the first of them. What changed before that is no conflict, though the
+/// page is older; what changes after it is one.
+#[test]
+fn a_page_from_before_the_view() {
+    for (index, late) in [(0, false), (0, true), (1, false), (1, true)] {
+        let home = Home::new("before-the-view");
+        let row = |id: u32, pay: u32| Small { id, k: id as u16, g: 0, pay };
+        let table = filled(&home, 5, |id| row(id, 0));
+        let change = |id: u32| {
+            let mut trans = begun(&home);
+            let want = Want { lock: Some(Mode::Exclusive), ..Want::PLAIN };
+            let mut out = [0; IMAGE];
+            assert!(trans.get(1, &table, &key(&table, id), &want, &mut out).unwrap());
+            Small::read(&out).update(&row(id, 7), &mut trans, &table, NOW).unwrap();
+            trans.commit().unwrap();
+        };
+        let mut trans = begun(&home);
+        let mut scan = cursor(&table);
+        let want = Want { lock: Some(Mode::Exclusive), ..Want::PLAIN };
+        scan.seek(index, &table.indexes[index].prefix, None, 0, want);
+        let mut out = [0; IMAGE];
+        assert!(scan.next(&mut trans, Some(&mut out)).unwrap().is_some());
+        change(2);
+        trans.take_view().unwrap();
+        if late {
+            change(3);
+        }
+        let mut pays = vec![Small::read(&out).pay];
+        let end = loop {
+            match scan.next(&mut trans, Some(&mut out)) {
+                Ok(Some(_)) => pays.push(Small::read(&out).pay),
+                Ok(None) => break None,
+                Err(stop) => break Some(stop),
+            }
+        };
+        if late {
+            assert_eq!((pays, end), (vec![0, 0, 7], Some(Stop::Changed)));
+        } else {
+            assert_eq!((pays, end), (vec![0, 0, 7, 0, 0], None));
+        }
     }
 }
 

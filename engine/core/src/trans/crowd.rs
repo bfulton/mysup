@@ -333,7 +333,16 @@ fn a_crash_keeps_what_was_answered_and_nothing_by_halves() {
             for who in 0..6 {
                 s.spawn(move || writer(who));
             }
-            thread::sleep(Duration::from_millis(20 + round * 13));
+            // Once the round has something to say.
+            let began = Instant::now();
+            let enough = || {
+                let said = said.lock().unwrap();
+                said.len() == 6 && said.values().all(|(_, answered)| *answered > 3)
+            };
+            while !enough() && began.elapsed() < LONG {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(round * 13));
             home.store.crash();
         });
         home.again(true);
@@ -346,7 +355,7 @@ fn a_crash_keeps_what_was_answered_and_nothing_by_halves() {
             assert_eq!(of.len(), if version == 0 { 0 } else { EACH as usize }, "in part");
             assert!(of.iter().all(|v| *v == version), "of two transactions: {of:?}");
             assert!((answered..=tried).contains(&version), "{answered} answered, {version} there");
-            assert!(answered > 3, "the round says something");
+            assert!(answered > 3, "nobody came to commit");
         }
     }
 }

@@ -228,7 +228,20 @@ impl Cursor {
     ) -> Result<Option<Found<'_>>, Stop> {
         self.seek(index, from, to, 0, want);
         let mut to = self.to.clone();
-        while let Some(key) = self.greatest(trans, from, &to)? {
+        // The greatest of the transaction's own is there, so that the walk
+        // ends with it at the latest. Looked for once: there may be many
+        // before it that are deleted.
+        let length = self.table.indexes[index].key_len();
+        let own = trans
+            .work
+            .buffer
+            .range(from, Bound::Excluded(&to))
+            .rfind(|(_, change)| !matches!(change, Change::Gone | Change::Entry { has: false, .. }))
+            .map(|(key, _)| key[..length].to_vec());
+        while let Some(key) = self.greatest(trans, from, &to, own.as_deref())? {
+            if trans.killed() {
+                return Err(Stop::Killed);
+            }
             self.seek(index, &key, past(&key).as_deref(), 1, want);
             self.fill(trans)?;
             // Nothing after this: the page is all there is of the key.
@@ -246,21 +259,17 @@ impl Cursor {
     }
 
     /// The greatest key of the index at or above `from` and below `to` that the
-    /// store has or the transaction has put something under.
+    /// store has, or `own` where that is one and greater.
     fn greatest(
         &mut self,
         trans: &mut Trans,
         from: &[u8],
         to: &[u8],
+        own: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>, Stop> {
         let (by_view, _) = trans.scans(&self.table, self.want.lock.is_some())?;
         let length = self.table.indexes[self.index].key_len();
-        let own = trans
-            .work
-            .buffer
-            .range(from, Bound::Excluded(to))
-            .rfind(|(_, change)| !matches!(change, Change::Gone | Change::Entry { has: false, .. }))
-            .map(|(key, _)| key[..length].to_vec());
+        let own = own.filter(|key| *key < to).map(<[u8]>::to_vec);
         let reader = trans.reader(by_view);
         let first = |from: &[u8], to: &[u8]| {
             let mut key: Option<Vec<u8>> = None;
@@ -362,7 +371,9 @@ impl Cursor {
             if !trans.lock(self.id, key, mode, &self.want)? {
                 return Ok(false);
             }
-            if trans.work.buffer.get(key).is_some() || !trans.still(key, entry.number, self.as_of)? {
+            if trans.work.buffer.get(key).is_some()
+                || !trans.still(key, entry.number, self.by_view, self.as_of)?
+            {
                 let there = trans.get_locked(key, out)? != There::Nothing;
                 if !there {
                     trans.unlock(self.id);

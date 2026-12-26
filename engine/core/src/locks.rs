@@ -356,6 +356,18 @@ impl Locks {
         lock.grant();
     }
 
+    /// Make an exclusive lock a shared one, for others to have it as well.
+    pub fn lower(&self, owner: &Owner, key: &[u8]) {
+        let mut shard = self.shard(key);
+        let Some(lock) = shard.get_mut(key) else {
+            debug_assert!(false, "a lock lowered that nobody holds");
+            return;
+        };
+        debug_assert!(lock.alone(owner), "a lock lowered by who does not hold it");
+        lock.mode = Mode::Shared;
+        lock.grant();
+    }
+
     /// `start` has just begun to wait. While that closes a cycle, have the
     /// lightest of it give way: of several the one whose wait closed it.
     fn break_cycles(&self, graph: &mut HashMap<u64, Wait>, start: u64) {

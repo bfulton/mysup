@@ -95,7 +95,7 @@ fn insert(table: *const Table, trx: *const Trx, row: &Small) -> c_int {
     unsafe {
         mysup_insert(
             table, trx, key.as_ptr(), key.len(), image.as_ptr(), IMAGE, runs.as_ptr(),
-            runs.len(), NO_WAIT,
+            runs.len(), 0, NO_WAIT,
         )
     }
 }

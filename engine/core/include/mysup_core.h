@@ -48,7 +48,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 5u
+#define MYSUP_ABI_VERSION 6u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -249,15 +249,18 @@ void mysup_unlock(const mysup_cursor *cursor, const mysup_trx *trx);
    order of the indexes. A row to be changed or deleted has been read under
    an exclusive lock by this transaction; anything else is refused. */
 
-/* `runs`: a key for each secondary index. */
+/* `runs`: a key for each secondary index. MYSUP_DUPLICATE where there is a row
+   under the key. It stays locked: exclusively where the statement `replaces`
+   such a row or changes it, shared where it does not. */
 int mysup_insert(const mysup_table *table, const mysup_trx *trx,
                  const uint8_t *key, size_t key_len, const uint8_t *row,
                  size_t row_len, const uint8_t *runs, size_t runs_len,
-                 uint64_t wait_ms);
+                 int replaces, uint64_t wait_ms);
 /* `changed` has bit i set where the key of index i + 1 changes, and `runs` has
    the old and the new key of each of those. `new_key` is null where the
    primary key stays. Where it does not, every bit is set: the row's name is in
-   every index. MYSUP_DUPLICATE is of `new_key`. */
+   every index. MYSUP_DUPLICATE is of `new_key`, whose row stays locked,
+   shared. */
 int mysup_update(const mysup_table *table, const mysup_trx *trx,
                  const uint8_t *key, size_t key_len, const uint8_t *new_key,
                  const uint8_t *row, size_t row_len, uint64_t changed,

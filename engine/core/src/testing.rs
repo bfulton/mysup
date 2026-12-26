@@ -11,7 +11,7 @@ use supdb::{Options, SyncPolicy};
 use crate::buffer::NUMBER;
 use crate::cursor::{Cursor, Shape};
 use crate::dict::Table;
-use crate::locks::Client;
+use crate::locks::{Client, Mode};
 use crate::run::Run;
 use crate::store::{Host, Level, Store};
 use crate::trans::{number_of, Stop, Trans};
@@ -229,7 +229,18 @@ impl Small {
         table: &Arc<Table>,
         most: Duration,
     ) -> Result<(), Stop> {
-        trans.insert(table, &self.key(table), &self.image(), &self.runs(table), most)
+        self.insert_or(Mode::Shared, trans, table, most)
+    }
+
+    /// Insert it. A row that is there already is to be locked as `found` says.
+    pub fn insert_or(
+        &self,
+        found: Mode,
+        trans: &mut Trans,
+        table: &Arc<Table>,
+        most: Duration,
+    ) -> Result<(), Stop> {
+        trans.insert(table, &self.key(table), &self.image(), &self.runs(table), found, most)
     }
 
     /// Change this row, as it was read, to `to`.

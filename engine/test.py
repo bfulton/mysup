@@ -246,7 +246,7 @@ def main():
         status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
         check("the Rust core answers through the plugin",
               len(status.get("Mysup_supdb_commit", "")) == 40
-              and status.get("Mysup_core_abi") == "5",
+              and status.get("Mysup_core_abi") == "6",
               {k: v for k, v in status.items() if not k.startswith("Mysup_z")})
         check("supdb's counters are shown",
               status.get("Mysup_z_reads", "").isdigit()
@@ -370,6 +370,29 @@ def main():
               said == ["OK"] * 3 and sums[0] and sums[0] == sums[1],
               [said, sums])
 
+        # A scan in groups, whose ranges are of the index's second column. The
+        # server hands them over with keys that say nothing of the first.
+        looked = Session(inst.sock, "d")
+        looked.sql("CREATE TABLE late_range (b INT NOT NULL PRIMARY KEY, a INT "
+                   "NOT NULL, KEY k (a, b)) ENGINE=MYSUP")
+        looked.sql("INSERT INTO late_range SELECT seq, seq % 8 FROM seq_1_to_20")
+        looked.sql("ANALYZE TABLE late_range")
+        wrong, grouped = [], 0
+        for what in ("b > 0 AND (a = 5 OR b <= 2)",
+                     "b > 0 AND (a > 1 OR b <= 2)",
+                     "(a = 1 OR b < 9) AND (b > 0 OR b = -1)",
+                     "(a > 3 OR b < 3) AND (b > 0 OR b = -5)"):
+            q = f"SELECT DISTINCT a, b FROM late_range {{}} WHERE {what}"
+            grouped += "group-by" in str(looked.sql("EXPLAIN " + q.format("")))
+            got, right = (sorted(looked.sql(q.format(hint)))
+                          for hint in ("", "IGNORE INDEX (k)"))
+            if got != right:
+                wrong.append((what, got, right))
+        looked.sql("DROP TABLE late_range")
+        looked.close()
+        check("a scan in groups with ranges of a later column",
+              grouped and not wrong, [grouped, wrong])
+
         failed = beside_innodb.main(inst.sock, say=lambda line: print(
             line if line[:6] in ("ok    ", "FAILED") else "       " + line))
         check("sessions beside one another are answered as InnoDB's",
@@ -455,8 +478,10 @@ def main():
         log = f.read()
     bad = [line for line in log.splitlines()
            if ("[ERROR]" in line or "got signal" in line)
-           # What the server writes down for error 1020, of any engine.
-           and "Got error 123 when reading table" not in line]
+           # What the server writes down for error 1020, and for an index
+           # merge that has failed, of any engine.
+           and "Got error 123 when reading table" not in line
+           and "Got error 128 when reading table" not in line]
     check("nothing in the server's error log", not bad, bad[:3] or "")
     sys.exit(1 if check.failed else 0)
 
