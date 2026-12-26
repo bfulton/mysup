@@ -301,6 +301,7 @@ fn savepoints_go_as_the_server_has_them_go() {
     buffer.back_to(b);
     assert_eq!(has(&buffer), [1]);
     assert_eq!(buffer.savepoints.len(), 1, "what came after it is no more");
+    assert_eq!(buffer.bytes.len(), 1 + NUMBER, "nor are its images");
     buffer.forget(b);
     buffer.statement();
     assert!(buffer.undo.is_empty(), "nothing needs a list any more");
