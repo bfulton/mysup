@@ -289,7 +289,8 @@ def main():
     print(f"seed {seed}")
     shutil.rmtree(WORK, ignore_errors=True)
     inst = Instance(Flavor(server), WORK, "engine-killed")
-    inst.write_cnf([("plugin_dir", plugin), ("plugin_maturity", "experimental"),
+    inst.write_cnf([("skip-networking", None), ("plugin_dir", plugin),
+                    ("plugin_maturity", "experimental"),
                     ("plugin-load-add", "ha_mysup.so")])
     inst.init()
     inst.start()
