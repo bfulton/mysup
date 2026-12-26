@@ -20,12 +20,13 @@ use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
 use crate::run::{says, weigh, Run};
 use crate::store::{text, Handle, Place, Store, Work};
 
-/// What a transaction's plain reads see.
+/// How long a view is held, once a plain read has taken one. While it is held,
+/// a row that somebody changed since is not to be locked: that is a conflict.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Isolation {
-    /// The newest state, anew for each statement.
+    /// For a statement.
     Committed,
-    /// One state for all of them, and no change of a row that is newer.
+    /// To the transaction's end.
     Repeatable,
 }
 
@@ -105,12 +106,6 @@ pub struct Trans {
     view: Option<Handle>,
     /// While a view is held: the last commit known to be in it.
     seen: Option<u64>,
-    /// Rows changed under READ COMMITTED since the view was taken and after
-    /// others had committed. What was changed is the newest state of the row,
-    /// and that may not be the one that the view has. The buffer says how an
-    /// index differs from the newest state, so for these rows it does not say
-    /// how it differs from the view.
-    rebased: Vec<Key>,
     isolation: Isolation,
     /// It has begun, and has not ended.
     active: bool,
@@ -231,7 +226,6 @@ impl Trans {
             now: None,
             view: None,
             seen: None,
-            rebased: Vec::new(),
             isolation: Isolation::Repeatable,
             active: false,
             undone: false,
@@ -432,7 +426,6 @@ impl Trans {
         if self.seen.take().is_some() {
             self.view.as_ref().unwrap().reader().release();
         }
-        self.rebased.clear();
     }
 
     /// Whether a view, if there is one, is of a time when the table was there.
@@ -455,16 +448,15 @@ impl Trans {
 
     /// A scan of `table` is about to read a page: whether by the view, and the
     /// last commit that is known to be in what it will read. Rows that are to
-    /// be locked are found by the view too where there is one that changes
-    /// since are not to be missed in.
+    /// be locked are found by the view too where one is held.
     pub fn scans(&mut self, table: &Table, locking: bool) -> Result<(bool, u64), Stop> {
         self.alive()?;
         if !locking {
             self.take_view()?;
         }
         self.seen_by_view(table)?;
-        if !locking || self.guards_view() {
-            return Ok((true, self.seen.unwrap()));
+        if let Some(seen) = self.seen {
+            return Ok((true, seen));
         }
         // The number first, as for a view.
         let as_of = self.store.committed();
@@ -476,11 +468,6 @@ impl Trans {
     pub fn reader(&self, by_view: bool) -> &Reader {
         let handle = if by_view { &self.view } else { &self.now };
         handle.as_ref().unwrap().reader()
-    }
-
-    /// Whether a row that changed since the view was taken is a conflict.
-    pub fn guards_view(&self) -> bool {
-        self.isolation == Isolation::Repeatable && self.seen.is_some()
     }
 
     // -- locks ------------------------------------------------------------
@@ -570,10 +557,9 @@ impl Trans {
     /// Whether a locked row, whose number is `newest` now, is the row that the
     /// view has. If not the transaction is undone.
     fn unchanged(&mut self, key: &[u8], newest: Option<u64>) -> Result<(), Stop> {
-        if !self.guards_view() {
+        let Some(seen) = self.seen else {
             return Ok(());
-        }
-        let seen = self.seen.unwrap();
+        };
         // Whoever wrote the row last held its lock until their commit was
         // published. So one that is not published yet is of other rows.
         if newest.is_some_and(|n| n <= seen) || self.store.committed() == seen {
@@ -643,7 +629,7 @@ impl Trans {
         if self.store.committed() == as_of {
             return Ok(true);
         }
-        if !self.guards_view() {
+        if self.seen.is_none() {
             return Ok(false);
         }
         // The page is of the view: any other number is a conflict.
@@ -698,7 +684,7 @@ impl Trans {
         if there {
             return Err(Stop::Duplicate);
         }
-        self.touch(table, key);
+        self.touch(table);
         self.work.buffer.put_row(key, image, false);
         let name = &key[table.primary().prefix.len()..];
         let mut runs = runs;
@@ -749,11 +735,10 @@ impl Trans {
                 return Err(Stop::Duplicate);
             }
         }
-        self.touch(table, key);
+        self.touch(table);
         match new_key {
             None => self.work.buffer.put_row(key, image, true),
             Some(new_key) => {
-                self.touch(table, new_key);
                 self.work.buffer.delete_row(key);
                 self.work.buffer.put_row(new_key, image, false);
             }
@@ -780,7 +765,7 @@ impl Trans {
         self.room_for(0)?;
         checked(table, key, u64::MAX, runs, 1)?;
         self.relied_on(key)?;
-        self.touch(table, key);
+        self.touch(table);
         self.work.buffer.delete_row(key);
         let name = &key[table.primary().prefix.len()..];
         let mut runs = runs;
@@ -811,14 +796,9 @@ impl Trans {
         Err(Stop::Failed("a change of a row that was not locked".to_string()))
     }
 
-    /// The row under `key` is about to change.
-    fn touch(&mut self, table: &Arc<Table>, key: &[u8]) {
+    fn touch(&mut self, table: &Arc<Table>) {
         if !self.work.tables.iter().any(|t| Arc::ptr_eq(t, table)) {
             self.work.tables.push(table.clone());
-        }
-        let newer = self.seen.is_some_and(|seen| seen != self.store.committed());
-        if newer && self.isolation == Isolation::Committed {
-            self.rebased.push(Key::new(key));
         }
     }
 
@@ -861,24 +841,6 @@ impl Trans {
         let now = self.newest()?;
         now.read_all(run, |record| has = says(record, name).unwrap_or(has)).map_err(text)?;
         Ok(has)
-    }
-
-    /// The rows of the table with this prefix whose index entries the buffer
-    /// does not say in full where the view is read: see `rebased`. For each its
-    /// key, and its image where the transaction has a row there and has not
-    /// deleted it.
-    pub fn rebased(&self, prefix: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
-        let of = |key: &&Key| key.starts_with(prefix);
-        self.rebased
-            .iter()
-            .filter(of)
-            .filter_map(|key| {
-                // Without a change it was undone, and the view is right.
-                let change = self.work.buffer.get(key)?;
-                let there = matches!(change, Change::Row { .. });
-                Some((&key[..], there.then(|| self.work.buffer.image(change))))
-            })
-            .collect()
     }
 
     /// Whether this transaction put the row into the run, or took it out.

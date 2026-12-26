@@ -54,7 +54,7 @@ impl Run {
             return false;
         }
         match *kind {
-            ROWS if self.rows.is_empty() && self.later.is_empty() => {
+            ROWS if self.loose + self.folded == 0 => {
                 self.rows.extend_from_slice(names);
                 self.folded += names.len() / self.width;
             }
@@ -183,4 +183,150 @@ fn below(rows: &[u8], width: usize, name: &[u8]) -> usize {
         }
     }
     low
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{longer, Dice};
+    use std::collections::BTreeSet;
+
+    fn name(n: u64, width: usize) -> Vec<u8> {
+        let mut name = vec![0; width];
+        name[width - 1] = n as u8;
+        name[0] ^= (n >> 8) as u8;
+        name
+    }
+
+    fn read(records: &[Vec<u8>], width: usize) -> Run {
+        let mut run = Run::default();
+        run.begin(width);
+        for record in records {
+            assert!(run.push(record), "{record:?}");
+        }
+        run
+    }
+
+    #[test]
+    fn a_run_holds_what_was_said_last() {
+        for seed in 0..300 * longer() {
+            let mut dice = Dice::new(seed);
+            let width = [1, 2, 4, 13][dice.roll(4) as usize];
+            let names = 1 + dice.roll(400);
+            let mut records: Vec<Vec<u8>> = Vec::new();
+            let mut rows: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for _ in 0..dice.roll(300) {
+                // Mostly upwards, as rows are put.
+                let n = if dice.one_in(3) { dice.roll(names) } else { rows.len() as u64 % names };
+                let row = name(n, width);
+                let kind = if dice.one_in(3) { HAD } else { HAS };
+                if kind == HAS {
+                    rows.insert(row.clone());
+                } else {
+                    rows.remove(&row);
+                }
+                records.push([&[kind], &row[..]].concat());
+                if dice.one_in(40) {
+                    let mut run = read(&records, width);
+                    run.finish();
+                    let mut record = Vec::new();
+                    assert_eq!(run.folded(&mut record), !rows.is_empty());
+                    records = if rows.is_empty() { Vec::new() } else { vec![record] };
+                }
+            }
+            let expected: Vec<u8> = rows.iter().flatten().copied().collect();
+            let mut run = read(&records, width);
+            assert_eq!(run.finish(), expected, "seed {seed}");
+            for n in 0..names {
+                let row = name(n, width);
+                let said = records.iter().rev().find_map(|r| says(r, &row));
+                assert_eq!(said.unwrap_or(false), rows.contains(&row), "seed {seed}");
+            }
+            // The reader's own say comes last.
+            let mut run = read(&records, width);
+            for _ in 0..dice.roll(9) {
+                let row = name(dice.roll(names), width);
+                let has = dice.one_in(2);
+                run.push_own(if has { HAS } else { HAD }, &row);
+                if has {
+                    rows.insert(row);
+                } else {
+                    rows.remove(&row);
+                }
+            }
+            let expected: Vec<u8> = rows.iter().flatten().copied().collect();
+            assert_eq!(run.finish(), expected, "seed {seed}");
+        }
+    }
+
+    /// As changes of an index write them: a row that enters was not there, and
+    /// one that leaves was.
+    #[test]
+    fn records_add_up_to_the_rows() {
+        let mut dice = Dice::new(5);
+        let (mut rows, mut count) = (BTreeSet::new(), 0);
+        for _ in 0..2_000 {
+            let row = name(dice.roll(500), 4);
+            let kind = if rows.remove(&row) { HAD } else { HAS };
+            if kind == HAS {
+                rows.insert(row.clone());
+            }
+            count += weigh(&[&[kind], &row[..]].concat(), 4);
+            assert_eq!(count, rows.len() as i64);
+        }
+        let fold = [&[ROWS][..], &rows.iter().flatten().copied().collect::<Vec<u8>>()].concat();
+        assert_eq!(weigh(&fold, 4), rows.len() as i64);
+        assert_eq!((weigh(&[], 4), weigh(&[9, 1, 2, 3, 4], 4)), (0, 0));
+    }
+
+    #[test]
+    fn what_is_no_record_is_refused() {
+        let mut run = Run::default();
+        run.begin(2);
+        let bad: [&[u8]; 8] =
+            [&[], &[HAS], &[HAS, 1], &[HAS, 1, 2, 3, 4], &[ROWS], &[ROWS, 1], &[0, 1, 2], &[4, 1, 2]];
+        for bad in bad {
+            assert!(!run.push(bad), "{bad:?}");
+        }
+        assert!(run.push(&[ROWS, 1, 2, 3, 4]));
+        assert!(!run.push(&[ROWS, 5, 6]), "a fold is a run's first record");
+        run.begin(2);
+        assert!(run.push(&[HAD, 1, 2]) && !run.push(&[ROWS, 5, 6]));
+        assert_eq!(says(&[], &[1, 2]), None);
+    }
+
+    /// A run that only grows: what folds cost is a few times each row, and
+    /// what a reader passes over is bounded by what it finds.
+    #[test]
+    fn folds_come_seldom_and_soon_enough() {
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let (mut written, mut folds) = (0, 0);
+        for n in 0..20_000u32 {
+            records.push([&[HAS][..], &n.to_be_bytes()].concat());
+            // Reading all of it each time would take too long here.
+            if n % 64 != 0 && n > 256 {
+                continue;
+            }
+            let mut run = read(&records, 4);
+            let loose = records.len() - 1;
+            assert!(loose <= 4 + n as usize / 2 + 65, "{loose} of {n}");
+            if run.wants_fold() {
+                run.finish();
+                let mut record = Vec::new();
+                run.folded(&mut record);
+                written += record.len();
+                folds += 1;
+                records = vec![record];
+            }
+        }
+        assert!(written < 12 * 20_000 * 4, "{written} bytes in {folds} folds");
+        // A run of one row that comes and goes stays short.
+        let mut run = Run::default();
+        run.begin(1);
+        for i in 0..4 {
+            assert!(!run.wants_fold());
+            run.push(&[if i % 2 == 0 { HAS } else { HAD }, 7]);
+        }
+        assert!(run.wants_fold());
+    }
 }

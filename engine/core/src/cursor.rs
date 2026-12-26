@@ -9,8 +9,6 @@
 //! A cursor keeps nothing of a transaction: the server hands its handler from
 //! one connection to another.
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -478,44 +476,17 @@ impl Cursor {
     fn fill_runs(&mut self, trans: &Trans, from: &[u8]) -> Result<Option<Key>, Stop> {
         let width = usize::from(self.table.primary().width);
         let length = self.table.indexes[self.index].key_len();
-        // Rows whose entries are those of their images here and no others,
-        // whatever the page's state has.
-        let mut rebased: BTreeMap<&[u8], Vec<u8>> = BTreeMap::new();
-        if self.by_view {
-            let prefix = &self.table.primary().prefix;
-            for (key, image) in trans.rebased(prefix) {
-                let run = image.map(|image| self.own_run(&self.keys(image).1, self.index).to_vec());
-                rebased.insert(&key[prefix.len()..], run.unwrap_or_default());
-            }
-        }
+        // They say how the transaction differs from the newest state, and the
+        // page may be of the view. For a row it has changed that is one: the
+        // row was locked in the state that the view has, and stays so.
         let changes = trans.work.buffer.range(from, Bound::Excluded(&self.to[..]));
-        let changes = changes.map(|(key, change)| {
-            (Cow::Borrowed(&key[..]), matches!(change, Change::Entry { has: true, .. }))
-        });
-        let own: Box<dyn Iterator<Item = (Cow<'_, [u8]>, bool)>> = if rebased.is_empty() {
-            Box::new(changes)
-        } else {
-            let mut all: BTreeMap<Cow<'_, [u8]>, bool> = changes.collect();
-            for (name, run) in &rebased {
-                if from <= &run[..] && run[..] < self.to[..] {
-                    all.insert([run, *name].concat().into(), true);
-                }
-            }
-            Box::new(all.into_iter())
-        };
-        let mut own = own.peekable();
+        let mut own = changes.peekable();
         let (bytes, entries, run) = (&mut self.bytes, &mut self.entries, &mut self.run);
         // The run being read: its key, in the page's bytes.
         let mut current: Option<Span> = None;
         let mut whole = true;
         let mut end = |bytes: &mut Vec<u8>, run: &mut Run, key: Span| {
-            let at = bytes.len();
-            for name in run.finish().chunks_exact(width) {
-                if rebased.get(name).is_some_and(|of| of[..] != *part(bytes, key)) {
-                    continue;
-                }
-                bytes.extend_from_slice(name);
-            }
+            let (at, _) = push(bytes, run.finish());
             for value in (at..bytes.len()).step_by(width) {
                 entries.push(Entry { key, value: (value, width), number: 0 });
             }
@@ -524,7 +495,7 @@ impl Cursor {
         // about the run that is open.
         macro_rules! own_until {
             ($upto:expr) => {
-                while let Some((key, has)) = own.next_if(|(key, _)| $upto(&key[..length])) {
+                while let Some((key, change)) = own.next_if(|(key, _)| $upto(&key[..length])) {
                     let (of, name) = key.split_at(length);
                     if current.map_or(true, |c| part(bytes, c) != of) {
                         if let Some(c) = current {
@@ -533,7 +504,7 @@ impl Cursor {
                         current = Some(push(bytes, of));
                         run.begin(width);
                     }
-                    run.push_own(if has { HAS } else { HAD }, name);
+                    run.push_own(if let Change::Entry { has: true, .. } = change { HAS } else { HAD }, name);
                 }
             };
         }
