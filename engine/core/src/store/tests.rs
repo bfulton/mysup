@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::locks::Mode;
+use crate::run::HAS;
 use crate::testing::*;
 use crate::trans::{Isolation, Stop, Trans, Want};
 
@@ -121,6 +122,30 @@ fn what_the_log_held_is_written_out_at_the_open() {
     }
 }
 
+/// Which can fail, for want of room say. The store goes on with it in memory, and
+/// the first commit after that has nothing to do with it.
+#[test]
+fn a_start_goes_on_where_the_log_cannot_be_written_out() {
+    let mut home = Home::new("stuck");
+    let t = home.small("t");
+    fill(&home, &t, 0..100);
+    let seq = home.store.writer.lock().unwrap().db.as_ref().unwrap().next_seq();
+    home.store.crash();
+    // Directories are in the way of the file that a start writes it to.
+    let segment = |n| home.dir.join(format!("seg-{n:08}-{seq:016}.sup"));
+    let taken: Vec<PathBuf> = (0..10).map(segment).collect();
+    taken.iter().for_each(|dir| std::fs::create_dir(dir).unwrap());
+    assert_eq!(home.told.0.lock().unwrap().len(), 0);
+    home.store = Store::open(&home.dir, options(), home.told.clone()).unwrap();
+    let told = std::mem::take(&mut *home.told.0.lock().unwrap());
+    assert!(told.len() == 1 && told[0].1.contains("could not be written out"), "{told:?}");
+    assert!(unsealed(&home) > 0);
+    taken.iter().for_each(|dir| std::fs::remove_dir(dir).unwrap());
+    let t = home.store.table("t").unwrap();
+    fill(&home, &t, 100..200);
+    assert_eq!((home.store.reopened(), home.rows(&t).len()), (0, 200));
+}
+
 /// Of a server's connections most are idle, and a reader keeps memory.
 #[test]
 fn a_reader_nobody_uses_is_taken_back() {
@@ -166,6 +191,16 @@ fn a_reader_nobody_uses_is_taken_back() {
     let look = home.store.handle(&handle).unwrap();
     let prefix = &table.primary().prefix;
     assert_eq!(look.scan_prefix(prefix, usize::MAX, |_, _| {}).unwrap(), 200, "a new one");
+    drop(look);
+    // In the middle of a purge too, which can take minutes.
+    fill(&home, &home.small("goes"), 0..20_000);
+    home.store.handle(&handle).unwrap();
+    home.store.drop_table("goes").unwrap();
+    while has(&handle) {
+        // It is slower beside others.
+        home.store.write(vec![Write::Put(b"~".to_vec(), Vec::new())]).unwrap();
+        assert!(home.store.purging() > 0, "not while it lasted");
+    }
 }
 
 #[test]
@@ -189,6 +224,28 @@ fn what_a_purge_deleted_is_written_out_once_nobody_commits() {
         std::thread::sleep(QUIET);
     }
     assert_eq!(home.rows(&stays).len(), 100);
+    // A few are not worth it.
+    home.small("few");
+    home.store.drop_table("few").unwrap();
+    purged(&home);
+    std::thread::sleep(QUIET * 10);
+    assert!(unsealed(&home) > 0);
+}
+
+/// Two transactions can find that a run is in need of it, one after the other.
+#[test]
+fn a_run_folded_already_is_not_folded_again() {
+    let home = Home::new("folded");
+    let mut writer = home.store.writer.lock().unwrap();
+    let db = writer.db.as_mut().unwrap();
+    for name in 0..100u32 {
+        db.append(b"~run", &[&[HAS][..], &name.to_be_bytes()].concat());
+        db.append(b"~torn", &[HAS, 1]);
+    }
+    let (mut run, mut record) = (Run::default(), Vec::new());
+    let mut folds = |key: &[u8]| fold(db, &mut run, &mut record, key, 4);
+    assert_eq!([folds(b"~run"), folds(b"~run")], [true, false]);
+    assert!(!folds(b"~torn"));
 }
 
 /// Writing it out can fail at any step.
