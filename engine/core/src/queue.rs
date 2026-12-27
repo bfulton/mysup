@@ -97,13 +97,15 @@ impl<J, R> Queue<J, R> {
         debug_assert!(Arc::ptr_eq(&seats[0], seat), "whoever leads is the first");
         let answers = work(jobs);
         assert_eq!(answers.len(), seats.len());
-        // The next group first: it can start while the answers go round.
+        // The next group first: it can start while the answers go round. Not
+        // under the lock, which whoever is woken wants at once.
         let mut line = self.line.lock().unwrap();
-        match line.jobs.front() {
-            Some((_, _, next)) => next.set(State::Leads),
-            None => line.busy = false,
-        }
+        let next = line.jobs.front().map(|(_, _, seat)| seat.clone());
+        line.busy = next.is_some();
         drop(line);
+        if let Some(next) = next {
+            next.set(State::Leads);
+        }
         let mut answers = answers.into_iter();
         let own = answers.next().unwrap();
         for (seat, answer) in seats[1..].iter().zip(answers) {
