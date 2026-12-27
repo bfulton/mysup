@@ -326,6 +326,8 @@ class Run:
                          "--percentile=99", f"--rand-seed={seed}", "run"])
 
     def measure(self, arm, cells, profile_cells=(), pass_no=0):
+        """An arm's read cells, one after another on one start of its
+        server, and its profiles."""
         self.pass_no = pass_no
         inst, load = self.prepare(arm)
         engine = plan.ARMS[arm]["engine"]
@@ -340,16 +342,11 @@ class Run:
             self._know(inst, arm, load, cells)
             fresh = True
             for seq, (workload, threads) in enumerate(cells):
-                if not fresh:
-                    inst.stop()
-                    self._start(inst, arm, restore=True)
-                fresh = not plan.WORKLOADS[workload]["writes"]
                 if not self._cell(inst, arm, workload, threads, seq):
                     # The server is gone. Say so in the rows and go on
                     # with the next cell from the snapshot.
                     inst.kill()
                     self._start(inst, arm, restore=True)
-                    fresh = True
             for workload in profile_cells:
                 if not fresh:
                     inst.stop()
@@ -361,6 +358,35 @@ class Run:
             raise
         inst.stop()
         inst.cgroup.destroy()
+
+    def writes(self, arms, cells, pass_no=0):
+        """The cells that write, each from the loaded table and a server
+        just started, so nothing is lost by going round the arms in every
+        cell: what is compared was measured a minute or two apart, one
+        server up at a time, and the first to go moves on by one."""
+        self.pass_no = pass_no
+        ready = {arm: self.prepare(arm) for arm in arms}
+        self.floors(f"pass {pass_no} before the writes")
+        for seq, (workload, threads) in enumerate(cells):
+            for place in range(len(arms)):
+                arm = arms[(pass_no + seq + place) % len(arms)]
+                if plan.ARMS[arm]["engine"] == "blackhole" and \
+                        workload not in plan.BLACKHOLE_WORKLOADS:
+                    continue
+                inst, load = ready[arm]
+                self._start(inst, arm, restore=True)
+                try:
+                    if arm not in self.doc["arms"]:
+                        self._arm_info(inst, arm, load)
+                        self._know(inst, arm, load, [])
+                    if self._cell(inst, arm, workload, threads, seq, place):
+                        inst.stop()
+                    else:
+                        inst.kill()
+                except BaseException:
+                    inst.kill()
+                    raise
+                inst.cgroup.destroy()
 
     def _arm_info(self, inst, arm, load):
         self.doc["arms"][arm] = {
@@ -543,14 +569,15 @@ class Run:
             f"{v['statements']} of {k} ({v['rows']} rows)"
             for k, v in mine.items()))
 
-    def _cell(self, inst, arm, workload, threads, seq=0):
+    def _cell(self, inst, arm, workload, threads, seq=0, place=0):
         self.warm.add(workload)
         tag = f"{self.condition} {arm} {workload} x{threads}"
         ident = dict(arm=arm, workload=workload, threads=threads)
         ident["pass"] = self.pass_no
         # Where the cell came in its pass. Read cells share one server
         # start, so a cell is measured on what the cells before it left.
-        ident["seq"] = seq
+        # And of a write cell, which arm went first.
+        ident["seq"], ident["place"] = seq, place
         warm = self.cond["warmup"]
         done = 0
         for rep in range(-1 if warm else 0, self.reps):
@@ -821,10 +848,14 @@ def main_run(args):
     run.doc["passes"] = args.passes
     run.profile_threads = args.profile_threads
     run.profile_keep = args.profile_keep
+    writes = [c for c in cells if plan.WORKLOADS[c[0]]["writes"]]
+    reads = [c for c in cells if c not in writes]
     for pass_no in range(args.passes):
         last = pass_no == args.passes - 1
-        for arm in arms:
-            run.measure(arm, cells, prof if last else (), pass_no)
+        for arm in arms if reads or (prof and last) else ():
+            run.measure(arm, reads, prof if last else (), pass_no)
+        if writes:
+            run.writes(arms, writes, pass_no)
     run.floors("end")
     run.save(done=True)
     log(f"done: {run.path}")

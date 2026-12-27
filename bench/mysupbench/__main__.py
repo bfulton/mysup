@@ -32,7 +32,8 @@ def main():
                    "reading its call chains with perf report")
     r.add_argument("--passes", type=int, default=2,
                    help="times to go round the arms; the host's speed "
-                        "drifts, and a pass apart shows it")
+                        "drifts, and a pass apart shows it. Cells that "
+                        "write go round the arms cell by cell")
     r.add_argument("--turns", type=int, metavar="ROUNDS",
                    help="keep the arms' servers up together and measure "
                         "each cell by turns, a run of each arm a round, "
