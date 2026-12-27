@@ -108,18 +108,64 @@ fn the_middle_of_two_keys() {
 /// many keys there are at most: then there is no look for another.
 #[test]
 fn a_page_is_the_last_where_no_key_is_left() {
-    for (known, keys, on) in [
-        (None, 8, true),
-        (None, 7, false),
-        (Some(9), 8, true),
-        (Some(8), 8, false),
-        (Some(3), 8, false),
-        (Some(9), 7, false),
+    for (known, walked, met, on) in [
+        (0, Some(8), 8, true),
+        (0, Some(7), 7, false),
+        (0, None, 7, false),
+        (9, Some(9), 9, false),
+        (9_000, Some(4_096), 4_096, true),
+        (9_000, Some(4_095), 4_095, false),
+        (9_000, None, 4_095, false),
     ] {
-        let mut left = known;
-        assert_eq!(more(&mut left, 8, keys), on, "{known:?}, {keys} read");
-        assert_eq!(left, known.map(|k| k.saturating_sub(keys as u64)));
+        let mut pace = Pace { ask: 1, left: None, room: 0, dense: true };
+        pace.start(known);
+        assert_eq!(pace.more(met, walked), on, "{known}, {walked:?} read");
+        assert_eq!(pace.left, (known > 0).then(|| known - met as u64));
     }
+}
+
+/// A range whose length is known is read in one piece, by the rows and by an
+/// index. Where it turned out to be mostly gaps the next one is read with care,
+/// until one is full again.
+#[test]
+fn a_known_range_is_one_page() {
+    let home = Home::new("one-page");
+    // Rows 0 to 999, and behind them one in ten.
+    let id_of = |n: u32| if n < 1_000 { n } else { 1_000 + (n - 1_000) * 10 };
+    let table = filled(&home, 2_000, |n| Small { id: id_of(n), k: id_of(n) as u16, g: 0, pay: n });
+    let mut trans = begun(&home);
+    let key = |index: usize, id: u32| {
+        let row = Small { id, k: id as u16, g: 0, pay: 0 };
+        match index {
+            0 => row.key(&table),
+            _ => row.run(&table, 1),
+        }
+    };
+    for index in [0, 1] {
+        let mut cursor = cursor(&table);
+        let mut range = |low: u32, high: u32| {
+            let (from, to) = (key(index, low), key(index, high));
+            cursor.seek(index, &from, Some(&to), u64::from(high - low), Want::PLAIN);
+            cursor.next(&mut trans, None).unwrap().unwrap();
+            let page = cursor.entries.len();
+            (page, 1 + walk(&mut cursor, &mut trans).len())
+        };
+        assert_eq!(range(100, 200), (100, 100));
+        assert_eq!(range(100, 700), (600, 600));
+        // Over the edge, more than half there: nothing learned.
+        assert_eq!(range(900, 1_050), (105, 105));
+        assert_eq!(range(300, 400), (100, 100));
+        // Gaps: read whole once, and then no more.
+        assert_eq!(range(2_000, 3_000), (100, 100));
+        assert_eq!(range(3_000, 4_000), (8, 100));
+        // One key tells nothing.
+        assert_eq!(range(500, 501), (1, 1));
+        assert_eq!(range(3_000, 4_000), (8, 100));
+        // Full again.
+        assert_eq!(range(100, 200), (8, 100));
+        assert_eq!(range(100, 200), (100, 100));
+    }
+    trans.rollback();
 }
 
 /// Indexes of other widths before and behind, whose keys a search must not

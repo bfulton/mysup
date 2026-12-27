@@ -13,6 +13,8 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use supdb::Reader;
+
 use crate::buffer::{Change, NUMBER};
 use crate::dict::Table;
 use crate::key::{past, Key};
@@ -27,6 +29,81 @@ const FIRST_PAGE: usize = 8;
 const MAX_PAGE: usize = 256;
 /// The most keys read at once for a walk whose length is known.
 const MAX_KNOWN_PAGE: u64 = 4096;
+
+/// How many keys a walk asks for at once.
+struct Pace {
+    /// In the next page.
+    ask: usize,
+    /// Keys the walk can still meet in the store, where that is known, and how
+    /// many it could at its start.
+    left: Option<u64>,
+    room: u64,
+    /// The last walk that knew its length and came to its end met half the keys
+    /// it could. After one that did not, a length says little: ids have gaps.
+    dense: bool,
+}
+
+impl Pace {
+    /// At the start of a walk that can meet `room` keys, or of one of which
+    /// that is not known: zero.
+    fn start(&mut self, room: u64) {
+        self.left = (room > 0).then_some(room);
+        self.room = room;
+        self.ask = self.page(FIRST_PAGE);
+    }
+
+    /// At the turn of a page.
+    fn turn(&mut self) {
+        self.ask = self.page((self.ask * 4).min(MAX_PAGE));
+    }
+
+    /// All that is left, or `careful` keys where that may be more than there
+    /// are.
+    fn page(&self, careful: usize) -> usize {
+        let left = self.left.unwrap_or(u64::MAX);
+        let most = if self.dense && self.left.is_some() { MAX_KNOWN_PAGE } else { careful as u64 };
+        left.min(most) as usize
+    }
+
+    /// The page met `met` keys of the walk's, and `walked` is what `read_page` said:
+    /// whether the store can have more.
+    fn more(&mut self, met: usize, walked: Option<usize>) -> bool {
+        self.left = self.left.map(|left| left.saturating_sub(met as u64));
+        let more = walked == Some(self.ask) && self.left != Some(0);
+        if let (false, Some(left)) = (more, self.left) {
+            // A few keys more or less say nothing.
+            if self.room > FIRST_PAGE as u64 {
+                self.dense = left <= self.room / 2;
+            }
+        }
+        more
+    }
+}
+
+/// Up to `ask` keys from `from` on, those below `to` handed to `f`: how many
+/// keys were walked, or none where the walk came to `to`.
+///
+/// supdb walks a range it is told the end of in small pieces, since it cannot
+/// tell how far off that is, and a count in one, for which it asks the disk
+/// once. What lies past the end in the last page is walked for nothing.
+fn read_page(
+    reader: &Reader,
+    from: &[u8],
+    to: &[u8],
+    ask: usize,
+    mut f: impl FnMut(&[u8], &[u8]),
+) -> Result<Option<usize>, Stop> {
+    let mut ended = false;
+    let keys = reader
+        .scan(from, ask, |k, v| {
+            ended = ended || k >= to;
+            if !ended {
+                f(k, v);
+            }
+        })
+        .map_err(text)?;
+    Ok((!ended).then_some(keys))
+}
 
 /// A part of the page's bytes.
 type Span = (usize, usize);
@@ -61,10 +138,7 @@ pub struct Cursor {
     /// walk ends.
     from: Option<Vec<u8>>,
     to: Vec<u8>,
-    /// Keys to ask for in the next page.
-    ask: usize,
-    /// Keys the walk can still meet in the store, where that is known.
-    known: Option<u64>,
+    pace: Pace,
     /// The page is of the view, and the last commit known to be in it.
     by_view: bool,
     as_of: u64,
@@ -84,14 +158,6 @@ pub struct Found<'a> {
 
 fn part(bytes: &[u8], span: Span) -> &[u8] {
     &bytes[span.0..][..span.1]
-}
-
-/// `keys` were read of the `ask` asked for: whether the store can have more.
-fn more(known: &mut Option<u64>, ask: usize, keys: usize) -> bool {
-    if let Some(known) = known {
-        *known = known.saturating_sub(keys as u64);
-    }
-    keys == ask && *known != Some(0)
 }
 
 /// The key in the middle between two of the same length, read as numbers: above
@@ -131,8 +197,7 @@ impl Cursor {
             entries: Vec::new(),
             at: 0,
             from: None,
-            ask: FIRST_PAGE,
-            known: None,
+            pace: Pace { ask: FIRST_PAGE, left: None, room: 0, dense: true },
             by_view: true,
             as_of: 0,
             run: Run::default(),
@@ -176,11 +241,7 @@ impl Cursor {
             None => self.to = past(&self.table.indexes[index].prefix).unwrap_or_default(),
         }
         self.from = Some(from.to_vec());
-        self.known = (known > 0).then_some(known);
-        self.ask = match known {
-            0 => FIRST_PAGE,
-            n => n.min(MAX_KNOWN_PAGE) as usize,
-        };
+        self.pace.start(known);
     }
 
     /// Forget where it stands.
@@ -402,10 +463,7 @@ impl Cursor {
             };
             if let Some(last) = keys {
                 self.from = past(&last);
-                self.ask = match self.known {
-                    Some(left) => left.min(MAX_KNOWN_PAGE) as usize,
-                    None => (self.ask * 4).min(MAX_PAGE),
-                };
+                self.pace.turn();
             }
             if !self.entries.is_empty() {
                 return Ok(true);
@@ -418,22 +476,22 @@ impl Cursor {
     fn fill_rows(&mut self, trans: &Trans, from: &[u8]) -> Result<Option<Key>, Stop> {
         let (bytes, entries) = (&mut self.bytes, &mut self.entries);
         let mut whole = true;
-        let keys = trans
-            .reader(self.by_view)?
-            .scan_range(from, &self.to, self.ask, |k, v| {
-                let Some(number) = number_of(v) else {
-                    whole = false;
-                    return;
-                };
-                let key = push(bytes, k);
-                let value = push(bytes, &v[..v.len() - NUMBER]);
-                entries.push(Entry { key, value, number });
-            })
-            .map_err(text)?;
+        let mut met = 0;
+        let reader = trans.reader(self.by_view)?;
+        let keys = read_page(&reader, from, &self.to, self.pace.ask, |k, v| {
+            met += 1;
+            let Some(number) = number_of(v) else {
+                whole = false;
+                return;
+            };
+            let key = push(bytes, k);
+            let value = push(bytes, &v[..v.len() - NUMBER]);
+            entries.push(Entry { key, value, number });
+        })?;
         if !whole {
             return Err(Stop::Damaged(SHORT.to_string()));
         }
-        let more = more(&mut self.known, self.ask, keys);
+        let more = self.pace.more(met, keys);
         let last = match self.entries.last() {
             Some(last) if more => Some(Key::new(part(&self.bytes, last.key))),
             _ => None,
@@ -496,6 +554,7 @@ impl Cursor {
         // The run being read: its key, in the page's bytes.
         let mut current: Option<Span> = None;
         let mut whole = true;
+        let mut met = 0;
         let mut end = |bytes: &mut Vec<u8>, run: &mut Run, key: Span| {
             let (at, _) = push(bytes, run.finish());
             for value in (at..bytes.len()).step_by(width) {
@@ -522,24 +581,23 @@ impl Cursor {
                 }
             };
         }
-        let keys = trans
-            .reader(self.by_view)?
-            .scan_range(from, &self.to, self.ask, |k, v| {
-                if current.is_none_or(|c| part(bytes, c) != k) {
-                    own_until!(|of: &[u8]| of < k);
-                    if let Some(c) = current {
-                        end(bytes, run, c);
-                    }
-                    current = Some(push(bytes, k));
-                    run.begin(width);
+        let reader = trans.reader(self.by_view)?;
+        let keys = read_page(&reader, from, &self.to, self.pace.ask, |k, v| {
+            if current.is_none_or(|c| part(bytes, c) != k) {
+                own_until!(|of: &[u8]| of < k);
+                if let Some(c) = current {
+                    end(bytes, run, c);
                 }
-                whole &= k.len() == length && run.push(v);
-            })
-            .map_err(text)?;
+                current = Some(push(bytes, k));
+                run.begin(width);
+                met += 1;
+            }
+            whole &= k.len() == length && run.push(v);
+        })?;
         if !whole {
             return Err(Stop::Damaged("an index holds what is no entry".to_string()));
         }
-        let more = more(&mut self.known, self.ask, keys);
+        let more = self.pace.more(met, keys);
         let last = match current {
             Some(c) if more => Some(Key::new(part(bytes, c))),
             _ => None,
