@@ -160,11 +160,13 @@ runs ten, and `-- fault 1009` one round alone.
 times and makes room again, under three writers and two sessions that copy, rename
 and drop tables.
 
-`tests/limited.py` gives the server a memory group of 1 GiB and a table that does
+`tests/limited.py` gives the server a memory group of 512 MiB and a table that does
 not fit in it, loads it, has 64 sessions at work on it while 64 more stay connected
 and rest, kills it at that and starts it again, copies the table and drops it. The
-kernel may kill nothing of it for want of memory. It takes four minutes, and wants
-cgroup v1.
+kernel may kill nothing of it for want of memory, and an eighth of the limit has to be
+left at every moment. It takes three minutes, and wants cgroup v1. What it takes grows
+with the time it is at work: `SERVER engine/build 512 64 180` gives that three minutes
+each time.
 
 `tests/mtr.py` needs a server with its test suite, best a debug build, whose
 assertions check how an engine uses the server's interfaces. It runs MariaDB's
