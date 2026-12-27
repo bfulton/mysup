@@ -150,6 +150,18 @@ python3 -m mysupbench run --server $S --condition limit --arms mysup,mysup-main 
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m2-turns-ranges > ../docs/tables/m2-turns-ranges.md
 ```
 
+M3's write tests, past memory and in it (`runs/m3`). In a cell that writes the engines
+follow each other, since each starts from the loaded table anyway. Loading MySup's
+table of 16 million rows takes 23 GB of disk for a moment, and 7.7 at rest:
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --suite write \
+        --passes 4 --reps 1 --warmup 30 --time 30 --out runs/m3
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup --suite write \
+        --passes 4 --reps 1 --warmup 10 --time 30 --out runs/m3
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m3 > ../docs/tables/m3.md
+```
+
 **Quote a difference of a few percent from turns and from nothing else.** In
 `runs/m2-asks-beside` the arms of a pass are ten minutes apart, and the host
 moved by more than they differ: it has the build with the asks at -5% to +2%
