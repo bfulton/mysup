@@ -65,7 +65,7 @@ const DAMAGED: c_int = -9;
 
 const ABI_VERSION: u32 = 6;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
-const SUPDB_REV: &str = "c6c52d6376da722f4be0b36ed3c07bbcab8c3590\0";
+const SUPDB_REV: &str = "26a5185c7436d9c8e6a8ce87b8480b62a7c66a62\0";
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };

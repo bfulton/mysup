@@ -8,18 +8,21 @@ engine can make them, on the same server and host.
 
 ## Status
 
-M1, the read path, is built and measured. MySup reads a table the server
-loads into it: a row by its primary key, a range of them, a secondary
-index on an integer column; it does not transact or write durably yet. In
-memory it is ahead of InnoDB on every sysbench read test, by double digits
-in ten of twelve cells, because the engine's part of a query costs MySup a
-third to an eighth of what it costs InnoDB. Under the memory limit each
-test is decided by the disk reads a query makes, and supdb at its defaults
-chooses how to read its table on the server's CPU rather than its own:
-MySup is ahead on ranges and behind on `oltp_read_only` and
-`select_random_points`. [`docs/m1.md`](docs/m1.md) has the numbers, the
-gate's answer and what supdb needs, which is M2. The server is MariaDB
+M3, transactions, is built: row locks, a write buffer with savepoints,
+InnoDB's isolation and its errors, commits in groups with one sync, and
+recovery after a crash. A client written for InnoDB gets the same answers,
+but for nine differences that [`docs/m3.md`](docs/m3.md) lists. Its write
+tests are not measured against InnoDB yet, in runs that count.
+
+The read tests are, as of M2, in runs where both servers take turns. With a
+table larger than memory MySup is ahead of InnoDB in all twelve cells, by 6%
+to 45%, and by ten points or more in ten of them
+([`docs/m2.md`](docs/m2.md)). In memory it was ahead in all twelve in M1, by
+double digits in ten ([`docs/m1.md`](docs/m1.md)). The server is MariaDB
 12.3.4 for now.
+
+Not there yet, and M4: prepared transactions, the binary log, and statistics
+kept for the optimizer.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.
@@ -30,6 +33,8 @@ rows and its arms in the harness stay as a reference.
 | [`docs/baselines.md`](docs/baselines.md) | M0: the goal as registered, what InnoDB measures, what that changes in the brief |
 | [`docs/supdb-rows.md`](docs/supdb-rows.md) | supdb alone on sysbench's rows, against InnoDB's own code |
 | [`docs/m1.md`](docs/m1.md) | M1: the read path against InnoDB, in memory and under the limit, and what supdb needs |
+| [`docs/m2.md`](docs/m2.md) | M2: what supdb needed, one item at a time, and the reads under the limit after it |
+| [`docs/m3.md`](docs/m3.md) | M3: transactions: what a client gets, the design, how it is tested |
 | [`docs/tables/`](docs/tables/) | every table, drawn from the rows |
 | [`docs/servers.md`](docs/servers.md) | MySQL or MariaDB: what was read, with sources |
 | [`engine/`](engine/) | the engine: a C++ plugin for the server and a Rust core on supdb |
