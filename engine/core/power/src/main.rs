@@ -47,6 +47,8 @@ mod work;
 // supdb's `tests/cutfs`, wherever cargo has put it.
 include!(concat!(env!("OUT_DIR"), "/cutfs.rs"));
 
+#[path = "../../src/blocks.rs"]
+mod blocks;
 #[path = "../../src/buffer.rs"]
 mod buffer;
 #[path = "../../src/cursor.rs"]
