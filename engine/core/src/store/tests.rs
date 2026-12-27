@@ -121,6 +121,53 @@ fn what_the_log_held_is_written_out_at_the_open() {
     }
 }
 
+/// Of a server's connections most are idle, and a reader keeps memory.
+#[test]
+fn a_reader_nobody_uses_is_taken_back() {
+    let home = Home::new("idle");
+    let table = home.small("t");
+    fill(&home, &table, 0..100);
+    let has = |handle: &Handle| have(&handle.0).reader.is_some();
+    // One look for them after another, with nobody else looking.
+    let template = home.store.with_template(|r| r.reader().unwrap()).unwrap();
+    let mut readers = Readers::new(template).into_inner().unwrap();
+    let handles: [Handle; 4] = Default::default();
+    for handle in &handles {
+        have(&handle.0).reader = Some(readers.lend(handle).unwrap());
+    }
+    let [idle, used, view, reading] = &handles;
+    idle.look().unwrap();
+    used.look().unwrap();
+    view.look().unwrap().snapshot();
+    let look = reading.look().unwrap();
+    assert_eq!(readers.idle().len(), 0, "all of them were used since they were lent");
+    used.look().unwrap();
+    assert_eq!(readers.idle().len(), 1);
+    assert!(!has(idle) && has(used) && has(view));
+    assert!(idle.look().is_err());
+    drop(look);
+    assert_eq!(readers.idle().len(), 1);
+    assert!(!has(used) && has(view) && has(reading), "one that reads is in use");
+    assert_eq!(readers.idle().len(), 1);
+    assert_eq!(readers.idle().len(), 0, "what a view holds is not to be had again");
+    assert!(has(view) && !has(reading));
+    view.look().unwrap().release();
+    assert_eq!((readers.idle().len(), readers.idle().len()), (0, 1));
+    assert!(!has(view) && readers.lent.is_empty());
+    // And the store's own thread does it.
+    let handle = Handle::default();
+    home.store.handle(&handle).unwrap();
+    let began = Instant::now();
+    while has(&handle) {
+        assert!(began.elapsed() < Duration::from_secs(30), "it is not taken back");
+        std::thread::sleep(QUIET);
+    }
+    fill(&home, &table, 100..200);
+    let look = home.store.handle(&handle).unwrap();
+    let prefix = &table.primary().prefix;
+    assert_eq!(look.scan_prefix(prefix, usize::MAX, |_, _| {}).unwrap(), 200, "a new one");
+}
+
 #[test]
 fn what_a_purge_deleted_is_written_out_once_nobody_commits() {
     let home = Home::new("held");
@@ -340,10 +387,10 @@ fn readers_are_lent_beside_a_reopening() {
             s.spawn(move || {
                 with_pauses(seed);
                 while !done.load(Ordering::Relaxed) {
-                    let mut handle = None;
+                    let handle = Handle::default();
                     for _ in 0..4 {
                         let published = home.store.committed();
-                        let look = home.store.handle(&mut handle).unwrap();
+                        let look = home.store.handle(&handle).unwrap();
                         let mut last = 0;
                         look.read_all(dict::LAST, |v| last = dict::long(v).unwrap()).unwrap();
                         assert!(last >= published, "{last} read, and {published} was published");

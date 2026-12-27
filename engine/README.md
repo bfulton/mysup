@@ -109,6 +109,7 @@ python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statem
 python3 engine/tests/crowd.py /opt/servers/mariadb-12.3.4    # many sessions at once
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
 python3 engine/tests/full.py /opt/servers/mariadb-12.3.4     # its disk full
+python3 engine/tests/limited.py /opt/servers/mariadb-12.3.4  # little memory
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
 ```
 
@@ -158,6 +159,12 @@ runs ten, and `-- fault 1009` one round alone.
 `tests/full.py` gives the store a small filesystem, fills it to the last byte three
 times and makes room again, under three writers and two sessions that copy, rename
 and drop tables.
+
+`tests/limited.py` gives the server a memory group of 1 GiB and a table that does
+not fit in it, loads it, has 64 sessions at work on it while 64 more stay connected
+and rest, kills it at that and starts it again, copies the table and drops it. The
+kernel may kill nothing of it for want of memory. It takes four minutes, and wants
+cgroup v1.
 
 `tests/mtr.py` needs a server with its test suite, best a debug build, whose
 assertions check how an engine uses the server's interfaces. It runs MariaDB's

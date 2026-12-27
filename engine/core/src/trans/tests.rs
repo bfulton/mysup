@@ -819,7 +819,7 @@ fn a_long_run_is_folded_now_and_then() {
     // What one transaction has made that long it folds itself.
     assert_eq!(folds(), 3);
     let run = row(0).run(&table, 1);
-    let mut handle = None;
+    let handle = Handle::default();
     let mut longest = 0;
     for id in 0..8_000 {
         trans.begin(Isolation::Committed, false, usize::MAX);
@@ -828,7 +828,7 @@ fn a_long_run_is_folded_now_and_then() {
         assert_eq!(trans.get(1, &table, &key(&table, id), &want, &mut out), Ok(true));
         row(id).delete(&mut trans, &table).unwrap();
         trans.commit().unwrap();
-        longest = home.store.handle(&mut handle).unwrap().count(&run).unwrap().max(longest);
+        longest = home.store.handle(&handle).unwrap().count(&run).unwrap().max(longest);
     }
     // It wants a fold at an eighth of its rows.
     assert!((2_500..4_500).contains(&longest), "{longest}");
@@ -840,6 +840,38 @@ fn trans_of(home: &Home) -> Trans {
     let mut trans = home.trans();
     trans.begin(Isolation::Repeatable, false, usize::MAX);
     trans
+}
+
+/// The store takes back the readers that nobody used for a while, and of a
+/// transaction that rests in the middle only the one that holds no view.
+#[test]
+fn a_transaction_that_has_rested_goes_on() {
+    let home = Home::new("rested");
+    let table = home.small("t");
+    let insert = |ids: std::ops::Range<u32>| {
+        let mut trans = trans_of(&home);
+        for id in ids {
+            small(id).insert(&mut trans, &table, NOW).unwrap();
+        }
+        trans.commit().unwrap();
+    };
+    let rest = || (0..2).for_each(|_| home.store.take_idle());
+    let count = |trans: &Trans, by_view: bool| {
+        let reader = trans.reader(by_view).unwrap();
+        reader.scan_prefix(&table.primary().prefix, usize::MAX, |_, _| {}).unwrap()
+    };
+    insert(0..100);
+    let mut trans = trans_of(&home);
+    assert!(trans.scans(&table, false).unwrap().0, "by its view");
+    rest();
+    insert(100..200);
+    assert_eq!(count(&trans, true), 100);
+    trans.rollback();
+    trans.begin(Isolation::Committed, false, usize::MAX);
+    assert!(!trans.scans(&table, true).unwrap().0, "by the newest state");
+    rest();
+    assert!(trans.now.look().is_err(), "it was not taken back, so this shows nothing");
+    assert_eq!(count(&trans, false), 200);
 }
 
 /// A statement that calls a function which writes elsewhere: the copy waits

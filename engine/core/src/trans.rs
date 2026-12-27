@@ -102,8 +102,8 @@ pub struct Trans {
     pub owner: Arc<Owner>,
     place: Place,
     pub work: Box<Work>,
-    now: Option<Handle>,
-    view: Option<Handle>,
+    now: Handle,
+    view: Handle,
     /// While a view is held: the last commit known to be in it.
     seen: Option<u64>,
     isolation: Isolation,
@@ -237,8 +237,8 @@ impl Trans {
             owner: Arc::new(Owner::new(id)),
             place: Place::default(),
             work: Box::default(),
-            now: None,
-            view: None,
+            now: Handle::default(),
+            view: Handle::default(),
             seen: None,
             isolation: Isolation::Repeatable,
             active: false,
@@ -456,7 +456,7 @@ impl Trans {
         // more. The other way round it could lack one it is said to have.
         let seen = self.store.committed();
         race!();
-        self.store.handle(&mut self.view)?.snapshot();
+        self.store.handle(&self.view)?.snapshot();
         self.seen = Some(seen);
         Ok(())
     }
@@ -464,7 +464,7 @@ impl Trans {
     fn end_view(&mut self) {
         if self.seen.take().is_some() {
             // Taken back, it holds nothing any more.
-            if let Ok(view) = self.view.as_ref().unwrap().look() {
+            if let Ok(view) = self.view.look() {
                 view.release();
             }
         }
@@ -480,12 +480,12 @@ impl Trans {
 
     /// The handle that reads the newest state, for a row that is locked, or for
     /// a page of which only the commits published before this must be in it.
-    fn newest(&mut self) -> Result<Look<'_>, Stop> {
-        Ok(self.store.handle(&mut self.now)?)
+    fn newest(&self) -> Result<Look<'_>, Stop> {
+        Ok(self.store.handle(&self.now)?)
     }
 
     fn view(&self) -> Result<Look<'_>, Stop> {
-        Ok(self.view.as_ref().unwrap().look()?)
+        Ok(self.view.look()?)
     }
 
     /// A scan of `table` is about to read a page: whether by the view, and the
@@ -509,8 +509,11 @@ impl Trans {
 
     /// The handle `scans` named.
     pub fn reader(&self, by_view: bool) -> Result<Look<'_>, Stop> {
-        let handle = if by_view { &self.view } else { &self.now };
-        Ok(handle.as_ref().unwrap().look()?)
+        if by_view {
+            self.view()
+        } else {
+            self.newest()
+        }
     }
 
     // -- locks ------------------------------------------------------------
@@ -918,7 +921,7 @@ impl Trans {
         for noted in grown.chunk_by(|a, b| a.0 == b.0) {
             let (key, width) = &noted[0];
             let roll = u64::from(roll(&mut self.dice));
-            let Ok(now) = self.store.handle(&mut self.now) else {
+            let Ok(now) = self.store.handle(&self.now) else {
                 break;
             };
             let Ok(records) = now.count(key) else {

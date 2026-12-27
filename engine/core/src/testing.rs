@@ -14,7 +14,7 @@ use crate::cursor::{Cursor, Shape};
 use crate::dict::Table;
 use crate::locks::{Client, Mode};
 use crate::run::Run;
-use crate::store::{Host, Level, Store};
+use crate::store::{Handle, Host, Level, Store};
 use crate::trans::{number_of, Stop, Trans};
 
 /// Numbers from a seed.
@@ -121,8 +121,8 @@ impl Home {
     /// The whole store, as it is.
     pub fn dump(&self) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
         let mut all: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
-        let mut handle = None;
-        let reader = self.store.handle(&mut handle).unwrap();
+        let handle = Handle::default();
+        let reader = self.store.handle(&handle).unwrap();
         reader
             .scan(&[], usize::MAX, |k, v| match all.last_mut() {
                 Some((key, values)) if key == k => values.push(v.to_vec()),

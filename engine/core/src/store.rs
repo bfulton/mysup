@@ -20,11 +20,11 @@ use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use supdb::{Db, ErrorKind, Options, Reader, SyncPolicy, Upkeep};
+use supdb::{Db, ErrorKind, Isolation, Options, Reader, SyncPolicy, Upkeep};
 
 use crate::buffer::{Batch, Buffer};
 use crate::dict::{self, Counted, Index, Table};
@@ -155,37 +155,55 @@ struct Writer {
 /// opened again. What a failed write has lost is still to be read as long as the
 /// kernel keeps it in memory, and the opening has it forget that: a reader from
 /// before would go on in files that are not what they were.
+///
+/// It takes back one that nobody uses, too, unless it holds a view. A reader
+/// keeps what its last reads were served from, an order of the keys that supdb
+/// had in memory then and the blocks it decoded, and of a server's connections
+/// most are idle.
 #[derive(Default)]
-pub struct Handle(Arc<Lent>);
+pub struct Handle(Arc<Mutex<Lent>>);
 
-/// None where the store has taken it back, or has not lent one yet.
-type Lent = Mutex<Option<Reader>>;
+#[derive(Default)]
+struct Lent {
+    /// None where the store has taken it back, or has not lent one yet.
+    reader: Option<Reader>,
+    /// Whether it was used since the store last looked for idle ones.
+    used: bool,
+}
 
 /// A handle's reader, for one read: as long as this lasts it is not taken back,
 /// and whoever opens the store again waits for that. So never while waiting for
 /// anything.
-pub struct Look<'a>(MutexGuard<'a, Option<Reader>>);
+pub struct Look<'a>(MutexGuard<'a, Lent>);
+
+impl<'a> Look<'a> {
+    fn of(mut lent: MutexGuard<'a, Lent>) -> Look<'a> {
+        lent.used = true;
+        Look(lent)
+    }
+}
 
 impl Deref for Look<'_> {
     type Target = Reader;
     fn deref(&self) -> &Reader {
-        self.0.as_ref().unwrap()
+        self.0.reader.as_ref().unwrap()
     }
 }
 
 /// A read that died of a fault has changed nothing in its reader.
-fn have(lent: &Lent) -> MutexGuard<'_, Option<Reader>> {
+fn have(lent: &Mutex<Lent>) -> MutexGuard<'_, Lent> {
     lent.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Handle {
-    /// The reader, or an error where it was taken back.
+    /// The reader, or an error where it was taken back. For a view, which it is
+    /// only when the store has failed: any other is to be asked of the store.
     pub fn look(&self) -> Res<Look<'_>> {
-        let reader = have(&self.0);
-        if reader.is_none() {
+        let lent = have(&self.0);
+        if lent.reader.is_none() {
             return Err(GONE.to_string());
         }
-        Ok(Look(reader))
+        Ok(Look::of(lent))
     }
 }
 
@@ -197,7 +215,7 @@ struct Readers {
     /// while the store is being opened again.
     template: Option<Reader>,
     /// Every handle that has a reader, but for those that are gone.
-    lent: Vec<Weak<Lent>>,
+    lent: Vec<Weak<Mutex<Lent>>>,
     /// Look for those that are gone when there are so many.
     sweep_at: usize,
 }
@@ -220,8 +238,31 @@ impl Readers {
     fn take_back(&mut self) {
         self.template = None;
         for lent in self.lent.drain(..).filter_map(|lent| lent.upgrade()) {
-            *have(&lent) = None;
+            have(&lent).reader = None;
         }
+    }
+
+    /// Those nobody used since this was last asked, taken back, but for the ones
+    /// that hold a view. For the caller to let go of, which takes a while.
+    fn idle(&mut self) -> Vec<Reader> {
+        let mut idle = Vec::new();
+        self.lent.retain(|lent| {
+            let Some(lent) = lent.upgrade() else {
+                return false;
+            };
+            let mut lent = match lent.try_lock() {
+                Ok(lent) => lent,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return true,
+            };
+            let holds = |r: &Reader| r.isolation() == Isolation::Snapshot;
+            if std::mem::take(&mut lent.used) || lent.reader.as_ref().is_some_and(holds) {
+                return true;
+            }
+            idle.extend(lent.reader.take());
+            false
+        });
+        idle
     }
 }
 
@@ -526,19 +567,24 @@ impl Store {
 
     /// A reader of the newest state, made where `handle` has none, or has it no
     /// more. It has every commit published before this is called.
-    pub fn handle<'a>(&self, handle: &'a mut Option<Handle>) -> Res<Look<'a>> {
-        let handle = handle.get_or_insert_default();
-        let mut reader = have(&handle.0);
-        if reader.is_none() {
+    pub fn handle<'a>(&self, handle: &'a Handle) -> Res<Look<'a>> {
+        let mut lent = have(&handle.0);
+        if lent.reader.is_none() {
             // In the order of whoever takes readers back. Where the store is
             // being opened again this waits for that.
-            drop(reader);
+            drop(lent);
             let mut readers = self.readers.lock().unwrap();
             race!();
-            reader = have(&handle.0);
-            *reader = Some(readers.lend(handle)?);
+            lent = have(&handle.0);
+            lent.reader = Some(readers.lend(handle)?);
         }
-        Ok(Look(reader))
+        Ok(Look::of(lent))
+    }
+
+    /// Take back the readers that nobody used since the last time.
+    pub fn take_idle(&self) {
+        let idle = self.readers.lock().unwrap().idle();
+        drop(idle);
     }
 
     pub fn with_template<R>(&self, f: impl FnOnce(&Reader) -> R) -> Option<R> {
@@ -867,7 +913,7 @@ impl Store {
     /// `stop` is asked now and then: false where it said so.
     pub fn count(&self, table: &Arc<Table>, stop: impl Fn() -> bool) -> Res<bool> {
         const PAGE: usize = 1 << 12;
-        let mut handle = None;
+        let handle = Handle::default();
         let width = usize::from(table.primary().width);
         let mut run = Run::default();
         let mut counted = Vec::with_capacity(table.indexes.len());
@@ -883,7 +929,7 @@ impl Store {
                 let mut names = 0;
                 run.begin(width);
                 let keys = self
-                    .handle(&mut handle)?
+                    .handle(&handle)?
                     .scan_range(&from, &to, PAGE, |k, v| {
                         if last != k {
                             last.clear();
@@ -917,7 +963,7 @@ impl Store {
     /// keys, and whether they were the last.
     fn purge_some(
         &self,
-        handle: &mut Option<Handle>,
+        handle: &Handle,
         id: u32,
         from: &mut Vec<u8>,
         ask: &mut usize,
@@ -981,8 +1027,8 @@ impl Purge {
         self.wake.notify_all();
     }
 
-    /// What to do next. Waits for it, no longer than `most` where that is given.
-    fn next(&self, most: Option<Duration>) -> Next {
+    /// What to do next. Waits for it no longer than `QUIET`.
+    fn next(&self) -> Next {
         let mut state = self.state();
         loop {
             if state.stop {
@@ -991,11 +1037,7 @@ impl Purge {
             if let Some(id) = state.ids.front() {
                 return Next::Index(*id);
             }
-            let Some(most) = most else {
-                state = self.wake.wait(state).unwrap();
-                continue;
-            };
-            let (now, waited) = self.wake.wait_timeout(state, most).unwrap();
+            let (now, waited) = self.wake.wait_timeout(state, QUIET).unwrap();
             if waited.timed_out() {
                 return Next::Nothing;
             }
@@ -1023,20 +1065,22 @@ enum Next {
     Stop,
 }
 
-/// The purge's thread: one dropped index after another, a commit at a time.
+/// The purge's thread: one dropped index after another, a commit at a time. And
+/// what else is to be done every so often.
 fn purge_all(store: &Weak<Store>, purge: &Purge) {
     // Keys deleted that supdb may have in memory only, and the commits there
     // were when that was last looked at.
     let (mut held, mut seen) = (0, 0);
     loop {
-        match purge.next((held >= PURGE_HELD).then_some(QUIET)) {
+        match purge.next() {
             Next::Index(id) => held += purge_index(store, purge, id),
             Next::Nothing => {
                 let Some(store) = store.upgrade() else {
                     return;
                 };
+                store.take_idle();
                 let commits = store.groups.load(Ordering::Relaxed);
-                if commits == seen {
+                if held >= PURGE_HELD && commits == seen {
                     held = 0;
                     if let Err(why) = store.call(Job::Flush).number {
                         let what = format!("writing out what a purge deleted failed: {why}");
@@ -1054,13 +1098,18 @@ fn purge_all(store: &Weak<Store>, purge: &Purge) {
 fn purge_index(store: &Weak<Store>, purge: &Purge, id: u32) -> usize {
     let mut from = Index::new(id, 0).prefix;
     let mut ask = PURGE_BESIDE;
-    let mut handle = None;
+    let handle = Handle::default();
     let mut all = 0;
+    let mut looked = Instant::now();
     while !purge.state().stop {
         let Some(store) = store.upgrade() else {
             break;
         };
-        match store.purge_some(&mut handle, id, &mut from, &mut ask) {
+        if looked.elapsed() >= QUIET {
+            store.take_idle();
+            looked = Instant::now();
+        }
+        match store.purge_some(&handle, id, &mut from, &mut ask) {
             Ok((deleted, done)) => {
                 all += deleted;
                 if done {

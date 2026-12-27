@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::dict::{self, Table};
 use crate::journal::*;
 use crate::key;
-use crate::store::Store;
+use crate::store::{Handle, Store};
 use crate::testing::{entries_of, Small};
 
 /// All rows of a table, each with the number of its commit.
@@ -16,8 +16,8 @@ type Rows1 = BTreeMap<u32, (Small, u64)>;
 
 fn dump(store: &Arc<Store>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     let mut all: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
-    let mut handle = None;
-    let reader = store.handle(&mut handle).unwrap();
+    let handle = Handle::default();
+    let reader = store.handle(&handle).unwrap();
     reader.snapshot();
     let read = reader.scan(&[], usize::MAX, |k, v| match all.last_mut() {
         Some((key, values)) if key == k => values.push(v.to_vec()),
