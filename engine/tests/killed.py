@@ -40,6 +40,11 @@ MOVERS = 6
 ACCOUNTS = 40
 EACH = 1000     # what an account begins with
 KEPT = 30       # rows of its log a mover keeps
+# Errors in the log that are none. The second and the third are the server's own
+# words, for InnoDB's tables too, where the kill met a CREATE or an ALTER TABLE
+# between making a .frm and writing it: it goes on to remove the file.
+KNOWN = ("error 123", "Incorrect information in file: './d/",
+         "DDL_LOG: Got error 1033 when trying to execute action for entry")
 BULK = 4000     # rows in one statement of the bulk loader
 
 # What a statement may say while others are at work: try again.
@@ -324,7 +329,8 @@ def main():
         inst.stop() if sys.exc_info()[0] is None else inst.kill()
         inst.cgroup.destroy()
     with open(inst.errlog, errors="replace") as f:
-        bad = [line for line in f if "[ERROR]" in line and "error 123" not in line]
+        bad = [line for line in f if "[ERROR]" in line and
+               not any(known in line for known in KNOWN)]
     print(f"killed {rounds} times in {time.monotonic() - began:.0f} s, over "
           f"{moved} transfers: all that was told is there")
     if bad:

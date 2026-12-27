@@ -360,7 +360,8 @@ def main():
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(10**6)
     shutil.rmtree(WORK, ignore_errors=True)
     inst = Instance(Flavor(server), WORK, "engine-random")
-    inst.write_cnf([("plugin_dir", plugin), ("plugin_maturity", "experimental"),
+    inst.write_cnf([("skip-networking", None), ("plugin_dir", plugin),
+                    ("plugin_maturity", "experimental"),
                     ("plugin-load-add", "ha_mysup.so"),
                     ("innodb_flush_log_at_trx_commit", 0)])
     inst.init()
