@@ -6,9 +6,9 @@ the limit holds: it lives, and what it answers is right.
 
 SERVER    a MariaDB server's packages unpacked, as for engine/test.py
 PLUGIN    where ha_mysup.so is, engine/build by default
-MIB       the limit, 1024 by default
+MIB       the limit, 512 by default
 SESSIONS  how many are at work at once, 64 by default
-SECONDS   for how long, 20 by default
+SECONDS   for how long, 40 by default
 
 The server has a memory group of its own, which wants root and the cgroup v1
 memory controller, and the engine has its own settings. Under the limit it
@@ -20,8 +20,9 @@ memory controller, and the engine has its own settings. Under the limit it
 - is killed at that, and started again;
 - drops the index, and then the table.
 
-The kernel kills nothing of it for want of memory, every sum is what it was,
-and the index agrees with the rows: before the kill and after it.
+The kernel kills nothing of it for want of memory, nor comes near to it: an
+eighth of the limit is left at every moment. Every sum is what it was, and the
+index agrees with the rows: before the kill and after it.
 """
 
 import os
@@ -88,21 +89,33 @@ class Mover(threading.Thread):
             self.wrong = f"a session: {e!r}"
 
 
-class Watch:
-    """Says after each part what the most memory was, and ends the test where
-    the kernel had to kill."""
+class Watch(threading.Thread):
+    """Says after each part what the most memory was that the server held, the
+    page cache aside, and ends the test where the kernel had to kill."""
 
     def __init__(self, inst):
-        self.inst, self.at = inst, time.monotonic()
+        super().__init__(daemon=True)
+        self.inst, self.at, self.most = inst, time.monotonic(), 0
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                self.most = max(self.most, self.inst.cgroup.read()["rss"])
+            except OSError:
+                pass        # between two servers there is no group
+            time.sleep(0.02)
 
     def part(self, what):
-        group = self.inst.cgroup.read()
         now = time.monotonic()
-        print(f"   {what}: {now - self.at:.0f} s, {group['rss'] >> 20} MiB held",
+        most, group = self.most, self.inst.cgroup.read()
+        print(f"   {what}: {now - self.at:.0f} s, {most >> 20} MiB at the most",
               flush=True)
-        self.at = now
+        self.at, self.most = now, 0
         if group["oom_kill"]:
             sys.exit(f"{what}: the kernel killed the server for its memory")
+        if most > group["limit"] * 7 // 8:
+            sys.exit(f"{what}: too near to the limit")
         self.inst.check()
 
 
@@ -134,7 +147,7 @@ def main():
                              os.path.join(HERE, "..", "build"))
     limit, sessions, seconds = (
         int(sys.argv[n]) if len(sys.argv) > n else d
-        for n, d in ((3, 1024), (4, 64), (5, 20)))
+        for n, d in ((3, 512), (4, 64), (5, 40)))
     rows = (limit << 20) * 5 // 4 // ROW // BATCH * BATCH
     shutil.rmtree(WORK, ignore_errors=True)
     inst = Instance(Flavor(server), WORK, "engine-limited")
@@ -179,7 +192,7 @@ def main():
                 sys.exit("a session came to nothing")
             if turn:
                 inst.cgroup.destroy()
-                watch.at = time.monotonic()
+                watch.at, watch.most = time.monotonic(), 0
                 inst.start(limit=limit << 20)
                 s = Session(inst.sock, "d", timeout=600)
                 watch.part("killed, and there again")

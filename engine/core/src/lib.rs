@@ -16,6 +16,7 @@ macro_rules! race {
     };
 }
 
+mod blocks;
 mod buffer;
 mod cursor;
 mod dict;
