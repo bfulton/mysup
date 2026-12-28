@@ -202,8 +202,9 @@ impl Store {
         self.write(writes).map(|_| ())
     }
 
-    /// Look at every index once. False where the thread is to stop.
-    fn recount_due(&self, purge: &Purge, check: bool) -> bool {
+    /// Look at every index once, and `save` what is known then. False where the thread
+    /// is to stop.
+    fn recount_due(&self, purge: &Purge, check: bool, save: bool) -> bool {
         let tables: Vec<Arc<Table>> = self.names().tables.values().cloned().collect();
         for table in tables {
             for (at, index) in table.indexes.iter().enumerate() {
@@ -225,6 +226,10 @@ impl Store {
                 let _ = self.measure_rows(&table);
             }
         }
+        if save {
+            // For want of room, perhaps. There will be another time.
+            let _ = self.save_counts(false);
+        }
         true
     }
 }
@@ -243,12 +248,11 @@ pub(super) fn count_all(store: &Weak<Store>, purge: &Purge) {
         if check {
             checked = Some(Instant::now());
         }
-        if !store.recount_due(purge, check) {
+        let save = saved.elapsed() >= SAVING;
+        if !store.recount_due(purge, check, save) {
             return;
         }
-        if saved.elapsed() >= SAVING {
-            // For want of room, perhaps. There will be another time.
-            let _ = store.save_counts(false);
+        if save {
             saved = Instant::now();
         }
     }

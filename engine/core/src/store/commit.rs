@@ -476,6 +476,10 @@ impl Store {
     /// One commit of supdb's for what is left of the group, and those answered
     /// whom it is enough for. Where it fails, nothing of what is left is there.
     fn try_group(&self, writer: &mut Writer, group: &mut Group) -> supdb::Result<()> {
+        #[cfg(test)]
+        if let Some(ask) = *self.faults.lock().unwrap() {
+            ask(writer.db.as_mut().unwrap());
+        }
         let mut number = self.committed.load(Ordering::Relaxed);
         let writes = group.any(Job::writes);
         if writes {
@@ -660,6 +664,14 @@ impl Store {
                 None
             }
         }
+    }
+
+    /// Take the word to commit a record for one that is not on the device.
+    #[cfg(test)]
+    pub fn owe(&self, record: Record) {
+        let mut writer = self.writer.lock().unwrap();
+        writer.reserve.promised(record.room);
+        writer.owed.push(Owed { record, commit: true });
     }
 
     /// The store opened, every word that was answered in it, and all of that on

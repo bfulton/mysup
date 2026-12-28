@@ -42,6 +42,19 @@ impl Twin {
         self.stats.tell(&ENDS, self.one, told.into_iter());
     }
 
+    /// The rows that are due, some of them, and whether that is all.
+    fn count(&self, due: &Due, most: u64) -> (Count<'static>, bool) {
+        let from = due.from.clone().unwrap_or_default();
+        let to = due.to.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut count = due.count(&ENDS);
+        let mut left = self.rows.range::<Vec<u8>, _>((Bound::Included(&from), to)).peekable();
+        while count.rows() < most {
+            let Some((key, rows)) = left.next() else { break };
+            count.key(key, *rows);
+        }
+        (count, left.peek().is_none())
+    }
+
     /// Count what is due, some rows at a time. How many were counted.
     fn recount(&self, most: u64, check: bool) -> u64 {
         let (mut turns, mut all) = (0, 0);
@@ -49,16 +62,9 @@ impl Twin {
             self.stats.check(&ENDS, self.all());
         }
         while let Some(due) = self.stats.due(self.one) {
-            let from = due.from.clone().unwrap_or_default();
-            let to = due.to.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-            let mut count = due.count(&ENDS);
-            let mut left = self.rows.range::<Vec<u8>, _>((Bound::Included(&from), to)).peekable();
-            while count.rows() < most {
-                let Some((key, rows)) = left.next() else { break };
-                count.key(key, *rows);
-            }
+            let (count, whole) = self.count(&due, most);
             all += count.rows();
-            assert!(self.stats.counted(due, count, left.peek().is_none()));
+            assert!(self.stats.counted(due, count, whole));
             if turns % 32 == 0 {
                 self.sound(self.all().abs_diff(self.stats.rows()));
             }
@@ -363,4 +369,73 @@ fn they_read_as_they_were_saved() {
     refuses(&wrong, &ENDS);
     let one = 8 * 4 + 2 * 3;
     refuses(&[&saved[..at], &saved[at + one..at + 2 * one], &saved[at..at + one]].concat(), &ENDS);
+}
+
+/// Two count the same keys at the same time, as ANALYZE and the counting thread may.
+/// Only what the first says is taken.
+#[test]
+fn who_counts_second_is_not_heard() {
+    let mut dice = Dice::new(5);
+    let mut twin = Twin::new(false);
+    let mut refused = 0;
+    for _ in 0..40 {
+        let rows: Vec<_> = (0..4_000)
+            .map(|_| (key(dice.roll(6) as u8, dice.roll(900) as u16), dice.one_in(2)))
+            .collect();
+        twin.tell(&rows);
+        while let Some(first) = twin.stats.due(false) {
+            let second = twin.stats.due(false).unwrap();
+            let most = [100, u64::MAX][dice.roll(2) as usize];
+            let [one, other] = [&first, &second].map(|due| twin.count(due, most));
+            assert!(twin.stats.counted(first, one.0, one.1));
+            assert!(!twin.stats.counted(second, other.0, other.1));
+            refused += 1;
+            twin.sound(twin.all().abs_diff(twin.stats.rows()));
+        }
+        assert!(twin.sound(0)[1] < 0.1);
+    }
+    assert!(refused > 200, "{refused}");
+}
+
+/// Neighbours that become one have been changed as often as both were.
+#[test]
+fn what_has_changed_is_kept_where_parts_are_joined() {
+    let part = |i: u16| Part { changes: 3, rows: 2, ..Part::new(&ENDS, &key(0, i), 0, 1) };
+    let mut parts: Vec<Part> = (0..=MOST as u16).map(part).collect();
+    let mut step = 1;
+    thin(&mut parts, &mut step);
+    assert!(parts.len() <= MOST && step >= LEAST);
+    let all = |of: fn(&Part) -> u64| parts.iter().map(of).sum::<u64>();
+    let was = MOST as u64 + 1;
+    assert_eq!((all(|p| p.rows), all(|p| p.changes)), (2 * was, 3 * was));
+    let mut never = Part { changes: u64::MAX / 2, ..part(1) };
+    (2..5).for_each(|i| never.join(Part { changes: u64::MAX / 2, ..part(i) }));
+    assert_eq!((never.changes, never.rows), (u64::MAX, 8));
+}
+
+/// Whoever has asked is told that there is something new to know: after some changes,
+/// and not after each.
+#[test]
+fn it_says_when_there_is_something_new() {
+    let mut twin = Twin::new(true);
+    let keys = |n: std::ops::Range<u16>| n.map(|i| (key(0, i), true)).collect::<Vec<_>>();
+    let was = twin.stats.version();
+    twin.tell(&keys(0..10));
+    assert_eq!(twin.stats.version(), was);
+    twin.tell(&keys(10..100));
+    let few = twin.stats.version();
+    assert!((was + 2..was + 6).contains(&few), "{was} {few}");
+    // From when it has just said so an eighth more is told before it does again.
+    let now = twin.stats.version();
+    let first = (100..).find(|i| {
+        twin.tell(&keys(*i..i + 1));
+        twin.stats.version() > now
+    });
+    let rows = first.unwrap() + 1;
+    let quiet = rows + rows / 8 + SOME as u16;
+    let now = twin.stats.version();
+    twin.tell(&keys(rows..quiet));
+    assert_eq!(twin.stats.version(), now);
+    twin.tell(&keys(quiet..quiet + rows / 8));
+    assert_eq!(twin.stats.version(), now + 1);
 }

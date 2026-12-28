@@ -13,7 +13,9 @@ root and a loop device. While that is full:
   server has been killed;
 - reads go on, and the server stays up;
 - a table is renamed and dropped all the same, and one whose ALTER is
-  refused is there as it was, with nothing left of the ALTER.
+  refused is there as it was, with nothing left of the ALTER;
+- a transaction that was prepared is committed or rolled back, by its own
+  session or another, or by the next server, which starts on the full disk.
 
 With room again, writes go on without a restart.
 """
@@ -124,6 +126,65 @@ class Changer(threading.Thread):
             self.wrong = f"changer {self.who}: {e!r}"
 
 
+class Preparer(threading.Thread):
+    """Prepares blocks of rows and decides them, itself or by another session. A
+    transaction that is prepared has to be decided, whatever the disk has."""
+
+    def __init__(self, sock, who):
+        super().__init__(daemon=True)
+        self.sock, self.who = sock, who
+        self.told, self.refused, self.wrong = {}, [], None
+        self.committed = self.undone = self.taken = 0
+        self.left, self.stop = None, False
+
+    def step(self, n):
+        block, name = self.who * 1000 + n % 40, f"'x{self.who}-{n}'"
+        s = Session(self.sock, "d", timeout=120)
+        s.sql(f"XA START {name}")
+        if block in self.told:
+            sql = f"UPDATE t SET k = k + 1, p = REPEAT(SHA2(RAND(), 512), 3) " \
+                  f"WHERE block = {block}"
+        else:
+            sql = f"INSERT INTO t SELECT {block}, seq, 1, " \
+                  f"REPEAT(SHA2(RAND(), 512), 3) FROM seq_1_to_{ROWS}"
+        error = s.ask(sql).error
+        # After an error that ended the transaction there is nothing to prepare.
+        error = s.ask(f"XA END {name}").error or error
+        error = error or s.ask(f"XA PREPARE {name}").error
+        if error:
+            self.refused.append(str(error))
+            s.ask(f"XA ROLLBACK {name}")
+            s.close()
+            return
+        self.left = (block, name)
+        if self.stop:
+            s.close()
+            return
+        if n % 3 == 0:
+            s.close()
+            s = Session(self.sock, "d", timeout=120)
+            self.taken += 1
+        if n % 4 == 3:
+            s.sql(f"XA ROLLBACK {name}")
+            self.undone += 1
+        else:
+            s.sql(f"XA COMMIT {name}")
+            self.told[block] = self.told.get(block, 0) + 1
+            self.committed += 1
+        self.left = None
+        s.close()
+
+    def run(self):
+        n = 0
+        try:
+            # The last one is left to the next server.
+            while self.left is None:
+                self.step(n)
+                n += 1
+        except Exception as e:  # noqa: BLE001: told to the main thread
+            self.wrong = f"preparer {self.who}: {e!r}"
+
+
 def look(s, writers, when):
     """Every block is what its writer was told last."""
     want = {b: k for w in writers for b, k in w.told.items()}
@@ -180,7 +241,8 @@ def main():
             s.sql(f"INSERT INTO {a} SELECT seq, seq FROM seq_1_to_500")
         writers = [Writer(inst.sock, who) for who in range(3)]
         changers = [Changer(inst.sock, who) for who in range(2)]
-        for w in writers + changers:
+        preparers = [Preparer(inst.sock, who) for who in range(3, 6)]
+        for w in writers + changers + preparers:
             w.start()
         read, ended = 0, 0
         for turn in range(3):
@@ -199,6 +261,8 @@ def main():
                 sys.exit("the disk is full, and nobody was refused")
             if any(c.wrong or c.done == n for c, n in zip(changers, changed)):
                 sys.exit(f"the disk is full, and {[c.wrong or c.done for c in changers]}")
+            if any(p.wrong for p in preparers):
+                sys.exit(f"the disk is full, and {[p.wrong for p in preparers]}")
             os.remove(DISK + "/ballast")
             until, was = time.monotonic() + 30, [sum(w.told.values()) for w in writers]
             while any(sum(w.told.values()) == n for w, n in zip(writers, was)):
@@ -206,19 +270,41 @@ def main():
                     sys.exit("there is room, and a writer does not go on: "
                              f"{[w.wrong or w.refused[-1] for w in writers]}")
                 time.sleep(0.05)
-        for w in writers + changers:
+        fill()
+        for w in writers + changers + preparers:
             w.stop = True
-        for w in writers + changers:
+        os.remove(DISK + "/ballast")
+        for w in writers + changers + preparers:
             w.join(60)
             if w.wrong or w.is_alive():
                 sys.exit(w.wrong or "a writer waits for ever")
         if ended > read / 4:
             sys.exit(f"{ended} of {read} reads were ended by a store opened again")
-        look(s, writers, "in the server that saw it")
+        left = [p.left for p in preparers]
+        names = sorted(name.strip("'") for _, name in left)
+        if sorted(r[3] for r in s.sql("XA RECOVER")) != names:
+            sys.exit(f"prepared are {s.sql('XA RECOVER')}, and not {names}")
+        look(s, writers + preparers, "in the server that saw it")
+        inst.kill()
+        fill()
+        inst.start()
+        s = Session(inst.sock, "d", timeout=120)
+        look(s, writers + preparers, "after a kill, on a full disk")
+        if sorted(r[3] for r in s.sql("XA RECOVER")) != names:
+            sys.exit(f"after a kill prepared are {s.sql('XA RECOVER')}, and not {names}")
+        for p in preparers[:2]:
+            block, name = p.left
+            s.sql(f"XA COMMIT {name}")
+            p.told[block] = p.told.get(block, 0) + 1
+        s.sql(f"XA ROLLBACK {preparers[2].left[1]}")
+        look(s, writers + preparers, "when the next server had decided")
+        os.remove(DISK + "/ballast")
         inst.kill()
         inst.start()
         s = Session(inst.sock, "d", timeout=120)
-        look(s, writers, "after a kill")
+        look(s, writers + preparers, "after another kill")
+        if s.sql("XA RECOVER"):
+            sys.exit(f"decided, and prepared again: {s.sql('XA RECOVER')}")
         if s.sql("SHOW TABLES") != [["a0"], ["a1"], ["kept"], ["t"]]:
             sys.exit(f"there are {s.sql('SHOW TABLES')}")
         with open(inst.errlog, errors="replace") as f:
@@ -231,8 +317,12 @@ def main():
               f"three times: nothing is lost; {ended} of {read} reads ended")
         print(f"{sum(c.done for c in changers)} turns of a copy, two renames and a drop, "
               f"{sum(len(c.refused) for c in changers)} copies refused")
-        reasons |= {r for c in changers for r in c.refused}
-        for r in sorted(reasons)[:6]:
+        print(f"{sum(p.committed for p in preparers)} prepared transactions committed, "
+              f"{sum(p.undone for p in preparers)} rolled back, "
+              f"{sum(p.taken for p in preparers)} of them by another session, "
+              f"{sum(len(p.refused) for p in preparers)} not prepared")
+        reasons |= {r for c in changers + preparers for r in c.refused}
+        for r in sorted(reasons)[:8]:
             print("  ", r)
     finally:
         inst.stop() if sys.exc_info()[0] is None else inst.kill()

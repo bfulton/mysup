@@ -549,6 +549,20 @@ fn a_view_from_before_an_index_does_not_read_by_it() {
         }
         trans.rollback();
     }
+    // From here on whoever writes knows of it, and nobody writes to it for them.
+    let row = Small { id: 1_000, k: 0, g: 0, pay: 1_000_000 };
+    let mut key = now.indexes[2].prefix.clone();
+    let at = key.len();
+    key.extend(row.image()[7..].iter().rev());
+    key[at] ^= 0x80;
+    let runs = [&row.run(&now, 1)[..], &key].concat();
+    after.begin(Isolation::Repeatable, false, usize::MAX);
+    after.insert(&now, &row.key(&now), &row.image(), &runs, Mode::Shared, LONG).unwrap();
+    after.commit().unwrap();
+    assert_eq!(compare(&home, &now, IMAGE, &[(2, &[PAY])]), 501);
+    let all = home.dump();
+    let records = all.iter().find(|(k, _)| *k == key).map(|(_, records)| records.len());
+    assert_eq!(records, Some(1));
 }
 
 /// An ALTER is one of the table that is there, and has every index once.
@@ -632,4 +646,83 @@ fn a_commit_made_again_has_rows_of_its_time() {
             assert_eq!(numbers.max().unwrap() > answered, turn == 0, "made again");
         }
     }
+}
+
+/// Each row is read once, whatever page it is on, and of a new index is known at once
+/// what a count would say.
+#[test]
+fn an_index_is_known_when_it_is_filled() {
+    const ROWS: u32 = 5_000;
+    let home = Home::new("filled-known");
+    let table = home.small("t");
+    fill(&home, &table, 0..ROWS);
+    let fresh = vec![vec![K], vec![G], vec![G, K]];
+    let alter = Alter::begin(&home.store, &table, None, IMAGE, fresh).unwrap();
+    assert!(alter.fill(&std::env::temp_dir(), never).unwrap());
+    let all = home.dump();
+    for one in &alter.build.as_ref().unwrap().fresh {
+        let (mut keys, mut rows) = (0, 0);
+        for (_, values) in all.iter().filter(|(key, _)| key.starts_with(&one.index.prefix)) {
+            assert_eq!((values.len(), values[0][0], values[0].len() % 4), (1, crate::run::ROWS, 1));
+            let mut names: Vec<&[u8]> = values[0][1..].chunks(4).collect();
+            let long = names.len();
+            names.dedup();
+            assert_eq!(names.len(), long);
+            (keys, rows) = (keys + 1, rows + long);
+        }
+        assert_eq!((rows, one.index.stats.rows()), (ROWS as usize, ROWS.into()));
+        let run = f64::from(ROWS) / f64::from(keys);
+        assert_eq!(one.index.stats.runs(false).last(), Some(&run));
+    }
+}
+
+/// Of an index that an ALTER drops nothing is left: neither where it is deleted at
+/// once, nor where the server dies before that.
+#[test]
+fn an_index_that_is_dropped_leaves_nothing() {
+    for crash in [false, true] {
+        let mut home = Home::new("dropped-index");
+        let table = home.small("t");
+        fill(&home, &table, 0..500);
+        home.store.save_counts(true).unwrap();
+        if crash {
+            // Nobody deletes it in this life.
+            home.store.stop_threads();
+        }
+        let mut alter = Alter::begin(&home.store, &table, None, IMAGE, Vec::new()).unwrap();
+        alter.enter("t", &[Source::Old(0), Source::Old(2)], None).unwrap();
+        assert!(!crash || strays(&home).len() > 10, "nothing was there: this shows nothing");
+        if crash {
+            home.again(true);
+        }
+        purged(&home);
+        assert_eq!(strays(&home), NONE, "{crash}");
+        let now = home.store.table("t").unwrap();
+        assert_eq!(now.indexes, [table.indexes[0].clone(), table.indexes[2].clone()]);
+        assert_eq!(compare(&home, &now, IMAGE, &[(1, &[Part { signed: false, ..G }])]), 500);
+    }
+}
+
+/// The next value that an ALTER gives, and what it has counted of a new index, are in
+/// its own commit. What others put while the index was filled is still to be counted.
+#[test]
+fn what_an_alter_says_lasts() {
+    let mut home = Home::new("alter-lasts");
+    let table = home.small("t");
+    fill(&home, &table, 0..3_000);
+    // Nobody else counts, or saves what was counted.
+    home.store.stop_threads();
+    let mut alter = Alter::begin(&home.store, &table, None, IMAGE, vec![vec![G]]).unwrap();
+    assert!(alter.fill(&std::env::temp_dir(), never).unwrap());
+    fill(&home, &table, 3_000..5_000);
+    alter.enter("t", &[Source::Old(0), Source::New(0)], Some(9_000)).unwrap();
+    let now = home.store.table("t").unwrap();
+    let index = &now.indexes[1];
+    assert_eq!((index.stats.rows(), now.rows()), (3_000, 5_000));
+    assert!(index.stats.due(false).is_some());
+    let saved = home.dump().into_iter().any(|(key, _)| key == dict::counts_key(index.id));
+    assert!(saved);
+    home.again(true);
+    let now = home.store.table("t").unwrap();
+    assert_eq!((now.next(), now.rows()), (9_000, 5_000));
 }

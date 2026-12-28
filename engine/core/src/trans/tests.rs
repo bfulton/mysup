@@ -821,6 +821,8 @@ fn a_long_run_is_folded_now_and_then() {
     let table = home.small("t");
     let row = |id: u32| Small { id, k: 0, g: (id % 2) as u8, pay: 1 };
     let mut trans = trans_of(&home);
+    // Of a hundred one would have a run looked at too late for what is asked below.
+    trans.dice = 1;
     for id in 0..N {
         row(id).insert(&mut trans, &table, NOW).unwrap();
     }

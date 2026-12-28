@@ -317,4 +317,106 @@ impl Registry {
     pub fn poisoned(&self) -> bool {
         self.known.is_poisoned()
     }
+
+    /// The room that is kept for those without a session.
+    #[cfg(test)]
+    pub fn rooms(&self) -> u64 {
+        let known = self.known();
+        let room = |one: &Known| match &one.standing {
+            Standing::Alone(alone) => alone.record.room,
+            Standing::Held => 0,
+        };
+        known.values().map(room).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Parts(Vec<(Vec<u8>, Vec<u8>)>);
+
+    impl Batch for Parts {
+        fn put(&mut self, key: &[u8], value: &[u8]) {
+            self.0.push((key.to_vec(), value.to_vec()));
+        }
+        fn append(&mut self, _: &[u8], _: &[u8]) {
+            unreachable!("a record's parts have one value each");
+        }
+        fn delete(&mut self, key: &[u8]) {
+            self.0.retain(|(k, _)| k != key);
+        }
+    }
+
+    /// Of a record with a part that is missing, or that is cut or of another form,
+    /// nothing is made up.
+    #[test]
+    fn a_record_is_read_whole_or_not_at_all() {
+        let mut work = Work::default();
+        for i in 0..5u8 {
+            work.buffer.put_row(&[0, 0, 0, 1, i], &vec![i; 600 << 10], i % 2 == 0);
+        }
+        work.buffer.delete_row(&[0, 0, 0, 1, 9]);
+        let mut parts = Parts::default();
+        for (slot, name) in [(3, "one"), (4, "other")] {
+            assert_eq!(write(&mut parts, slot, 70, name.as_bytes(), slot == 3, &work), 3);
+        }
+        let Parts(all) = &parts;
+        let sorted = sort_out(all.clone()).unwrap();
+        assert_eq!(
+            sorted.iter().map(|(slot, p)| (*slot, p.len())).collect::<Vec<_>>(),
+            [(3, 3), (4, 3)]
+        );
+        for ((slot, parts), name) in sorted.iter().zip(["one", "other"]) {
+            let read = read(*slot, parts).unwrap();
+            assert_eq!((&read.name[..], read.own), (name.as_bytes(), *slot == 3));
+            let record = Record { slot: *slot, parts: 3, sequence: 70, room: read.record.room };
+            assert_eq!((read.record, read.record.room), (record, work.buffer.to_write()));
+            assert!(read.work.buffer.changed().eq(work.buffer.changed()));
+        }
+        // One missing in the middle, or the first.
+        for gone in [0, 1, 3, 4] {
+            let mut some = all.clone();
+            some.remove(gone);
+            assert!(sort_out(some).is_none(), "without {gone}");
+        }
+        let one = &sorted[0].1;
+        for cut in [0, 1, 9, 13, 17, 20, one[0].len() - 1] {
+            assert!(read(3, &[one[0][..cut].to_vec()]).is_none(), "{cut}");
+        }
+        let mut other = one.clone();
+        other[0][0] = FORMAT + 1;
+        assert!(read(3, &other).is_none());
+        let mut left = Parts(all.clone());
+        Record { slot: 3, parts: 3, sequence: 70, room: 0 }.delete(&mut left);
+        assert_eq!(left.0, all[3..]);
+    }
+
+    /// Somebody who is to decide a transaction and comes before its session has left it
+    /// is told as soon as it has, and as soon as it is decided.
+    #[test]
+    fn who_waits_for_a_session_is_told() {
+        let known = Registry::default();
+        for leaves in [true, false] {
+            known.hold(b"x", true, vec![7]);
+            std::thread::scope(|s| {
+                let began = Instant::now();
+                let claims = s.spawn(|| known.claim(b"x").map(|(alone, ..)| alone.record.slot));
+                std::thread::sleep(Duration::from_millis(30));
+                let record = Record { slot: 5, ..Record::default() };
+                let owner = Arc::new(Owner::new(1));
+                let alone = Alone { record, work: Box::default(), owner, locked: Vec::new() };
+                if leaves {
+                    known.leave(b"x".to_vec(), true, vec![7], alone);
+                } else {
+                    known.forget(b"x");
+                }
+                assert_eq!(claims.join().unwrap(), leaves.then_some(5));
+                assert!(began.elapsed() < LEAVING / 2);
+            });
+            assert_eq!(known.have_changed(7), leaves);
+        }
+        assert_eq!(known.claim(b"y").map(|_| ()), None);
+    }
 }

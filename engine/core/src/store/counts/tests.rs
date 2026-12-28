@@ -224,7 +224,126 @@ fn ranges_are_estimated() {
         Small { id: 9_300_000 + i, k: 9, g: 9, pay: 0 }.insert(&mut trans, &t, LONG).unwrap();
     }
     assert_eq!(trans.estimate(&t, 0, &from, Some(&to)), Ok(31));
+    // Nor does anybody see what it has deleted.
+    let (from, to) = (key(&t, 2_000), key(&t, 2_040));
+    assert_eq!(trans.estimate(&t, 0, &from, Some(&to)), Ok(40));
+    let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
+    for row in &rows[2_010..2_025] {
+        assert!(trans.get(1, &t, &key(&t, row.id), &want, &mut [0; IMAGE]).unwrap());
+        row.delete(&mut trans, &t).unwrap();
+    }
+    assert_eq!(trans.estimate(&t, 0, &from, Some(&to)), Ok(25));
     let (from, to) = one(5);
     assert_eq!(trans.estimate(&t, 0, &from, Some(&to)), Ok(1));
     assert_eq!(trans.estimate(&t, 0, &to, Some(&from)), Ok(1), "nothing");
+}
+
+/// A commit tells every index the rows it has more, or fewer, and no others. A large
+/// one says before that it does.
+#[test]
+fn a_commit_tells_what_it_did() {
+    let home = Home::new("tells");
+    let t = home.small("t");
+    // Nobody counts.
+    home.store.stop_threads();
+    let said =
+        |t: &Table| [0, 1, 2].map(|i| (t.indexes[i].stats.rows(), t.indexes[i].stats.told()));
+    fill(&home, &t, 0..500);
+    assert_eq!(said(&t), [(500, (0, 0)); 3]);
+    let mut trans = home.trans();
+    begin(&mut trans);
+    let mut out = [0; IMAGE];
+    let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
+    for id in 0..300 {
+        assert!(trans.get(1, &t, &key(&t, id), &want, &mut out).unwrap());
+        let row = Small::read(&out);
+        match id % 3 {
+            0 => row.delete(&mut trans, &t).unwrap(),
+            1 => row.update(&Small { pay: 7, ..row }, &mut trans, &t, LONG).unwrap(),
+            _ => row.update(&Small { k: 77, ..row }, &mut trans, &t, LONG).unwrap(),
+        }
+    }
+    trans.commit().unwrap();
+    assert_eq!(said(&t), [(400, (0, 0)); 3]);
+    fill(&home, &t, 1_000..6_000);
+    assert_eq!(said(&t), [(5_400, (0, 1)); 3]);
+}
+
+/// ANALYZE alone knows a table again of which nothing is known.
+#[test]
+fn a_count_is_whole_without_the_thread() {
+    let mut home = Home::new("count-alone");
+    let t = home.small("t");
+    home.store.stop_threads();
+    fill(&home, &t, 0..5_000);
+    home.again(true);
+    home.store.stop_threads();
+    let t = home.store.table("t").unwrap();
+    let rows = |t: &Table| [0, 1, 2].map(|i| t.indexes[i].stats.rows());
+    assert_eq!((rows(&t), t.row_bytes()), ([0; 3], 0.0));
+    assert_eq!(home.store.count(&t, || false), Ok(true));
+    assert_eq!(rows(&t), [5_000; 3]);
+    assert!(t.indexes[0].stats.due(true).is_none() && t.row_bytes() > 0.0);
+    let runs = [1, 2].map(|i| t.indexes[i].stats.runs(false));
+    assert_eq!(runs, [[500.0], [2_500.0]]);
+}
+
+/// Nobody looks at a range of which enough is known.
+#[test]
+fn an_estimate_looks_where_it_has_to() {
+    // Of as many rows as each key has, for the keys from 1,000 on.
+    let index = |keys: u32, rows: u64| {
+        let index = Index::new(7, &[4]);
+        let due = Due::all(u64::from(keys) * rows);
+        let mut count = due.count(&index.ends);
+        (1_000..1_000 + keys).for_each(|key| count.key(&key.to_be_bytes(), rows));
+        index.stats.counted(due, count, true);
+        index
+    };
+    let ask = |at: usize, index: &Index, from: u32, to: u32, look: Option<(usize, u64)>| {
+        let (from, to) = (from.to_be_bytes(), to.to_be_bytes());
+        let mut asked = false;
+        let rows = 1_000_000;
+        let got = estimate::<()>((at, index), &from, Some(&to), rows, |_| {
+            asked = true;
+            Ok(look.unwrap_or((0, 0)))
+        });
+        assert_eq!(asked, look.is_some(), "{at}: {from:?} to {to:?}");
+        got.unwrap()
+    };
+    let (dense, long) = (index(100_000, 1), index(200, 5_000));
+    // Nothing, and one key of a primary key.
+    assert_eq!([ask(0, &dense, 1_500, 1_500, None), ask(1, &dense, 1_500, 1_400, None)], [1, 1]);
+    assert_eq!(ask(0, &dense, 1_500, 1_501, None), 1);
+    // Every key there can be is there.
+    assert_eq!(ask(0, &dense, 1_500, 1_540, None), 40);
+    // One key that has a part to itself.
+    assert_eq!(ask(1, &long, 1_100, 1_101, None), 5_000);
+    // Many parts.
+    assert_eq!(ask(1, &dense, 11_000, 61_000, None), 50_000);
+    // One key of many in a part, and an index of which nothing is known.
+    assert_eq!(ask(1, &dense, 1_500, 1_501, Some((1, 9))), 9);
+    let unknown = Index::new(8, &[4]);
+    assert_eq!(ask(1, &unknown, 1_500, 9_000, Some((3, 11))), 11);
+    assert_eq!(ask(1, &unknown, 1_500, 9_000, Some((64, 80))), 100_000);
+}
+
+/// What is known is saved now and then with nobody asking, where it has changed much.
+#[test]
+fn what_is_known_is_saved_by_itself() {
+    let home = Home::new("saved-itself");
+    let t = home.small("t");
+    home.store.stop_threads();
+    let saved = || home.dump().iter().filter(|(k, _)| k.starts_with(b"\0c")).count();
+    let purge = Purge::default();
+    fill(&home, &t, 0..500);
+    assert!(home.store.recount_due(&purge, true, false));
+    assert_eq!(saved(), 0);
+    assert!(home.store.recount_due(&purge, false, true));
+    assert_eq!(saved(), 3);
+    let last = || home.store.committed();
+    let was = last();
+    fill(&home, &t, 500..505);
+    assert!(home.store.recount_due(&purge, false, true));
+    assert_eq!(last(), was + 1, "of so few nothing is saved");
 }

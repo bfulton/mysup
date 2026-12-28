@@ -294,6 +294,9 @@ pub struct Store {
     pub grouped: AtomicU64,
     pub syncs: AtomicU64,
     pub folds: AtomicU64,
+    /// What supdb is asked before each try of a commit.
+    #[cfg(test)]
+    faults: Mutex<Option<fn(&mut Db)>>,
 }
 
 /// What the purge has to do. Beside the store, so that its thread does not
@@ -451,6 +454,8 @@ impl Store {
             grouped: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
             folds: AtomicU64::new(0),
+            #[cfg(test)]
+            faults: Mutex::default(),
         });
         for one in found {
             store.found(one)?;
@@ -509,6 +514,18 @@ impl Store {
     #[cfg(test)]
     pub fn fault(&self, ask: impl FnOnce(&mut Db)) {
         ask(self.writer.lock().unwrap().db.as_mut().unwrap());
+    }
+
+    /// The same before each try of a commit from here on.
+    #[cfg(test)]
+    pub fn fault_always(&self, ask: Option<fn(&mut Db)>) {
+        *self.faults.lock().unwrap() = ask;
+    }
+
+    /// The room for what it has promised, to be looked at or changed.
+    #[cfg(test)]
+    pub fn reserve<R>(&self, look: impl FnOnce(&mut Reserve) -> R) -> R {
+        look(&mut self.writer.lock().unwrap().reserve)
     }
 
     /// Whether a thread died while it held something of everybody's.

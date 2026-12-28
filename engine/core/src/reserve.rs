@@ -118,6 +118,18 @@ impl Reserve {
         self.cut(self.whole());
     }
 
+    /// What is promised, in all.
+    #[cfg(test)]
+    pub fn in_all(&self) -> u64 {
+        self.promised
+    }
+
+    /// Go on as where the file cannot be made.
+    #[cfg(test)]
+    pub fn lose(&mut self) {
+        (self.file, self.held) = (None, 0);
+    }
+
     /// Make the file no longer than this. Whether it was.
     fn cut(&mut self, to: u64) -> bool {
         let long = self.held > to;
@@ -188,7 +200,7 @@ mod tests {
         assert_eq!(reserve.promised, 0);
         assert!(near(WHOLE));
         // Where there is no file there is no promise of more than is small.
-        reserve.file = None;
+        reserve.lose();
         assert!(reserve.promise(SMALL));
         assert!(!reserve.promise(5 << 20));
         assert_eq!(reserve.promised, SMALL);

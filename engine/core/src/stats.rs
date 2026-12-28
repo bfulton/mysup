@@ -222,6 +222,8 @@ struct State {
     told: u64,
     /// How often in a row what was counted was of no use for one of those.
     vain: u32,
+    /// How often any of it was counted anew.
+    counted: u64,
 }
 
 /// What is thought of a range.
@@ -249,14 +251,15 @@ pub struct Due {
     part: Option<Part>,
     /// Rows of the whole index.
     rows: u64,
-    /// `State::told` as it was.
+    /// `State::told` as it was, and `State::counted`.
     told: u64,
+    counted: u64,
 }
 
 impl Due {
     /// All of an index, of a table with so many rows.
     pub fn all(rows: u64) -> Due {
-        Due { from: None, to: None, before: None, part: None, rows, told: u64::MAX }
+        Due { from: None, to: None, before: None, part: None, rows, told: 0, counted: 0 }
     }
 
     pub fn count<'a>(&self, ends: &'a [u16]) -> Count<'a> {
@@ -275,6 +278,7 @@ impl Default for Stats {
             telling: 0,
             told: 0,
             vain: 0,
+            counted: 0,
         };
         Stats { version: AtomicU64::new(1), state: Mutex::new(state) }
     }
@@ -321,6 +325,13 @@ impl Stats {
 
     pub fn rows(&self) -> u64 {
         self.state().rows
+    }
+
+    /// Large transactions that are telling what they did, and all that ever have.
+    #[cfg(test)]
+    pub fn told(&self) -> (u32, u64) {
+        let state = self.state();
+        (state.telling, state.told)
     }
 
     /// Keys spread over the index: `n` at most.
@@ -409,6 +420,7 @@ impl Stats {
             part: Some(part.clone()),
             rows: state.rows,
             told: state.told,
+            counted: state.counted,
         })
     }
 
@@ -416,11 +428,16 @@ impl Stats {
     /// are not what they were, and are to be counted once more.
     pub fn counted(&self, due: Due, count: Count, whole: bool) -> bool {
         let mut state = self.state();
+        // ANALYZE and the thread that counts may be at the same keys. Who comes second
+        // would put them beside those that are there.
+        if due.part.is_some() && due.counted != state.counted {
+            return false;
+        }
         if due.part.is_some() && due.told != state.told && state.vain < VAIN {
             state.vain += 1;
             return false;
         }
-        state.vain = 0;
+        (state.vain, state.counted) = (0, state.counted + 1);
         let State { parts: all, step, .. } = &mut *state;
         let mut parts = count.parts;
         *step = if due.part.is_some() { count.step.max(*step) } else { count.step };

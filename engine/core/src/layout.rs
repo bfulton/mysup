@@ -451,6 +451,14 @@ mod tests {
         };
         let layout = Layout::default().with(i32_to_i64, 1).unwrap();
         let both = layout.with(i64_to_i128, 2).unwrap();
+        let top = Recast {
+            length: 9,
+            base: vec![3; 2],
+            moves: vec![Move { from: 6, to: 0, len: 2 }],
+            signs: Vec::new(),
+            bits: Vec::new(),
+        };
+        let top = layout.with(top, 2).unwrap();
         for n in [0, 1, -1, i32::MAX, i32::MIN, 0x80, 0x8000, -0x81] {
             let mut row = vec![0x55];
             row.extend(n.to_le_bytes());
@@ -465,6 +473,10 @@ mod tests {
             let mut again = [0xee; 17];
             both.give(2, &out, &mut again).unwrap();
             assert_eq!(again, wide);
+            // Two bytes of what it had got wider by.
+            let mut some = [0xee; 2];
+            top.give(1, &row, &mut some).unwrap();
+            assert_eq!(some, [if n < 0 { 0xff } else { 0 }; 2]);
         }
     }
 
@@ -488,6 +500,14 @@ mod tests {
         assert_eq!(out, [5, 1, 2, 3, 9]);
         layout.give(10, &[0xfd, 1, 2, 3], &mut out).unwrap();
         assert_eq!(out, [4, 1, 2, 3, 9]);
+        // Whatever the defaults have in the bit's place.
+        let mut set = simple();
+        set.base[0] |= set.bits[0].to.1;
+        let layout = Layout::default().with(set, 10).unwrap();
+        for (byte, wants) in [(2, 5), (0xfd, 4)] {
+            layout.give(10, &[byte, 1, 2, 3], &mut out).unwrap();
+            assert_eq!(out, [wants, 1, 2, 3, 9]);
+        }
     }
 
     #[test]
@@ -527,11 +547,31 @@ mod tests {
         (next.length, next.bits[0].from, next.moves[0].from) = (5, (3, 1), 0);
         assert!(next.sound());
         assert_eq!(layout.with(next.clone(), 11), None);
+        let only_bits = Recast { moves: Vec::new(), ..next.clone() };
+        assert!(only_bits.sound());
+        assert_eq!(layout.with(only_bits, 11), None);
         (next.bits, next.moves[0]) = (Vec::new(), Move { from: 0, to: 0, len: 1 });
         assert_eq!(layout.with(next.clone(), 11), None);
         (next.signs, next.moves) = (next.moves, Vec::new());
         assert!(next.sound());
         assert_eq!(layout.with(next, 11), None);
+        // Forms in no order, and one that does not lead to today's.
+        let past = |until, long| {
+            let recast = Recast { base: vec![4; long], ..simple() };
+            Past { until, recast }
+        };
+        for (all, sound) in [([1, 2], [5, 5]), ([2, 2], [5, 5]), ([2, 1], [5, 5]), ([1, 2], [5, 6])]
+            .map(|(until, long)| {
+                (
+                    [0, 1].map(|i| past(until[i], long[i])),
+                    until[0] <= until[1] && long[0] == long[1],
+                )
+            })
+        {
+            let mut bytes = Vec::new();
+            Layout(all.to_vec()).encode(&mut bytes);
+            assert_eq!(Layout::decode(&bytes).is_some(), sound, "{all:?}");
+        }
         let mut bytes = Vec::new();
         layout.encode(&mut bytes);
         assert_eq!(Layout::decode(&[]), Some(Layout::default()));

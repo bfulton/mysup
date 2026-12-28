@@ -304,6 +304,14 @@ impl Model {
             self.home.rows(&self.table).into_iter().map(|(id, (row, _))| (id, row)).collect();
         assert_eq!(rows, self.rows);
         assert_eq!(self.table.rows(), self.rows.len() as i64);
+        // There is room for the commits of all that are prepared, and once the
+        // others are on the device for no more.
+        if self.home.store.reach(true).is_ok() {
+            let room = |s: &Session| s.trans.promise.as_ref()?.record.map(|r| r.room);
+            let rooms = self.sessions.iter().filter_map(room).sum::<u64>();
+            let kept = self.home.store.reserve(|r| r.in_all());
+            assert_eq!(kept, rooms + self.home.store.prepared.rooms());
+        }
         for id in 0..IDS as u32 {
             if self.alone.values().any(|c| c.contains_key(&id)) {
                 let mut trans = self.home.trans();
@@ -465,4 +473,312 @@ fn commits_are_made_in_the_order_of_the_log() {
     println!("{groups} groups, {syncs} syncs, {} reopened", store.reopened());
     assert!(groups > 300 && syncs < groups, "a commit in the log waits for no sync");
     assert_eq!(home.rows(&table).len(), SESSIONS as usize);
+}
+
+/// A view from before a decision does not take what it did for something that it
+/// has seen, also where nothing else is in the decision's commit.
+#[test]
+fn what_is_decided_alone_is_new_to_a_view() {
+    let home = Home::new("decided-alone");
+    let table = home.small("t");
+    let row = Small { id: 1, k: 0, g: 0, pay: 1 };
+    let mut other = home.trans();
+    other.begin(Isolation::Repeatable, false, usize::MAX);
+    row.insert(&mut other, &table, LONG).unwrap();
+    other.commit().unwrap();
+    for commits in [true, false] {
+        let mut view = home.trans();
+        view.begin(Isolation::Repeatable, false, usize::MAX);
+        view.take_view().unwrap();
+        other.begin(Isolation::Repeatable, false, usize::MAX);
+        let key = row.key(&table);
+        let mut out = [0; IMAGE];
+        assert_eq!(other.get(1, &table, &key, &NOW, &mut out), Ok(true));
+        let was = Small::read(&out);
+        was.update(&Small { pay: was.pay + 1, ..was }, &mut other, &table, LONG).unwrap();
+        other.prepare(b"x", false).unwrap();
+        if commits {
+            other.commit().unwrap();
+        } else {
+            other.rollback();
+        }
+        assert_eq!(view.get(1, &table, &key, &Want::PLAIN, &mut out), Ok(true));
+        assert_eq!(Small::read(&out), was);
+        let wants = if commits { Err(Stop::Changed) } else { Ok(true) };
+        assert_eq!(view.get(1, &table, &key, &NOW, &mut out), wants);
+        view.rollback();
+    }
+}
+
+/// Without room for its commit nobody is promised one, and can go back.
+#[test]
+fn a_commit_that_has_no_room_is_not_promised() {
+    let home = Home::new("no-room");
+    let table = home.small("t");
+    home.store.reserve(|r| r.lose());
+    let insert = |trans: &mut Trans, ids: std::ops::Range<u32>| {
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        for id in ids {
+            Small { id, k: 0, g: 0, pay: 0 }.insert(trans, &table, LONG).unwrap();
+        }
+    };
+    let mut trans = home.trans();
+    insert(&mut trans, 0..40_000);
+    let refused = trans.prepare(b"large", true);
+    assert!(matches!(&refused, Err(Stop::Failed(why)) if why.contains("no room")), "{refused:?}");
+    trans.rollback();
+    let left = (home.store.prepared_now(), home.store.reserve(|r| r.in_all()));
+    assert_eq!(left, (0, 0));
+    insert(&mut trans, 0..10);
+    trans.prepare(b"small", true).unwrap();
+    assert!(home.store.reserve(|r| r.in_all()) > 0);
+    trans.commit().unwrap();
+    assert_eq!((home.rows(&table).len(), home.store.reserve(|r| r.in_all())), (10, 0));
+}
+
+/// A commit that others could see and that is lost for good: whoever was at work
+/// then may have read it, and neither commits nor prepares.
+#[test]
+fn nobody_goes_on_from_what_was_lost() {
+    let home = Home::new("lost-for-good");
+    let table = home.small("t");
+    let insert = |trans: &mut Trans, id: u32| {
+        trans.begin(Isolation::Committed, false, usize::MAX);
+        Small { id, k: 0, g: 0, pay: 0 }.insert(trans, &table, LONG).unwrap();
+    };
+    let [mut lost, mut commits, mut prepares, mut later] = std::array::from_fn(|_| home.trans());
+    insert(&mut commits, 1);
+    insert(&mut prepares, 2);
+    insert(&mut lost, 3);
+    home.store.fault_always(Some(|db| db.fail_next_wal_sync()));
+    assert!(lost.commit().is_err());
+    assert_eq!(home.store.lost(), 1);
+    // Nothing that others could see is lost with this one.
+    insert(&mut lost, 4);
+    home.store.fault_always(Some(|db| db.fail_next_wal_write(0)));
+    assert!(lost.commit().is_err());
+    assert_eq!(home.store.lost(), 1);
+    home.store.fault_always(None);
+    let was_lost = |got: Result<(), Stop>| {
+        assert!(matches!(&got, Err(Stop::Failed(why)) if why.contains("was lost")), "{got:?}");
+    };
+    was_lost(commits.commit());
+    was_lost(prepares.prepare(b"x", true));
+    prepares.rollback();
+    assert_eq!((home.store.prepared_now(), home.store.reserve(|r| r.in_all())), (0, 0));
+    insert(&mut later, 5);
+    later.prepare(b"y", true).unwrap();
+    later.commit().unwrap();
+    assert_eq!(home.rows(&table).into_keys().collect::<Vec<_>>(), [5]);
+}
+
+/// The AUTO_INCREMENT values of rows that are prepared are given, also for a server
+/// that starts before they are decided.
+#[test]
+fn values_of_prepared_rows_are_not_given_again() {
+    let mut home = Home::new("prepared-values");
+    let mut table = home.small("t");
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    let first = table.reserve(1, 1, 50, u64::MAX);
+    Small { id: first as u32, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+    trans.prepare(b"x", true).unwrap();
+    home.store.crash();
+    drop(trans);
+    home.again(true);
+    table = home.store.table("t").unwrap();
+    assert_eq!((table.next(), table.rows()), (first + 50, 0));
+    home.store.decide_alone(b"x", true).unwrap().unwrap();
+    assert_eq!((table.next(), table.rows()), (first + 50, 1));
+}
+
+/// A decision is not answered with a failure that passes, however often it is tried.
+/// Others are, who can be told that nothing came of theirs.
+#[test]
+fn a_decision_is_tried_until_it_is_made() {
+    let home = Home::new("tried-on");
+    let table = home.small("t");
+    let insert = |id: u32| {
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        Small { id, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+        trans
+    };
+    let [mut commits, mut goes_back, mut plain, mut late] = [1, 2, 3, 4].map(insert);
+    commits.prepare(b"x", true).unwrap();
+    goes_back.prepare(b"y", true).unwrap();
+    home.store.fault_always(Some(|db| db.fail_next_wal_write(0)));
+    assert!(plain.commit().is_err());
+    let kept = home.store.reserve(|r| r.in_all());
+    assert!(late.prepare(b"z", true).is_err());
+    assert_eq!((home.store.prepared_now(), home.store.reserve(|r| r.in_all())), (2, kept));
+    late.rollback();
+    let decided = &AtomicU64::new(0);
+    thread::scope(|s| {
+        s.spawn(move || {
+            commits.commit().unwrap();
+            goes_back.rollback();
+            decided.store(1, Ordering::SeqCst);
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(decided.load(Ordering::SeqCst), 0);
+        home.store.fault_always(None);
+    });
+    assert_eq!(home.rows(&table).into_keys().collect::<Vec<_>>(), [1]);
+    assert_eq!((home.store.prepared_now(), home.store.reserve(|r| r.in_all())), (0, 0));
+}
+
+/// A commit that was answered and lost with a failing sync is made again as one of
+/// its own: with a number that no other has, before a crash and after it, and with
+/// what it did to the table's count.
+#[test]
+fn a_commit_made_again_is_like_any_other() {
+    for crash in [false, true] {
+        let mut home = Home::new("again-like-any");
+        let mut table = home.small("t");
+        let row = Small { id: 1, k: 0, g: 0, pay: 0 };
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        row.insert(&mut trans, &table, LONG).unwrap();
+        trans.commit().unwrap();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        Small { id: 2, ..row }.insert(&mut trans, &table, LONG).unwrap();
+        trans.prepare(b"x", false).unwrap();
+        trans.commit_in_order();
+        trans.commit_and(false).unwrap();
+        let answered = home.store.committed();
+        home.store.fault(|db| db.fail_next_wal_sync());
+        home.store.reach(true).unwrap();
+        assert_eq!((home.store.reopened(), home.store.lost()), (1, 0));
+        if crash {
+            drop(trans);
+            home.again(true);
+            table = home.store.table("t").unwrap();
+        }
+        assert_eq!((home.store.committed(), table.rows()), (answered + 1, 2));
+        assert_eq!(home.rows(&table)[&2].1, answered + 1);
+        let [mut view, mut other] = [(); 2].map(|_| home.trans());
+        view.begin(Isolation::Repeatable, false, usize::MAX);
+        view.take_view().unwrap();
+        other.begin(Isolation::Repeatable, false, usize::MAX);
+        let (key, mut out) = (key(&table, 2), [0; IMAGE]);
+        assert_eq!(other.get(1, &table, &key, &NOW, &mut out), Ok(true));
+        let was = Small::read(&out);
+        was.update(&Small { pay: 7, ..was }, &mut other, &table, LONG).unwrap();
+        other.commit().unwrap();
+        assert_eq!(view.get(1, &table, &key, &NOW, &mut out), Err(Stop::Changed));
+    }
+}
+
+/// A large transaction is written down in parts, and all of them are read again and
+/// deleted.
+#[test]
+fn a_large_transaction_is_prepared_in_parts() {
+    const ROWS: u32 = 60_000;
+    let mut home = Home::new("in-parts");
+    home.small("t");
+    for commit in [false, true] {
+        let mut trans = home.trans();
+        let table = home.store.table("t").unwrap();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        for id in 0..ROWS {
+            Small { id, k: id as u16, g: 0, pay: id }.insert(&mut trans, &table, LONG).unwrap();
+        }
+        trans.prepare(b"large", true).unwrap();
+        home.store.crash();
+        drop(trans);
+        home.again(true);
+        let long = |home: &Home| -> Vec<usize> {
+            let all = home.dump().into_iter().filter(|(k, _)| k.starts_with(dict::PREPARED));
+            all.map(|(_, values)| values[0].len()).collect()
+        };
+        let parts = long(&home);
+        assert!(parts.len() > 2, "{parts:?}");
+        assert!(parts.iter().all(|long| *long < (1 << 20) + 100), "{parts:?}");
+        home.store.decide_alone(b"large", commit).unwrap().unwrap();
+        assert_eq!(long(&home), []);
+    }
+    let rows = home.rows(&home.store.table("t").unwrap());
+    assert!(rows.len() == ROWS as usize && rows.values().all(|(row, _)| row.pay == row.id));
+}
+
+/// A sync that fails may have written what it was for. So where the store is opened
+/// again a word that was answered before it can find the record of a later transaction
+/// in its slot, and is not for that one.
+#[test]
+fn a_word_is_for_the_transaction_it_was_given_to() {
+    let home = Home::new("whose-word");
+    let table = home.small("t");
+    let prepared = |id: u32| {
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        Small { id, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+        trans.prepare(&id.to_be_bytes(), false).unwrap();
+        let record = trans.promise.as_ref().unwrap().record.unwrap();
+        (trans, record)
+    };
+    let (mut first, early) = prepared(1);
+    let (mut last, _) = prepared(2);
+    first.commit().unwrap();
+    let (mut later, record) = prepared(3);
+    assert_eq!((early.slot, early.parts), (record.slot, record.parts));
+    // As if nobody knew that the first one's commit is on the device.
+    home.store.owe(early);
+    last.commit_in_order();
+    last.commit_and(false).unwrap();
+    home.store.fault(|db| db.fail_next_wal_sync());
+    home.store.reach(true).unwrap();
+    assert_eq!(home.store.reopened(), 1);
+    assert_eq!(home.rows(&table).into_keys().collect::<Vec<_>>(), [1, 2]);
+    later.commit().unwrap();
+    home.store.reach(true).unwrap();
+    assert_eq!(home.rows(&table).into_keys().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!((home.store.prepared_now(), home.store.reserve(|r| r.in_all())), (0, 0));
+}
+
+/// A decision is on the device when it is answered if the client has no other log of
+/// it, or if whoever asks says so, and nothing is left of the transaction then.
+#[test]
+fn a_decision_is_synced_where_it_has_to_be() {
+    let home = Home::new("synced-where");
+    let table = home.small("t");
+    let ways =
+        [(true, false, false), (false, true, true), (false, false, true), (false, true, false)];
+    for (id, (own, in_order, sync)) in (1..).zip(ways) {
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        Small { id, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+        trans.prepare(b"x", own).unwrap();
+        let number = table.primary().id;
+        assert_eq!((home.store.prepared.len(), home.store.prepared.have_changed(number)), {
+            (usize::from(own), own)
+        });
+        if in_order {
+            trans.commit_in_order();
+        }
+        trans.commit_and(sync).unwrap();
+        // Its room is kept until then.
+        let synced = home.store.reserve(|r| r.in_all()) == 0;
+        assert_eq!(synced, own || sync, "own {own}, in order {in_order}, sync {sync}");
+        assert_eq!((home.store.prepared.len(), home.store.prepared_now()), (0, 0));
+        assert!(!home.store.prepared.have_changed(number));
+    }
+}
+
+/// The runs that a prepared transaction has made long are folded with its commit.
+#[test]
+fn a_decision_folds_what_has_grown() {
+    let home = Home::new("decided-folds");
+    let table = home.small("t");
+    let mut trans = home.trans();
+    trans.dice = 1;
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    for id in 0..5_000 {
+        Small { id, k: 0, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+    }
+    trans.prepare(b"x", false).unwrap();
+    let folds = || home.store.folds.load(Ordering::Relaxed);
+    assert_eq!(folds(), 0);
+    trans.commit().unwrap();
+    assert_eq!((folds(), home.rows(&table).len()), (2, 5_000));
 }
