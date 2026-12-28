@@ -169,8 +169,13 @@ def crash_one(inst, log):
                     # without a look at the file that says what it had decided
                     # (12.3.4). InnoDB leaves its last commits to that file and
                     # loses them, and MySup does not.
-                    there = there and point != "crash_commit_after_log"
-                    if there and not has.pop("i"):
+                    if point == "crash_commit_after_log":
+                        # Decided, and neither engine has synced it. Either may
+                        # have it on the device all the same, if somebody else's
+                        # commit took it along, and then it is there by half.
+                        lost += not all(has.values())
+                        has = {"m": True}
+                    elif there and not has.pop("i"):
                         lost += 1
                 if len(set(has.values())) != 1 or (
                         there is not None and there not in has.values()):
@@ -203,7 +208,8 @@ def crash(server, plugin):
     bad = False
     for name, (n, lost, wrong) in results.items():
         print(f"log {name}: crashed {n} times, {len(wrong)} wrong"
-              + f"; {lost} times InnoDB lost what was committed" * (lost > 0))
+              + f"; {lost} times the server's start lost what it had decided"
+              * (lost > 0))
         for w in wrong:
             print("   WRONG", w)
         bad = bad or wrong
@@ -563,16 +569,21 @@ def replica(server, plugin, seconds=40, seed=None, engine="MYSUP"):
                         s_of(inst).sql(f"SELECT MASTER_GTID_WAIT('{at}', 60)")
                 clients = load(clients, defining)
         # The load ends with the sessions, and the replicas are to come after.
+        # The server forgets a KILL that comes between two statements of a session,
+        # whatever the tables (12.3.4): it is said until they are gone.
         s = Say(primary.sock, "d")
-        ids = [r[0] for r in s.sql(
-            "SELECT id FROM information_schema.processlist WHERE db = 'd' AND "
-            "id <> CONNECTION_ID()")]
-        for i in ids:
-            s.ask(f"KILL {i}")
+
+        def gone():
+            ids = [r[0] for r in s.sql(
+                "SELECT id FROM information_schema.processlist WHERE db = 'd' "
+                "AND id <> CONNECTION_ID()")]
+            for i in ids:
+                s.ask(f"KILL {i}")
+            return not ids
+        if not until(gone, 60, 0.1):
+            return ["sessions of the primary's that no KILL ends"]
         for c in clients:
             c.join(30)
-        until(lambda: s.sql("SELECT COUNT(*) FROM information_schema.processlist "
-                            "WHERE db = 'd'") == [["1"]])
         at = s.sql("SELECT @@gtid_binlog_pos")[0][0]
         wrong = []
         tables = [r[0] for r in s.sql("SHOW TABLES")]
@@ -598,6 +609,11 @@ def replica(server, plugin, seconds=40, seed=None, engine="MYSUP"):
                             "'slave_retried_transactions'")[0][1]
             print(f"{name}: at {at}, {retried} transactions retried since its "
                   f"start, {sum(int(want[t][0]) for t in tables)} rows alike")
+        # A replica that is told to shut down while it applies can wait for ever:
+        # the thread that ends the circles of its workers is the first to go,
+        # whatever the tables (12.3.4).
+        for inst in others:
+            s_of(inst).sql("STOP SLAVE")
         for inst in insts.values():
             inst.stop()
         return wrong
