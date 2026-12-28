@@ -41,6 +41,7 @@ WORK = "/var/tmp/mysup-bench/engine-full"
 DISK = WORK + "/disk"
 SIZE = 160 << 20
 ROWS = 40       # that a statement inserts, or changes
+LARGE = ("large0", "large1")    # transactions
 
 
 def run(*command):
@@ -135,7 +136,21 @@ class Preparer(threading.Thread):
         self.sock, self.who = sock, who
         self.told, self.refused, self.wrong = {}, [], None
         self.committed = self.undone = self.taken = 0
-        self.left, self.stop = None, False
+        self.left, self.stop, self.longest = None, False, 0.0
+
+    def decide(self, s, sql):
+        """Until its own session has left it the server knows of no such
+        transaction, whatever engine it is in."""
+        began = time.monotonic()
+        until = began + 20
+        while True:
+            error = s.ask(sql).error
+            if not error:
+                self.longest = max(self.longest, time.monotonic() - began)
+                return
+            if "XAER_NOTA" not in str(error) or time.monotonic() > until:
+                raise RuntimeError(f"{sql}: {error}")
+            time.sleep(0.001)
 
     def step(self, n):
         block, name = self.who * 1000 + n % 40, f"'x{self.who}-{n}'"
@@ -165,10 +180,10 @@ class Preparer(threading.Thread):
             s = Session(self.sock, "d", timeout=120)
             self.taken += 1
         if n % 4 == 3:
-            s.sql(f"XA ROLLBACK {name}")
+            self.decide(s, f"XA ROLLBACK {name}")
             self.undone += 1
         else:
-            s.sql(f"XA COMMIT {name}")
+            self.decide(s, f"XA COMMIT {name}")
             self.told[block] = self.told.get(block, 0) + 1
             self.committed += 1
         self.left = None
@@ -183,6 +198,33 @@ class Preparer(threading.Thread):
                 n += 1
         except Exception as e:  # noqa: BLE001: told to the main thread
             self.wrong = f"preparer {self.who}: {e!r}"
+
+
+def prepare_large(sock, name):
+    """Some megabytes, by a session that leaves them to another."""
+    s = Session(sock, "d", timeout=60)
+    s.sql(f"XA START '{name}'")
+    s.sql(f"INSERT INTO large SELECT {LARGE.index(name)}, seq, "
+          "REPEAT(SHA2(RAND(), 512), 3) FROM seq_1_to_6000")
+    s.sql(f"XA END '{name}'")
+    s.sql(f"XA PREPARE '{name}'")
+    s.close()
+
+
+def decide_large(sock, name):
+    s = Session(sock, "d", timeout=20)
+    until = time.monotonic() + 20
+    while True:
+        try:
+            error = s.ask(f"XA COMMIT '{name}'").error
+        except OSError as e:
+            error = e
+        if not error:
+            break
+        if "XAER_NOTA" not in str(error) or time.monotonic() > until:
+            sys.exit(f"the disk is full, and {name} is not committed: {error!r}")
+        time.sleep(0.01)
+    s.close()
 
 
 def look(s, writers, when):
@@ -236,6 +278,8 @@ def main():
         s.sql("INSERT INTO kept SELECT seq, seq FROM seq_1_to_1000")
         s.sql("CREATE TABLE t (block INT, n INT, k INT NOT NULL, p VARCHAR(400), "
               "PRIMARY KEY (block, n), KEY (k)) ENGINE=MYSUP")
+        s.sql("CREATE TABLE large (v INT, n INT, p VARCHAR(400), PRIMARY KEY (v, n)) "
+              "ENGINE=MYSUP")
         for a in ("a0", "a1"):
             s.sql(f"CREATE TABLE {a} (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=MYSUP")
             s.sql(f"INSERT INTO {a} SELECT seq, seq FROM seq_1_to_500")
@@ -280,8 +324,14 @@ def main():
                 sys.exit(w.wrong or "a writer waits for ever")
         if ended > read / 4:
             sys.exit(f"{ended} of {read} reads were ended by a store opened again")
+        # Nobody else writes, so nothing but what was kept for them makes room for
+        # these: one is decided here, the other by the next server.
+        for name in LARGE:
+            prepare_large(inst.sock, name)
+        fill()
+        decide_large(inst.sock, LARGE[0])
         left = [p.left for p in preparers]
-        names = sorted(name.strip("'") for _, name in left)
+        names = sorted([name.strip("'") for _, name in left] + [LARGE[1]])
         if sorted(r[3] for r in s.sql("XA RECOVER")) != names:
             sys.exit(f"prepared are {s.sql('XA RECOVER')}, and not {names}")
         look(s, writers + preparers, "in the server that saw it")
@@ -292,6 +342,7 @@ def main():
         look(s, writers + preparers, "after a kill, on a full disk")
         if sorted(r[3] for r in s.sql("XA RECOVER")) != names:
             sys.exit(f"after a kill prepared are {s.sql('XA RECOVER')}, and not {names}")
+        decide_large(inst.sock, LARGE[1])
         for p in preparers[:2]:
             block, name = p.left
             s.sql(f"XA COMMIT {name}")
@@ -303,9 +354,11 @@ def main():
         inst.start()
         s = Session(inst.sock, "d", timeout=120)
         look(s, writers + preparers, "after another kill")
+        if s.sql("SELECT COUNT(*), COUNT(DISTINCT v) FROM large") != [["12000", "2"]]:
+            sys.exit("a large transaction that was committed is not there")
         if s.sql("XA RECOVER"):
             sys.exit(f"decided, and prepared again: {s.sql('XA RECOVER')}")
-        if s.sql("SHOW TABLES") != [["a0"], ["a1"], ["kept"], ["t"]]:
+        if s.sql("SHOW TABLES") != [["a0"], ["a1"], ["kept"], ["large"], ["t"]]:
             sys.exit(f"there are {s.sql('SHOW TABLES')}")
         with open(inst.errlog, errors="replace") as f:
             left = [line for line in f if "there is a table" in line]
@@ -320,7 +373,8 @@ def main():
         print(f"{sum(p.committed for p in preparers)} prepared transactions committed, "
               f"{sum(p.undone for p in preparers)} rolled back, "
               f"{sum(p.taken for p in preparers)} of them by another session, "
-              f"{sum(len(p.refused) for p in preparers)} not prepared")
+              f"{sum(len(p.refused) for p in preparers)} not prepared; the longest "
+              f"decision took {max(p.longest for p in preparers):.2f} s")
         reasons |= {r for c in changers + preparers for r in c.refused}
         for r in sorted(reasons)[:8]:
             print("  ", r)
