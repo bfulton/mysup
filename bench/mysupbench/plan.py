@@ -18,7 +18,8 @@ ENGINE_BUILD = os.path.normpath(os.path.join(
     "build"))
 ENGINE_BUILDS = {"{mysup}": ENGINE_BUILD,
                  "{mysup-main}": ENGINE_BUILD + "-main",
-                 "{mysup-review}": ENGINE_BUILD + "-review"}
+                 "{mysup-review}": ENGINE_BUILD + "-review",
+                 "{mysup-m3}": ENGINE_BUILD + "-m3"}
 
 # -- conditions ----------------------------------------------------------
 #
@@ -109,16 +110,28 @@ def mysup_settings(build):
     ]
 
 
+INNODB = [
+    ("innodb_buffer_pool_size", "{cache}"),
+    ("innodb_flush_method", "O_DIRECT"),
+    ("innodb_log_file_size", 1 * GIB),
+    ("innodb_flush_log_at_trx_commit", 1),
+]
+
+# The server's binary log, on the device before a commit is answered: a
+# primary that loses nothing. Row events, since MySup writes no others.
+BINLOG = [("log-bin", "binlog"), ("sync_binlog", 1),
+          ("binlog_format", "ROW"), ("server_id", 1)]
+
+# The log kept in InnoDB's own files, which 12.3 brought: InnoDB's changes
+# and their events are on the device with one sync.
+BINLOG_IN_INNODB = [("log-bin", None), ("binlog_storage_engine", "innodb"),
+                    ("binlog_format", "ROW"), ("server_id", 1)]
+
 ARMS = {
     "innodb": {
         "engine": "innodb",
         "title": "InnoDB",
-        "settings": [
-            ("innodb_buffer_pool_size", "{cache}"),
-            ("innodb_flush_method", "O_DIRECT"),
-            ("innodb_log_file_size", 1 * GIB),
-            ("innodb_flush_log_at_trx_commit", 1),
-        ],
+        "settings": INNODB,
     },
     # InnoDB with the optimizer's index dives off for IN lists of five
     # values or more: it then estimates rows from stored statistics. M0
@@ -259,6 +272,36 @@ ARMS = {
         "settings": mysup_settings("{mysup-review}"),
         "rested_table_of": "mysup",
     },
+    # MySup as it was at the end of M3 (3753503), from a build of its own: what
+    # M4 cost or gave where there is no log. The two do not read each
+    # other's tables.
+    "mysup-m3": {
+        "engine": "mysup",
+        "title": "MySup after M3",
+        "settings": mysup_settings("{mysup-m3}"),
+        "rest_under_limit": True,
+    },
+    # With the binary log on, each over the table of the arm without.
+    "innodb-binlog": {
+        "engine": "innodb",
+        "title": "InnoDB, binary log",
+        "settings": INNODB + BINLOG,
+        "table_of": "innodb",
+    },
+    "innodb-binlog-inside": {
+        "engine": "innodb",
+        "title": "InnoDB, binary log inside InnoDB",
+        "settings": INNODB + BINLOG_IN_INNODB,
+        "table_of": "innodb",
+        "against": "innodb-binlog",
+    },
+    "mysup-binlog": {
+        "engine": "mysup",
+        "title": "MySup, binary log",
+        "settings": mysup_settings("{mysup}") + BINLOG,
+        "table_of": "mysup",
+        "against": "innodb-binlog",
+    },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {
         "engine": "blackhole",
@@ -278,7 +321,14 @@ BASELINE_ARMS = ("innodb",)
 CANDIDATE_ARMS = ("mysup", "mysup-off", "mysup-always", "mysup-prefetch",
                   "mysup-always-prefetch", "mysup-scanahead",
                   "mysup-always-scanahead", "mysup-main", "mysup-review",
-                  "innodb-nodive")
+                  "mysup-m3", "innodb-nodive", "innodb-binlog",
+                  "innodb-binlog-inside", "mysup-binlog")
+
+
+def rival_of(arm):
+    """Which arm a candidate's ratios are to: InnoDB's, or where a binary
+    log is on, InnoDB's with one."""
+    return ARMS[arm].get("against", BASELINE_ARMS[0])
 
 
 # Where MySQL names a thing differently, or ships it differently. MariaDB

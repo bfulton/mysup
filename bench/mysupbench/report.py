@@ -582,7 +582,6 @@ def throughput_table(cells, cond):
     """The goal's table: every test, the rival's throughput, and beside it
     each candidate measured with it and that candidate's ratio to the
     rival's."""
-    rival = plan.BASELINE_ARMS[0]
     others = [a for a in plan.CANDIDATE_ARMS
               if any(c == cond and x == a for (c, x, _w, _t) in cells)]
     keys = sorted({(w, t) for (c, a, w, t) in cells if c == cond
@@ -591,7 +590,6 @@ def throughput_table(cells, cond):
     rows = []
     for w, t in keys:
         row = [w, t]
-        base = cells.get((cond, rival, w, t))
         for a in list(plan.BASELINE_ARMS) + others:
             c = cells.get((cond, a, w, t))
             if c and c.n:
@@ -599,6 +597,7 @@ def throughput_table(cells, cond):
             else:
                 row.append("server died" if c and c.failed else "")
             if a in others:
+                base = cells.get((cond, plan.rival_of(a), w, t))
                 row.append(f"{c.rate / base.rate - 1:+.0%}"
                            if c and c.n and base and base.n else "")
         rows.append(row)
@@ -606,21 +605,21 @@ def throughput_table(cells, cond):
     for a in list(plan.BASELINE_ARMS) + others:
         head.append(plan.ARMS[a]["title"] + " tps")
         if a in others:
-            head.append(f"against {plan.ARMS[rival]['title']}")
+            head.append(f"against {plan.ARMS[plan.rival_of(a)]['title']}")
     return table(head, rows)
 
 
 def passes_table(cells, cond):
-    """Each candidate's ratio to the rival, pass by pass: a pass measures
+    """Each candidate's ratio to its rival, pass by pass: a pass measures
     every arm once, one after another, so a ratio within a pass is of
     measurements minutes apart."""
-    rival = plan.BASELINE_ARMS[0]
     rows, most = [], 0
     for (c, a, w, t), cell in sorted(
             cells.items(), key=lambda kv: (
                 list(plan.WORKLOADS).index(kv[0][2]), kv[0][3],
                 list(plan.ARMS).index(kv[0][1]))):
-        base = cells.get((cond, rival, w, t))
+        base = cells.get((cond, plan.rival_of(a), w, t)
+                         if a in plan.CANDIDATE_ARMS else None)
         if c != cond or a not in plan.CANDIDATE_ARMS or not cell.n \
                 or not base or not base.n:
             continue
@@ -1033,8 +1032,12 @@ def main_report(args):
         out.append(throughput_table(cells, cond) + "\n")
         t = passes_table(cells, cond)
         if t:
-            out.append(f"### Against {plan.ARMS[plan.BASELINE_ARMS[0]]['title']}"
-                       ", pass by pass\n")
+            rivals = list(dict.fromkeys(
+                plan.rival_of(a) for a in plan.CANDIDATE_ARMS
+                if any(k[0] == cond and k[1] == a for k in cells)))
+            out.append("### Against "
+                       + " and ".join(plan.ARMS[r]["title"] for r in rivals)
+                       + ", pass by pass\n")
             out.append("Throughput against the rival's in the same pass. "
                        "A pass measures each arm once, one after the "
                        "other.\n")

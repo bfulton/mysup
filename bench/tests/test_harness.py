@@ -353,6 +353,41 @@ class OneTableManySettings(unittest.TestCase):
         for arm in ("innodb", "innodb-nodive", "mysup"):
             self.assertEqual(Run._table_arm(self.Stub(2**30), arm), arm)
 
+    def test_with_the_binary_log_on_an_arm_opens_the_table_of_the_one_without(self):
+        from mysupbench.run import Run
+        for arm, owner in (("innodb-binlog", "innodb"),
+                           ("innodb-binlog-inside", "innodb"),
+                           ("mysup-binlog", "mysup")):
+            for limit in (None, 2**30):
+                self.assertEqual(Run._table_arm(self.Stub(limit), arm), owner)
+            # Its settings are the other's, and the log's.
+            its = plan.ARMS[arm]["settings"]
+            of = plan.ARMS[owner]["settings"]
+            self.assertEqual(its[:len(of)], of)
+            self.assertIn("log-bin", dict(its[len(of):]))
+
+    def test_what_has_a_log_is_held_against_what_has_one(self):
+        self.assertEqual(plan.rival_of("mysup-binlog"), "innodb-binlog")
+        self.assertEqual(plan.rival_of("innodb-binlog-inside"), "innodb-binlog")
+        for arm in ("mysup", "mysup-m3", "innodb-binlog"):
+            self.assertEqual(plan.rival_of(arm), "innodb")
+
+    def test_a_table_belongs_to_the_build_that_loaded_it(self):
+        import tempfile
+        from unittest import mock
+        from mysupbench.run import _plugin_of
+        with tempfile.TemporaryDirectory() as d:
+            builds = {}
+            for name in ("{mysup}", "{mysup-m3}"):
+                builds[name] = os.path.join(d, name)
+                os.mkdir(builds[name])
+                with open(os.path.join(builds[name], "ha_mysup.so"), "w") as f:
+                    f.write(name)
+            with mock.patch.object(plan, "ENGINE_BUILDS", builds):
+                self.assertNotEqual(_plugin_of("mysup"), _plugin_of("mysup-m3"))
+                self.assertEqual(_plugin_of("mysup"), _plugin_of("mysup-binlog"))
+        self.assertIsNone(_plugin_of("innodb-binlog"))
+
     def test_a_table_is_borrowed_from_an_arm_that_rests_it(self):
         for arm, a in plan.ARMS.items():
             owner = a.get("rested_table_of")

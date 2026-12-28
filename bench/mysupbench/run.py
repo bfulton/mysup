@@ -147,11 +147,12 @@ class Run:
         self.save()
 
     def _table_arm(self, arm):
-        """The arm whose loaded table this arm reads: its own, or under a
-        limit the one it names as loaded and rested for it."""
+        """The arm whose loaded table this arm reads: its own or the one
+        it names, or under a limit the one it names as loaded and rested
+        for it."""
         if self.cond["limit"]:
-            return plan.ARMS[arm].get("rested_table_of", arm)
-        return arm
+            arm = plan.ARMS[arm].get("rested_table_of", arm)
+        return plan.ARMS[arm].get("table_of", arm)
 
     def instance(self, arm, copy=0):
         """The arm's server, over its table, or over a `copy` of it by
@@ -365,7 +366,7 @@ class Run:
         cell: what is compared was measured a minute or two apart, one
         server up at a time, and the first to go moves on by one."""
         self.pass_no = pass_no
-        ready = {arm: self.prepare(arm) for arm in arms}
+        ready = {arm: self.prepare(arm)[1] for arm in arms}
         self.floors(f"pass {pass_no} before the writes")
         for seq, (workload, threads) in enumerate(cells):
             for place in range(len(arms)):
@@ -373,7 +374,9 @@ class Run:
                 if plan.ARMS[arm]["engine"] == "blackhole" and \
                         workload not in plan.BLACKHOLE_WORKLOADS:
                     continue
-                inst, load = ready[arm]
+                # Arms over one table have one directory and write their
+                # settings to it, the last to be made ready last.
+                inst, load = self.instance(arm), ready[arm]
                 self._start(inst, arm, restore=True)
                 try:
                     if arm not in self.doc["arms"]:
@@ -698,7 +701,8 @@ def _variables(inst):
     names = {"version", "version_comment", "character_set_server",
              "collation_server", "query_cache_type", "query_cache_size",
              "performance_schema", "thread_handling", "log_bin",
-             "sync_binlog", "tx_isolation", "transaction_isolation",
+             "sync_binlog", "binlog_format", "binlog_storage_engine",
+             "tx_isolation", "transaction_isolation",
              "max_connections",
              "table_open_cache", "optimizer_switch", "join_cache_level"}
     return {r[0]: (r[1] if len(r) > 1 else "")
@@ -782,7 +786,8 @@ def _plugin_of(arm):
     table loaded by another build is loaded again."""
     if plan.ARMS[arm]["engine"] != "mysup":
         return None
-    path = os.path.join(plan.ENGINE_BUILD, "ha_mysup.so")
+    build = dict(plan.ARMS[arm]["settings"])["plugin_dir"]
+    path = os.path.join(plan.ENGINE_BUILDS[build], "ha_mysup.so")
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()[:16]
 
