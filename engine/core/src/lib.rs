@@ -889,6 +889,8 @@ pub struct RecastOf {
     row: *const u8,
     moves: *const MoveOf,
     n_moves: usize,
+    signs: *const MoveOf,
+    n_signs: usize,
     bits: *const BitOf,
     n_bits: usize,
 }
@@ -917,12 +919,16 @@ impl RecastOf {
     /// # Safety
     /// Everything it points to must be valid, and `row` for `row_len` bytes.
     unsafe fn read(&self, row_len: usize) -> Recast {
-        let moves = unsafe { items(self.moves, self.n_moves) }.iter();
+        let moves = |at, n| {
+            let all = unsafe { items::<MoveOf>(at, n) }.iter();
+            all.map(|m| Move { from: m.from, to: m.to, len: m.length }).collect()
+        };
         let bits = unsafe { items(self.bits, self.n_bits) }.iter();
         Recast {
             length: self.length as u32,
             base: unsafe { bytes(self.row, row_len) }.to_vec(),
-            moves: moves.map(|m| Move { from: m.from, to: m.to, len: m.length }).collect(),
+            moves: moves(self.moves, self.n_moves),
+            signs: moves(self.signs, self.n_signs),
             bits: bits
                 .map(|b| Bit { from: (b.from, b.from_mask), to: (b.to, b.to_mask) })
                 .collect(),

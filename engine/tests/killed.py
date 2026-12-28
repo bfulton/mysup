@@ -211,7 +211,8 @@ class Definer(Client):
         elif way == 2:
             what = self.dice.choice(("ADD KEY IF NOT EXISTS kk (k, id)",
                                      "DROP KEY IF EXISTS kk", "FORCE"))
-            self.ask(s, f"ALTER TABLE {name} {what}, ALGORITHM=COPY",
+            how = self.dice.choice(("COPY", "DEFAULT"))
+            self.ask(s, f"ALTER TABLE {name} {what}, ALGORITHM={how}",
                      self.told)
         else:
             to = f"t{self.dice.randrange(4)}"

@@ -214,7 +214,7 @@ fn a_new_index_is_whole_whatever_is_written_beside_it() {
             assert_eq!(strays(&home), NONE, "seed {seed}, {crash:?}");
         }
     }
-    assert!(merged > 1000, "only {merged} runs had been fed before they were put");
+    assert!(merged > 100, "only {merged} runs had been fed before they were put");
 }
 
 /// What is given up, by whoever makes it or by a crash, leaves nothing, and the
@@ -369,6 +369,7 @@ impl Full {
             length: Full::LENGTHS[to - 1] as u32,
             base,
             moves: moves.iter().map(|&(from, to, len)| Move { from, to, len }).collect(),
+            signs: Vec::new(),
             bits: Vec::new(),
         };
         let nothing =

@@ -642,7 +642,7 @@ struct Altering final : public inplace_alter_handler_ctx
      before brings along. Of no meaning where rows stay what they are. */
   bool recasts= false;
   std::vector<uchar> row;
-  std::vector<mysup_move> moves;
+  std::vector<mysup_move> moves, signs;
   std::vector<mysup_bit> bits;
   /* The new indexes, and all by the core's numbers. */
   std::vector<mysup_part> parts;
@@ -676,13 +676,40 @@ uint null_byte(const Field *field, const TABLE *of)
   return (uint) (field->null_ptr - of->record[0]);
 }
 
-bool grows(const Field *old, const Field *field)
+bool is_integer(enum_field_types type)
 {
-  return old->real_type() == MYSQL_TYPE_VARCHAR &&
-         field->real_type() == MYSQL_TYPE_VARCHAR &&
-         static_cast<const Field_varstring *>(old)->length_bytes ==
-             static_cast<const Field_varstring *>(field)->length_bytes &&
-         old->pack_length() < field->pack_length();
+  switch (type) {
+  case MYSQL_TYPE_TINY:
+  case MYSQL_TYPE_SHORT:
+  case MYSQL_TYPE_INT24:
+  case MYSQL_TYPE_LONG:
+  case MYSQL_TYPE_LONGLONG:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* What becomes of a column's bytes, which are at `from` in a row and are to be at
+   `at`. The server and ha_mysup::can_convert_nocopy have seen to it that both hold
+   the same, or that the new one is wider and holds it as well. */
+void bring_along(const Field *old, const Field *field, uint from, uint at,
+                 Altering *to)
+{
+  const uint had= old->pack_length(), has= field->pack_length();
+  if (old->real_type() == MYSQL_TYPE_VARCHAR)
+  {
+    /* How long the value is, in one byte or in two, and the value. */
+    const uint was= static_cast<const Field_varstring *>(old)->length_bytes;
+    const uint is= static_cast<const Field_varstring *>(field)->length_bytes;
+    to->moves.push_back({from, at, was});
+    to->moves.push_back({from + was, at + is, had - was});
+    return;
+  }
+  to->moves.push_back({from, at, had});
+  if (had < has && is_integer(old->real_type()) &&
+      !(old->flags & UNSIGNED_FLAG))
+    to->signs.push_back({from + had - 1, at + had, has - had});
 }
 
 /* Whether a column added has the same value in every row, and which: it is in the
@@ -738,12 +765,7 @@ const char *plan(THD *thd, const TABLE *table, TABLE *altered,
     return ROWS_ANEW;
 
   /* The columns, and which of the old ones each of them is. */
-  struct Slot
-  {
-    uint at, length;
-  };
   std::vector<const Field *> was;
-  std::vector<Slot> brought;
   bool renamed= false, same= table->s->reclength == altered->s->reclength &&
                              table->s->null_bytes == altered->s->null_bytes;
   uint kept= 0;
@@ -771,14 +793,9 @@ const char *plan(THD *thd, const TABLE *table, TABLE *altered,
     }
     kept++;
     renamed|= cmp(&old->field_name, &field->field_name) != 0;
-    if (old->real_type() != field->real_type() ||
-        ((old->flags ^ field->flags) & UNSIGNED_FLAG) ||
-        (old->pack_length() != field->pack_length() && !grows(old, field)))
-      return ROWS_ANEW;
     const uint from= old->offset(table->record[0]);
     const uint at= field->offset(altered->record[0]);
-    to->moves.push_back({from, at, old->pack_length()});
-    brought.push_back({at, field->pack_length()});
+    bring_along(old, field, from, at, to);
     same&= from == at && old->pack_length() == field->pack_length() &&
            old->maybe_null() == field->maybe_null();
     if (!old->maybe_null())
@@ -800,21 +817,34 @@ const char *plan(THD *thd, const TABLE *table, TABLE *altered,
       return ROWS_ANEW;
     to->row.assign(altered->record[0],
                    altered->record[0] + altered->s->reclength);
-    for (const Slot &slot : brought)
-      std::fill_n(to->row.begin() + slot.at, slot.length, 0);
     for (Field **f= altered->field; *f; f++)
-      if (was[(*f)->field_index] && (*f)->maybe_null())
-        to->row[null_byte(*f, altered)]&= (uchar) ~(*f)->null_bit;
+    {
+      const Field *field= *f;
+      if (!was[field->field_index])
+        continue;
+      /* A longer CHAR has more of what fills it up. */
+      char *slot= (char *) to->row.data() + field->offset(altered->record[0]);
+      if (field->real_type() == MYSQL_TYPE_STRING)
+        field->charset()->fill(slot, field->pack_length(),
+                               field->charset()->pad_char);
+      else
+        memset(slot, 0, field->pack_length());
+      if (field->maybe_null())
+        to->row[null_byte(field, altered)]&= (uchar) ~field->null_bit;
+    }
   }
 
-  /* An index is its columns, whatever it is called. */
+  /* An index is its columns, whatever it is called, as wide as they were. */
   const auto is= [&](const KEY &key, const KEY &old) {
     if (key.user_defined_key_parts != old.user_defined_key_parts)
       return false;
     for (uint i= 0; i < key.user_defined_key_parts; i++)
     {
       const Field *from= was[key.key_part[i].field->field_index];
-      if (!from || from->field_index != old.key_part[i].field->field_index)
+      const Field *now= altered->field[key.key_part[i].field->field_index];
+      if (!from || from->field_index != old.key_part[i].field->field_index ||
+          from->pack_length() != now->pack_length() ||
+          ((from->flags ^ now->flags) & UNSIGNED_FLAG))
         return false;
     }
     return true;
@@ -1255,17 +1285,28 @@ public:
     return mysup_table_version(m_table) + m_altering;
   }
 
-  /* A longer VARCHAR has the same bytes at its beginning. */
+  /* What a row can bring along into a column of another type, with nothing lost
+     and nothing to look at: an integer into a wider one, a string into a longer
+     one. But the primary key is where a row is. */
   bool can_convert_nocopy(const Field &old,
                           const Column_definition &wanted) const override
   {
-    return old.real_type() == MYSQL_TYPE_VARCHAR &&
-           wanted.type_handler() == old.type_handler() &&
+    if (old.part_of_key.is_set(table->s->primary_key))
+      return false;
+    const enum_field_types type= old.real_type();
+    const Type_handler *handler= wanted.type_handler();
+    if (is_integer(type))
+    {
+      const bool was= old.flags & UNSIGNED_FLAG;
+      return is_integer(handler->real_field_type()) &&
+             wanted.pack_length > old.pack_length() &&
+             (was || !(wanted.flags & UNSIGNED_FLAG));
+    }
+    return (type == MYSQL_TYPE_VARCHAR || type == MYSQL_TYPE_STRING) &&
+           handler == old.type_handler() &&
            wanted.charset->eq_collation(old.charset()) &&
            !wanted.compression_method() && !old.compression_method() &&
-           wanted.length >= old.field_length &&
-           HA_VARCHAR_PACKLENGTH(wanted.length) ==
-               HA_VARCHAR_PACKLENGTH(old.field_length);
+           wanted.length >= old.field_length;
   }
 
   /* Nobody waits for a new index but at the end, when the table changes. Whoever
@@ -1303,6 +1344,7 @@ public:
     }
     const mysup_recast recast= {table->s->reclength, to->row.data(),
                                 to->moves.data(),    to->moves.size(),
+                                to->signs.data(),    to->signs.size(),
                                 to->bits.data(),     to->bits.size()};
     if (mysup_alter_begin(store, m_table, to->recasts ? &recast : nullptr,
                           altered->s->reclength, to->parts.data(),

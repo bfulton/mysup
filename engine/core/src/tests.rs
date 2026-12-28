@@ -613,6 +613,8 @@ fn a_table_is_altered_through_the_line() {
         row: base.as_ptr(),
         moves: moves.as_ptr(),
         n_moves: moves.len(),
+        signs: std::ptr::null(),
+        n_signs: 0,
         bits: bits.as_ptr(),
         n_bits: bits.len(),
     };

@@ -171,14 +171,17 @@ typedef struct mysup_bit
   uint8_t from_mask, to_mask;
 } mysup_bit;
 /* How a row becomes one of the altered table. `length` is what it has now, and
-   `row` is what it becomes, but for what it brings along. The rows stay as they
-   are, and are made into those whenever they are read. */
+   `row` is what it becomes, but for what it brings along. `signs` are for integers
+   that get wider: `length` bytes full of the highest bit of the byte `from`. The
+   rows stay as they are, and are made into those whenever they are read. */
 typedef struct mysup_recast
 {
   size_t length;
   const uint8_t *row;
   const mysup_move *moves;
   size_t n_moves;
+  const mysup_move *signs;
+  size_t n_signs;
   const mysup_bit *bits;
   size_t n_bits;
 } mysup_recast;

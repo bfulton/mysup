@@ -409,7 +409,8 @@ mod tests {
         let table = Table::new(vec![Index::new(7, 4), Index::new(8, 4)], 5);
         table.set_born(77);
         let moves = vec![Move { from: 0, to: 2, len: 9 }];
-        let more = Recast { length: 9, base: vec![7; 11], moves, bits: Vec::new() };
+        let more =
+            Recast { length: 9, base: vec![7; 11], moves, signs: Vec::new(), bits: Vec::new() };
         let layout = table.layout.with(more, 78).unwrap();
         let indexes = vec![table.indexes[0].clone(), Index::new(300, 12)];
         let other = table.altered(indexes, vec![Counted::default(); 2], layout.clone());

@@ -3,6 +3,8 @@
 //! here is, for each form that the table's rows once had, up to which commit they
 //! had it and how one of them is made into a row of today.
 
+use std::iter;
+
 use crate::trans::Stop;
 
 /// Bytes of a row that is made into one of another form.
@@ -29,6 +31,9 @@ pub struct Recast {
     /// What it becomes, but for what it brings along.
     pub base: Vec<u8>,
     pub moves: Vec<Move>,
+    /// What an integer has more of when it gets wider: `len` bytes, full of the
+    /// highest bit of the byte `from`.
+    pub signs: Vec<Move>,
     pub bits: Vec<Bit>,
 }
 
@@ -37,22 +42,30 @@ fn overlap(a: (u32, u32), b: (u32, u32)) -> Option<(u32, u32)> {
     (from < to).then_some((from, to))
 }
 
+/// Whether byte `at` is one of these.
+fn has(bytes: (u32, u32), at: u16) -> bool {
+    overlap(bytes, (at.into(), 1)).is_some()
+}
+
 impl Recast {
     /// Whether everything is within the rows, and no byte is both moved and one
     /// of bits.
     fn sound(&self) -> bool {
         let new = self.base.len() as u32;
         let within = |at: u32, len: u32, of: u32| at.checked_add(len).is_some_and(|end| end <= of);
-        let apart = |m: &Move, b: &Bit| {
-            overlap((m.from, m.len), (b.from.0.into(), 1)).is_none()
-                && overlap((m.to, m.len), (b.to.0.into(), 1)).is_none()
-        };
-        self.moves.iter().all(|m| within(m.from, m.len, self.length) && within(m.to, m.len, new))
-            && self.bits.iter().all(|b| {
-                let one = b.from.1.is_power_of_two() && b.to.1.is_power_of_two();
-                let within = u32::from(b.from.0) < self.length && u32::from(b.to.0) < new;
-                one && within && self.moves.iter().all(|m| apart(m, b))
-            })
+        // What is read, and what is written.
+        let moves = self.moves.iter().map(|m| ((m.from, m.len), (m.to, m.len)));
+        let signs = self.signs.iter().map(|m| ((m.from, 1), (m.to, m.len)));
+        let mut all = moves.chain(signs);
+        let mut bits = self.bits.iter();
+        bits.all(|b| {
+            let one = b.from.1.is_power_of_two() && b.to.1.is_power_of_two();
+            one && u32::from(b.from.0) < self.length && u32::from(b.to.0) < new
+        }) && all.all(|(from, to)| {
+            within(from.0, from.1, self.length)
+                && within(to.0, to.1, new)
+                && !self.bits.iter().any(|b| has(from, b.from.0) || has(to, b.to.0))
+        })
     }
 
     fn recast(&self, row: &[u8], out: &mut [u8]) {
@@ -60,6 +73,10 @@ impl Recast {
         for m in &self.moves {
             let (from, to, len) = (m.from as usize, m.to as usize, m.len as usize);
             out[to..to + len].copy_from_slice(&row[from..from + len]);
+        }
+        for m in &self.signs {
+            let full = if row[m.from as usize] < 0x80 { 0 } else { 0xff };
+            out[m.to as usize..(m.to + m.len) as usize].fill(full);
         }
         for b in &self.bits {
             let byte = &mut out[usize::from(b.to.0)];
@@ -77,35 +94,50 @@ impl Recast {
         }
         let mut base = vec![0; next.base.len()];
         next.recast(&self.base, &mut base);
-        let mut moves: Vec<Move> = Vec::new();
+        let (mut moves, mut signs) = (Vec::new(), Vec::new());
         for b in &next.moves {
             // What a row has in bits is nothing that another moves.
-            let bits = |bit: &Bit| overlap((b.from, b.len), (bit.to.0.into(), 1)).is_some();
-            if self.bits.iter().any(bits) {
+            if self.bits.iter().any(|bit| has((b.from, b.len), bit.to.0)) {
                 return None;
             }
-            for a in &self.moves {
-                if let Some((from, to)) = overlap((a.to, a.len), (b.from, b.len)) {
-                    let (len, from, to) = (to - from, a.from + from - a.to, b.to + from - b.from);
-                    moves.push(Move { from, to, len });
+            for (all, sign, to) in
+                [(&self.moves, false, &mut moves), (&self.signs, true, &mut signs)]
+            {
+                for a in all {
+                    if let Some((begin, end)) = overlap((a.to, a.len), (b.from, b.len)) {
+                        let from = if sign { a.from } else { a.from + begin - a.to };
+                        to.push(Move { from, to: b.to + begin - b.from, len: end - begin });
+                    }
                 }
+            }
+        }
+        for b in &next.signs {
+            if self.bits.iter().any(|bit| has((b.from, 1), bit.to.0)) {
+                return None;
+            }
+            let of = |a: &&Move| overlap((a.to, a.len), (b.from, 1)).is_some();
+            if let Some(a) = self.moves.iter().find(of) {
+                signs.push(Move { from: a.from + b.from - a.to, ..*b });
+            } else if let Some(a) = self.signs.iter().find(of) {
+                signs.push(Move { from: a.from, ..*b });
             }
         }
         let mut bits = Vec::new();
         for b in &next.bits {
-            if self.moves.iter().any(|m| overlap((m.to, m.len), (b.from.0.into(), 1)).is_some()) {
+            if self.moves.iter().chain(&self.signs).any(|m| has((m.to, m.len), b.from.0)) {
                 return None;
             }
             if let Some(a) = self.bits.iter().find(|a| a.to == b.from) {
                 bits.push(Bit { from: a.from, to: b.to });
             }
         }
-        Some(Recast { length: self.length, base, moves, bits }.tidy())
+        Some(Recast { length: self.length, base, moves, signs, bits }.tidy())
     }
 
     /// With as few moves as do the same.
     fn tidy(mut self) -> Recast {
         self.moves.retain(|m| m.len > 0);
+        self.signs.retain(|m| m.len > 0);
         self.moves.sort_by_key(|m| m.to);
         self.moves.dedup_by(|b, a| {
             let follows = a.from + a.len == b.from && a.to + a.len == b.to;
@@ -116,13 +148,12 @@ impl Recast {
     }
 
     fn encode(&self, to: &mut Vec<u8>) {
-        for n in
-            [self.length, self.base.len() as u32, self.moves.len() as u32, self.bits.len() as u32]
-        {
+        let counts = [self.base.len(), self.moves.len(), self.signs.len(), self.bits.len()];
+        for n in iter::once(self.length).chain(counts.map(|n| n as u32)) {
             to.extend_from_slice(&n.to_le_bytes());
         }
         to.extend_from_slice(&self.base);
-        for n in self.moves.iter().flat_map(|m| [m.from, m.to, m.len]) {
+        for n in self.moves.iter().chain(&self.signs).flat_map(|m| [m.from, m.to, m.len]) {
             to.extend_from_slice(&n.to_le_bytes());
         }
         for (at, mask) in self.bits.iter().flat_map(|b| [b.from, b.to]) {
@@ -138,15 +169,23 @@ impl Recast {
             Some(taken)
         }
         let word = |b: &[u8; 4]| u32::from_le_bytes(*b);
-        let head = take(from, 4, 4)?.as_chunks::<4>().0;
+        let head = take(from, 5, 4)?.as_chunks::<4>().0;
         let n = |i: usize| word(&head[i]) as usize;
         let base = take(from, n(1), 1)?.to_vec();
-        let words = take(from, n(2), 12)?.as_chunks::<4>().0.as_chunks::<3>().0;
-        let moves = words.iter().map(|[a, b, c]| Move { from: word(a), to: word(b), len: word(c) });
+        let mut moves = |n: usize| {
+            let words = take(from, n, 12)?.as_chunks::<4>().0.as_chunks::<3>().0;
+            let one = |[from, to, len]: &[[u8; 4]; 3]| Move {
+                from: word(from),
+                to: word(to),
+                len: word(len),
+            };
+            Some(words.iter().map(one).collect::<Vec<_>>())
+        };
+        let (moves, signs) = (moves(n(2))?, moves(n(3))?);
         let bit = |b: &[u8]| (u16::from_le_bytes([b[0], b[1]]), b[2]);
-        let bits = take(from, n(3), 6)?.as_chunks::<6>().0.iter();
+        let bits = take(from, n(4), 6)?.as_chunks::<6>().0.iter();
         let bits = bits.map(|b| Bit { from: bit(&b[..3]), to: bit(&b[3..]) }).collect();
-        let recast = Recast { length: word(&head[0]), base, moves: moves.collect(), bits };
+        let recast = Recast { length: word(&head[0]), base, moves, signs, bits };
         recast.sound().then_some(recast)
     }
 }
@@ -293,21 +332,27 @@ mod tests {
         /// Columns that are new are full of 200 and more, by their names.
         fn to(&self, new: &Form) -> Recast {
             let base = new.row(|name| (200 + name as u8, name % 2 == 1));
-            let (mut moves, mut bits) = (Vec::new(), Vec::new());
+            let (mut moves, mut signs, mut bits) = (Vec::new(), Vec::new(), Vec::new());
             for (i, column) in new.columns.iter().enumerate() {
-                if let Some(old) = self.columns.iter().position(|c| c == column) {
-                    moves.push(Move { from: self.at(old), to: new.at(i), len: column.1 });
+                if let Some(old) = self.columns.iter().position(|c| c.0 == column.0) {
+                    let (from, to, len) = (self.at(old), new.at(i), self.columns[old].1);
+                    moves.push(Move { from, to, len });
+                    if len > 0 {
+                        // Its last byte has the sign.
+                        let from = from + len - 1;
+                        signs.push(Move { from, to: to + len, len: column.1 - len });
+                    }
                     bits.push(Bit { from: self.bit(old), to: new.bit(i) });
                 }
             }
-            Recast { length: self.length(), base, moves, bits }
+            Recast { length: self.length(), base, moves, signs, bits }
         }
 
         fn altered(&self, dice: &mut Dice, next: &mut usize) -> Form {
             let mut new = self.clone();
             for _ in 0..1 + dice.roll(3) {
                 let n = new.columns.len() as u64;
-                match dice.roll(5) {
+                match dice.roll(7) {
                     0 | 1 => {
                         *next += 1;
                         let at = dice.roll(n + 1) as usize;
@@ -317,7 +362,8 @@ mod tests {
                         new.columns.remove(dice.roll(n) as usize);
                     }
                     3 => new.columns.swap(dice.roll(n) as usize, dice.roll(n) as usize),
-                    _ => new.shift ^= 1,
+                    4 => new.shift ^= 1,
+                    _ => new.columns[dice.roll(n) as usize].1 += 1 + dice.roll(4) as u32,
                 }
             }
             new
@@ -383,7 +429,43 @@ mod tests {
     fn simple() -> Recast {
         let moves = vec![Move { from: 1, to: 1, len: 3 }];
         let bits = vec![Bit { from: (0, 2), to: (0, 1) }];
-        Recast { length: 4, base: vec![4, 0, 0, 0, 9], moves, bits }
+        Recast { length: 4, base: vec![4, 0, 0, 0, 9], moves, signs: Vec::new(), bits }
+    }
+
+    #[test]
+    fn an_integer_gets_wider() {
+        let i32_to_i64 = Recast {
+            length: 5,
+            base: vec![7; 9],
+            moves: vec![Move { from: 1, to: 0, len: 4 }],
+            signs: vec![Move { from: 4, to: 4, len: 4 }],
+            bits: Vec::new(),
+        };
+        // Then behind another byte, and twice as wide.
+        let i64_to_i128 = Recast {
+            length: 9,
+            base: vec![3; 17],
+            moves: vec![Move { from: 0, to: 1, len: 8 }],
+            signs: vec![Move { from: 7, to: 9, len: 8 }],
+            bits: Vec::new(),
+        };
+        let layout = Layout::default().with(i32_to_i64, 1).unwrap();
+        let both = layout.with(i64_to_i128, 2).unwrap();
+        for n in [0, 1, -1, i32::MAX, i32::MIN, 0x80, 0x8000, -0x81] {
+            let mut row = vec![0x55];
+            row.extend(n.to_le_bytes());
+            let mut out = [0xee; 9];
+            layout.give(1, &row, &mut out).unwrap();
+            assert_eq!(out[..8], i64::from(n).to_le_bytes());
+            assert_eq!(out[8], 7);
+            let mut wide = [0xee; 17];
+            both.give(1, &row, &mut wide).unwrap();
+            assert_eq!(wide[1..], i128::from(n).to_le_bytes());
+            assert_eq!(wide[0], 3);
+            let mut again = [0xee; 17];
+            both.give(2, &out, &mut again).unwrap();
+            assert_eq!(again, wide);
+        }
     }
 
     #[test]
@@ -412,7 +494,7 @@ mod tests {
     fn what_cannot_be_is_refused() {
         let layout = Layout::default().with(simple(), 10).unwrap();
         type Wrong = fn(&mut Recast);
-        let wrong: [Wrong; 8] = [
+        let wrong: [Wrong; 12] = [
             |r| r.moves[0].from = 2,
             |r| r.moves[0].to = 3,
             |r| r.moves[0].from = u32::MAX,
@@ -421,6 +503,10 @@ mod tests {
             |r| r.bits[0].to.0 = 5,
             |r| r.bits[0].to.1 = 3,
             |r| r.bits[0].from.1 = 0,
+            |r| r.signs.push(Move { from: 4, to: 4, len: 1 }),
+            |r| r.signs.push(Move { from: 3, to: 4, len: 2 }),
+            |r| r.signs.push(Move { from: 0, to: 4, len: 1 }),
+            |r| r.signs.push(Move { from: 3, to: 0, len: 1 }),
         ];
         for (i, wrong) in wrong.iter().enumerate() {
             let mut recast = simple();
@@ -442,6 +528,9 @@ mod tests {
         assert!(next.sound());
         assert_eq!(layout.with(next.clone(), 11), None);
         (next.bits, next.moves[0]) = (Vec::new(), Move { from: 0, to: 0, len: 1 });
+        assert_eq!(layout.with(next.clone(), 11), None);
+        (next.signs, next.moves) = (next.moves, Vec::new());
+        assert!(next.sound());
         assert_eq!(layout.with(next, 11), None);
         let mut bytes = Vec::new();
         layout.encode(&mut bytes);

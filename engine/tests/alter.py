@@ -2,6 +2,7 @@
 """ALTER TABLE: the same as InnoDB's, beside others who write, and cut short.
 
     python3 engine/tests/alter.py SERVER [PLUGIN] [SECONDS] [SEED] [PART ...]
+    python3 engine/tests/alter.py points DEBUG_SERVER DEBUG_PLUGIN
 
 SERVER   a MariaDB server's packages unpacked, as for engine/test.py
 PLUGIN   where ha_mysup.so is, engine/build by default
@@ -16,13 +17,18 @@ load    One session alters a table again and again. Others move something from r
         long they were held up is printed.
 killed  The same, and the server is killed in the middle. What it comes back with is
         the table as it was before the ALTER or as it is after it.
+points  The debug server is stopped dead at each step of an ALTER that it has a name
+        for. Each time MySup's table is what InnoDB's is, and the binary log has the
+        ALTER where the table does.
 """
 
 import datetime
+import glob
 import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +36,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "bench"))
 sys.path.insert(0, HERE)
-from client import Error, Gone, Session  # noqa: E402
+from client import Error, Gone, Session, until  # noqa: E402
 from mysupbench.server import Flavor, Instance  # noqa: E402
 
 WORK = "/var/tmp/mysup-bench/engine-alter"
@@ -226,15 +232,21 @@ class Twins:
             what = dice.randrange(5)
             if what == 0 and c.name not in in_index:
                 new.null, copy = not c.null, c.null
-            elif what == 1 and c.kind == "VARCHAR":
+            elif what == 1 and c.kind in ("VARCHAR", "CHAR"):
                 new.size = c.size + dice.choice((1, 10, 200))
-                each = 4 if c.charset == "utf8mb4" else 1
-                copy = (c.size * each < 256) != (new.size * each < 256)
             elif what == 2 and c.kind in ("ENUM", "SET"):
                 new.more = c.more + 1
                 copy = c.more + 2 == 8 and c.kind == "SET"
-            elif what == 3 and c.kind in INTEGERS and dice.random() < 0.3:
-                new.kind, copy = "BIGINT", c.kind != "BIGINT"
+            elif what >= 2 and c.kind in INTEGERS:
+                # Any other. Where values do not fit, both engines are asked to copy,
+                # and both refuse.
+                new.kind = dice.choice(list(INTEGERS))
+                new.unsigned = dice.random() < 0.5
+                wider = INTEGERS[new.kind] - INTEGERS[c.kind]
+                copy = not (wider > 0 and (c.unsigned or not new.unsigned)
+                            or wider == 0 and c.unsigned == new.unsigned)
+                if new.default:
+                    new.default = new.value(dice, null=False)
             else:
                 new.default = new.value(dice, null=False)
             where = dice.choice(("", "", " FIRST"))
@@ -337,15 +349,12 @@ class Twins:
         self.log.append(q)
         b = self.s.ask(q + (", ALGORITHM=COPY" if copy else
                             ", ALGORITHM=NOCOPY, LOCK=NONE"))
-        if copy and not a.error:
-            # Nor does it say that it could do without.
-            c = self.s.ask("SELECT 1")
-            del c
         if locked:
             self.s.sql("UNLOCK TABLES")
         if b.error and b.error.code in COPIES:
             raise AssertionError(f"a copy: {b.error}: {q}")
-        if repr(a) != repr(b):
+        # How many rows were copied is each engine's own affair.
+        if bool(a.error) != bool(b.error) or a.error and repr(a) != repr(b):
             raise AssertionError(f"InnoDB answers {a} {a.error or ''}, MySup "
                                  f"{b} {b.error or ''}: {q}")
         if not a.error:
@@ -549,11 +558,12 @@ class Beside:
         s.sql("COMMIT")
 
 
-def alters(dice):
-    """What to do to the table, one after another, for ever."""
+def alters(dice, note):
+    """What to do to the table, one after another, for ever. `note` has how long
+    the column of that name is."""
     columns, n, indexes = [], 0, set()
     while True:
-        way = dice.randrange(5)
+        way = dice.randrange(7)
         if way < 2:
             i = dice.choice(("i1", "i2"))
             if i in indexes:
@@ -573,9 +583,15 @@ def alters(dice):
         elif way == 3:
             c = columns.pop(dice.randrange(len(columns)))
             yield f"DROP COLUMN {c}"
+        elif way == 4:
+            yield f"COMMENT 'as of {n}'"
+        elif way == 5:
+            # It is in indexes, and they are made again beside the old ones. Asked
+            # for a second time it is nothing.
+            yield "MODIFY k BIGINT NOT NULL"
         else:
-            yield f"MODIFY note VARCHAR({dice.randrange(20, 60)})" if False \
-                else f"COMMENT 'as of {n}'"
+            note[0] += dice.randrange(1, 40)
+            yield f"MODIFY note VARCHAR({note[0]})"
 
 
 def busy_table(s, rows=ROWS):
@@ -601,7 +617,7 @@ def load(inst, seconds, seed):
     while time.monotonic() < end and not wrong:
         make(s)
         beside = Beside(inst, dice)
-        for q in alters(dice):
+        for q in alters(dice, [20]):
             began = time.monotonic()
             a = s.ask(f"ALTER TABLE busy {q}, ALGORITHM=NOCOPY, LOCK=NONE")
             if a.error and a.error.code in COPIES:
@@ -635,7 +651,8 @@ def killed(inst, seconds, seed):
     rows = 20000
     make(s, rows)
     end, rounds, met, wrong = time.monotonic() + seconds, 0, {}, []
-    todo = alters(dice)
+    note = [20]
+    todo = alters(dice, note)
 
     def shape(s):
         return re.sub(" COMMENT.*", "", s.sql("SHOW CREATE TABLE busy")[0][1])
@@ -680,15 +697,15 @@ def killed(inst, seconds, seed):
         met[key] = met.get(key, 0) + 1
         # The names it uses from here on are those that are there.
         there = set(re.findall(r"^  (?:KEY )?`(\w+)`", now, re.M))
-        todo = again(dice, there)
+        todo = again(dice, note, there)
     return wrong, f"{rounds} rounds: " + ", ".join(
         f"{k[0]} {'done' if k[1] else 'not done'} {n}"
         for k, n in sorted(met.items()))
 
 
-def again(dice, there):
+def again(dice, note, there):
     """As `alters`, for a table that has these columns and indexes."""
-    for q in alters(dice):
+    for q in alters(dice, note):
         words = q.split()
         name = words[2] if len(words) > 2 else ""
         if words[0] == "ADD" and words[1] == "COLUMN":
@@ -714,10 +731,152 @@ def again(dice, there):
         yield " ".join(words)
 
 
+# -- crash points -----------------------------------------------------------
+
+# Where the server crashes when told to, and where it can be told to wait.
+CRASHES = ("after_create_frm", "after_prepare_inplace", "after_create_table",
+           "after_copy", "after_log", "after_rename_to_backup",
+           "after_rename_to_backup_log", "after_rename_to_original",
+           "after_delete_backup", "after_drop_original_table",
+           "after_rename_frm", "before_rename_triggers", "after_rename_triggers")
+WAITS = ("alter_table_inplace_after_lock_downgrade",
+         "alter_table_inplace_before_commit", "alter_table_inplace_after_commit")
+ALTERED = ("ADD COLUMN n INT NOT NULL DEFAULT 7 FIRST",
+           "ADD KEY kv (k, v), DROP KEY k",
+           "DROP COLUMN v, ADD KEY kk (k), RENAME TO q")
+
+
+def point_one(inst, engine, way):
+    """What each table was after each crash."""
+    inst.start()
+    s, found, wrong = Session(inst.sock), {}, []
+    s.sql("CREATE DATABASE d")
+    s.sql("USE d")
+    n = 0
+    for what in ALTERED:
+        for point in CRASHES + WAITS:
+            n += 1
+            s.sql("DROP TABLE IF EXISTS p, q")
+            s.sql("CREATE TABLE p (id INT PRIMARY KEY, k INT NOT NULL, v INT NOT "
+                  f"NULL, KEY k (k)) ENGINE={engine}")
+            s.sql("INSERT INTO p SELECT seq, seq % 7, seq % 5 FROM seq_1_to_500")
+            s.sql("CREATE TRIGGER t BEFORE INSERT ON p FOR EACH ROW SET NEW.k = 3")
+            if point in WAITS:
+                s.sql(f"SET debug_sync = '{point} SIGNAL there WAIT_FOR never'")
+            else:
+                s.sql("SET @debug_crash_counter = 1, SESSION debug_dbug = "
+                      f"'+d,ddl_log_alter_{point}'")
+            q = f"ALTER TABLE p COMMENT '{n}', {what}, ALGORITHM={way}"
+            try:
+                if point in WAITS:
+                    other = Session(inst.sock)
+                    s.send(q)
+                    until(lambda: s.ready() or other.sql(
+                        "SELECT 1 FROM information_schema.PROCESSLIST WHERE "
+                        "STATE LIKE 'debug sync point%'"), 30)
+                    if s.ready():
+                        # Not on its way.
+                        s.answer()
+                        s.sql("SET debug_sync = 'RESET'")
+                        continue
+                    inst.kill()
+                else:
+                    a = s.ask(q)
+                    if a.error:
+                        wrong.append(f"{q}: {a.error}")
+                    s.sql("SET SESSION debug_dbug = ''")
+                    continue
+            except (Gone, OSError):
+                inst.proc.wait(30)
+                inst.proc = None
+            inst.start()
+            s = Session(inst.sock, "d")
+            tables = [r[0] for r in s.sql("SHOW TABLES")]
+            t = tables[0]
+            text = s.sql(f"SHOW CREATE TABLE {t}")[0][1]
+            rows = s.sql(f"SELECT * FROM {t} ORDER BY id")
+            for index in re.findall(r"KEY `(\w+)`", text):
+                got = s.sql(f"SELECT COUNT(*) FROM {t} FORCE INDEX ({index}) "
+                            "WHERE k >= 0")
+                if got != [["500"]]:
+                    wrong.append(f"{point}, {what}: {got} by {index}")
+            s.sql(f"INSERT INTO {t} (id, k" + ", v" * ("`v`" in text)
+                  + ") VALUES (999, 1" + ", 1" * ("`v`" in text) + ")")
+            trigger = s.sql(f"SELECT k FROM {t} WHERE id = 999")
+            checked = s.sql(f"CHECK TABLE {t}")[-1][-1]
+            left = [f for f in os.listdir(os.path.join(inst.datadir, "d"))
+                    if f.startswith("#sql")]
+            logged = subprocess.run(
+                [inst.flavor._find("mariadb-binlog"), "--no-defaults",
+                 *sorted(glob.glob(f"{inst.datadir}/log.*[0-9]"))],
+                capture_output=True, text=True, errors="replace",
+                env=inst.flavor.env(), check=True).stdout.count(q)
+            done = f"COMMENT='{n}'" in text
+            if checked != "OK" or left or trigger != [["3"]] or len(tables) != 1 \
+                    or logged != done:
+                wrong.append(f"{point}, {what}: {tables} {checked} {left} "
+                             f"{trigger}, done {done}, logged {logged}")
+            found[what, point] = (re.sub(r"ENGINE=\w+", "", text), rows)
+    inst.stop()
+    return found, wrong
+
+
+def points(server, plugin):
+    shutil.rmtree(WORK, ignore_errors=True)
+    results, insts, began = {}, {}, time.monotonic()
+    ways = [(e, w) for w in ("INPLACE", "COPY") for e in ("InnoDB", "MYSUP")]
+    first = None
+    for engine, way in ways:
+        name = f"{engine}-{way}".lower()
+        inst = Instance(Flavor(server), os.path.join(WORK, name),
+                        "engine-alter-" + name)
+        inst.write_cnf([("skip-networking", None), ("plugin_dir", plugin),
+                        ("plugin_maturity", "experimental"),
+                        ("plugin-load-add", "ha_mysup.so"),
+                        ("log-bin", f"{inst.datadir}/log"), ("server-id", "1"),
+                        ("binlog_format", "ROW"), ("core-file", "0"),
+                        ("debug-sync-timeout", "60")])
+        if first:
+            shutil.copytree(first.datadir, inst.datadir, symlinks=True)
+        else:
+            inst.init()
+            first = inst
+        insts[engine, way] = inst
+    wrong = []
+
+    def one(engine, way):
+        inst = insts[engine, way]
+        try:
+            results[engine, way] = point_one(inst, engine, way)
+        finally:
+            inst.kill()
+            inst.cgroup.destroy()
+    run_all([lambda w=w: one(*w) for w in ways], wrong)
+    for (engine, way), (found, bad) in results.items():
+        wrong += [f"{engine} {way}: {b}" for b in bad]
+    for way in ("INPLACE", "COPY"):
+        if wrong:
+            break
+        a, b = results["InnoDB", way][0], results["MYSUP", way][0]
+        for at in sorted(set(a) | set(b)):
+            if a.get(at) != b.get(at):
+                x, y = a.get(at), b.get(at)
+                wrong.append(f"{way} {at}: InnoDB\n{x and x[0]}\nMySup\n"
+                             f"{y and y[0]}")
+        print(f"{way}: {len(b)} crashes, {sum('COMMENT' in t for t, _ in b.values())}"
+              " with the table altered")
+    print(f"{time.monotonic() - began:.0f} s")
+    for w in wrong:
+        print("WRONG", w)
+    sys.exit(bool(wrong))
+
+
 PARTS = {"twins": twins, "load": load, "killed": killed}
 
 
 def main():
+    if sys.argv[1] == "points":
+        points(sys.argv[2], os.path.abspath(sys.argv[3]))
     server = sys.argv[1]
     plugin = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else
                              os.path.join(HERE, "..", "build"))
