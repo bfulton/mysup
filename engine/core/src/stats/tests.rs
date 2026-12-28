@@ -439,3 +439,58 @@ fn it_says_when_there_is_something_new() {
     twin.tell(&keys(quiet..quiet + rows / 8));
     assert_eq!(twin.stats.version(), now + 1);
 }
+
+/// While a large transaction tells what it did nothing is counted, and what was begun
+/// before it is not heard: some of its rows were counted, and nobody knows which.
+#[test]
+fn nothing_is_counted_while_one_is_telling() {
+    let mut twin = Twin::new(false);
+    twin.tell(&(0..64).map(|i| (key(1, i * 2), true)).collect::<Vec<_>>());
+    twin.tell(&(0..60).map(|i| (key(1, i * 2 + 1), true)).collect::<Vec<_>>());
+    let before = twin.stats.due(false).unwrap();
+    twin.stats.telling(true);
+    twin.stats.telling(true);
+    assert_eq!(twin.stats.due(false), None);
+    let (count, whole) = twin.count(&before, 999);
+    assert!(!twin.stats.counted(before, count, whole));
+    twin.stats.telling(false);
+    assert_eq!(twin.stats.due(false), None, "there is another");
+    twin.stats.telling(false);
+    // Where one follows the other it is taken as it is in the end.
+    let heard = |vain: u32| {
+        let due = twin.stats.due(false).unwrap();
+        twin.stats.telling(true);
+        twin.stats.telling(false);
+        let (count, whole) = twin.count(&due, 999);
+        assert_eq!(twin.stats.counted(due, count, whole), vain == VAIN, "{vain}");
+    };
+    (1..=VAIN).for_each(heard);
+    assert_eq!(twin.stats.due(false), None);
+    twin.sound(0);
+}
+
+/// Rows that came while a part was counted are added to it, whether all of it was
+/// counted or its beginning, and the part behind it knows what key it follows now.
+#[test]
+fn what_is_counted_fits_what_is_beside_it() {
+    for most in [64, 999] {
+        let mut twin = Twin::new(false);
+        twin.tell(&(0..64).map(|i| (key(1, i * 2), true)).collect::<Vec<_>>());
+        twin.tell(&(0..60).map(|i| (key(1, i * 2 + 1), true)).collect::<Vec<_>>());
+        let due = twin.stats.due(false).unwrap();
+        let (count, whole) = twin.count(&due, most);
+        assert_eq!(whole, most == 999);
+        twin.tell(&vec![(key(1, 119), true); 8]);
+        assert!(twin.stats.counted(due, count, whole));
+        twin.sound(0);
+    }
+    let mut twin = Twin::new(false);
+    let first = (0..63).map(|i| key(1, i)).chain((0..30).map(|i| key(2, i)));
+    twin.tell(&first.map(|key| (key, true)).collect::<Vec<_>>());
+    assert_eq!(twin.sound(0), [0.0; 2]);
+    // The first part ended with a row of the second's value, and does no more.
+    twin.tell(&[(key(2, 0), false)]);
+    twin.tell(&vec![(key(1, 5), true); 60]);
+    assert_eq!(twin.recount(999, false), 123);
+    assert_eq!(twin.sound(0), [0.0; 2]);
+}
