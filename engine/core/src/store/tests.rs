@@ -206,19 +206,32 @@ fn a_reader_nobody_uses_is_taken_back() {
 #[test]
 fn what_a_purge_deleted_is_written_out_once_nobody_commits() {
     let home = Home::new("held");
-    let (stays, goes) = (home.small("stays"), home.small("goes"));
+    let stays = home.small("stays");
     fill(&home, &stays, 0..100);
-    fill(&home, &goes, 0..PURGE_HELD as u32);
-    home.store.settle().unwrap();
-    home.store.drop_table("goes").unwrap();
-    // As long as somebody commits it waits.
-    let began = Instant::now();
-    while began.elapsed() < QUIET * 10 {
-        home.store.write(vec![Write::Put(b"~".to_vec(), Vec::new())]).unwrap();
-        std::thread::sleep(QUIET / 10);
-    }
-    assert_eq!(home.store.purging(), 0, "not purged yet, so this shows nothing");
-    assert!(unsealed(&home) >= PURGE_HELD);
+    // As long as somebody commits it waits. This thread may be kept from that
+    // for so long that nobody did: then again.
+    let mut began = Instant::now();
+    let kept_at_it = (0..50).any(|_| {
+        let goes = home.small("goes");
+        fill(&home, &goes, 0..PURGE_HELD as u32);
+        home.store.settle().unwrap();
+        home.store.drop_table("goes").unwrap();
+        began = Instant::now();
+        let (mut last, mut longest) = (began, Duration::ZERO);
+        while began.elapsed() < QUIET * 10 {
+            let now = Instant::now();
+            home.store.write(vec![Write::Put(b"~".to_vec(), Vec::new())]).unwrap();
+            longest = longest.max(last.elapsed());
+            last = now;
+            std::thread::sleep(QUIET / 10);
+        }
+        // Not purged yet, it shows nothing either.
+        let (purged, held) = (home.store.purging() == 0, unsealed(&home));
+        let kept_at_it = purged && longest.max(last.elapsed()) < QUIET;
+        assert!(held >= PURGE_HELD || !kept_at_it, "{held} keys, {longest:?} the longest");
+        kept_at_it
+    });
+    assert!(kept_at_it, "never at it for long enough");
     while unsealed(&home) > 0 {
         assert!(began.elapsed() < LONG, "{} keys in memory", unsealed(&home));
         std::thread::sleep(QUIET);
