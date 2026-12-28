@@ -164,9 +164,10 @@ and drop tables.
 not fit in it, loads it, has 64 sessions at work on it while 64 more stay connected
 and rest, kills it at that and starts it again, copies the table and drops it. The
 kernel may kill nothing of it for want of memory, and an eighth of the limit has to be
-left at every moment. It takes three minutes, and wants cgroup v1. What it takes grows
-with the time it is at work: `SERVER engine/build 512 64 180` gives that three minutes
-each time.
+left at every moment. It takes three minutes, and wants cgroup v1. What it takes can
+grow with the time it is at work, and has: `SERVER engine/build 512 64 180` works for
+three minutes each time, and found a server that the kernel killed after six, where the
+short run had passed.
 
 `tests/mtr.py` needs a server with its test suite, best a debug build, whose
 assertions check how an engine uses the server's interfaces. It runs MariaDB's
