@@ -93,8 +93,9 @@ fn keys_belong(
     let one = |key: &[u8]| all.iter().find(|(k, _)| k == key).map(|(_, values)| &values[0][..]);
     let last = one(dict::LAST).and_then(dict::last).expect("the last commit's number").0;
     let next = one(dict::NEXT_ID).and_then(dict::word).expect("the next index's number");
-    let mut known: BTreeSet<u32> =
+    let used: BTreeSet<u32> =
         tables.values().flat_map(|t| t.indexes.iter().map(|i| i.id)).collect();
+    let mut known = used.clone();
     let primaries: BTreeSet<u32> = tables.values().map(|t| t.primary().id).collect();
     for (key, _) in all.iter().filter(|(key, _)| key.starts_with(dict::DROPPED)) {
         if !known.insert(dict::id_of(key).unwrap()) {
@@ -103,11 +104,11 @@ fn keys_belong(
     }
     for (key, _) in all {
         let (id, _) = key::index_of(key).unwrap();
-        let counts = key.starts_with(dict::TALLY) || key.starts_with(dict::COUNTS);
         let good = match id {
             // Everybody had an answer.
             0 if key.starts_with(dict::PREPARED) => false,
-            0 if counts => primaries.contains(&dict::id_of(key).unwrap()),
+            0 if key.starts_with(dict::TALLY) => primaries.contains(&dict::id_of(key).unwrap()),
+            0 if key.starts_with(dict::COUNTS) => used.contains(&dict::id_of(key).unwrap()),
             0 => true,
             _ => known.contains(&id) && id < next,
         };
