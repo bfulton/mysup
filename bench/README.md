@@ -162,6 +162,24 @@ python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup --suit
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m3 > ../docs/tables/m3.md
 ```
 
+`oltp_read_write` is there twice, since the engine was mended in between: again with
+`--cells oltp_read_write:1,oltp_read_write:4`, and the report takes the later. The read
+tests by turns (`runs/m3-turns`), and ten minutes of writes on end (`runs/m3-long`):
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 10 --out runs/m3-turns
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
+        --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 5 --out runs/m3-turns
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
+        --cells oltp_point_select:4 --turns 24 --passes 2 --time 3 --warmup 5 --out runs/m3-turns
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m3-turns > ../docs/tables/m3-turns.md
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --cells oltp_write_only:4,oltp_update_non_index:4 \
+        --passes 1 --reps 1 --warmup 30 --time 600 --out runs/m3-long
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m3-long > ../docs/tables/m3-long.md
+```
+
 **Quote a difference of a few percent from turns and from nothing else.** In
 `runs/m2-asks-beside` the arms of a pass are ten minutes apart, and the host
 moved by more than they differ: it has the build with the asks at -5% to +2%

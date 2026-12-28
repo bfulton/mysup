@@ -2,6 +2,181 @@
 
 Drawn from the rows under `bench/runs/m3-turns/` by `python3 -m mysupbench report --runs runs/m3-turns --server mariadb-12.3.4`. Not edited by hand. [`bench/README.md`](../../bench/README.md) says how a cell's samples become its number.
 
+## In memory
+
+1,000,000 rows, engine cache 2048 MiB, memory limit none.
+
+### Server CPU per query, one client thread
+
+Microseconds: the best tenth of measured seconds, with the median in brackets.
+
+| Query | InnoDB | MySup | MySup ÷ InnoDB |
+|---|---|---|---|
+| Point select by primary key | 34.2 (35.8) | 32.4 (33.5) | 0.95× |
+| SUM over a 100-row range | 62.0 (63.7) | 51.8 (52.3) | 0.83× |
+| Return a 100-row range | 66.9 (69.8) | 54.6 (57.7) | 0.82× |
+
+### Where a query's time goes, one client thread
+
+Whole-run means. The two CPU columns, the client's and Neither add up to the wall time. Neither is time no one was on a CPU: the wait for the device, or for a wake-up. The device's own time in reads is beside it and is longer, because a request is still open while its thread is on the CPU sending and collecting it.
+
+| Query | Arm | Wall | Server user | Server kernel | Client CPU | Neither | Device time in reads | Disk reads | KiB read | Peak MiB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Point select by primary key | InnoDB | 46.3 µs | 19.1 µs | 16.9 µs | 14.9 µs | 0.0 µs | 0.1 µs | 0.00 | 0.0 | 389 |
+| Point select by primary key | MySup | 43.9 µs | 15.9 µs | 17.8 µs | 14.8 µs | 0.0 µs | 0.0 µs | 0.00 | 0.0 | 385 |
+| SUM over a 100-row range | InnoDB | 74.4 µs | 49.5 µs | 14.5 µs | 15.0 µs | 0.0 µs | 0.0 µs | 0.00 | 0.0 | 390 |
+| SUM over a 100-row range | MySup | 62.6 µs | 34.6 µs | 18.0 µs | 14.7 µs | 0.0 µs | 0.0 µs | 0.00 | 0.0 | 385 |
+| Return a 100-row range | InnoDB | 85.5 µs | 49.9 µs | 19.9 µs | 20.3 µs | 0.0 µs | 0.0 µs | 0.00 | 0.0 | 390 |
+| Return a 100-row range | MySup | 72.5 µs | 38.1 µs | 19.1 µs | 20.1 µs | 0.0 µs | 0.0 µs | 0.00 | 0.0 | 385 |
+
+### Where a query's time goes, 4 client threads
+
+Per query, not per event. Thread time is the client threads' seconds over the queries they finished. Neither is the part of it no one was on a CPU for.
+
+| Query | Arm | Thread time | Server user | Server kernel | Client CPU | Neither | Device time in reads | Disk reads | KiB read | Peak MiB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oltp_point_select | InnoDB | 23.3 µs | 10.4 µs | 4.7 µs | 6.5 µs | 1.8 µs | 0.0 µs | 0.00 | 0.0 | 411 |
+| oltp_point_select | MySup | 23.5 µs | 8.7 µs | 5.2 µs | 7.2 µs | 2.5 µs | 0.0 µs | 0.00 | 0.0 | 410 |
+| sum100 | InnoDB | 40.7 µs | 33.0 µs | 2.7 µs | 4.8 µs | 0.2 µs | 0.0 µs | 0.00 | 0.0 | 411 |
+| sum100 | MySup | 33.0 µs | 23.9 µs | 3.2 µs | 5.2 µs | 0.7 µs | 0.0 µs | 0.00 | 0.0 | 410 |
+| range100 | InnoDB | 50.7 µs | 38.0 µs | 4.0 µs | 8.4 µs | 0.3 µs | 0.0 µs | 0.00 | 0.0 | 411 |
+| range100 | MySup | 40.7 µs | 26.9 µs | 4.3 µs | 8.7 µs | 0.8 µs | 0.0 µs | 0.00 | 0.0 | 410 |
+| oltp_read_only | InnoDB | 28.7 µs | 20.8 µs | 2.9 µs | 4.9 µs | 0.1 µs | 0.0 µs | 0.00 | 0.0 | 412 |
+| oltp_read_only | MySup | 24.6 µs | 16.5 µs | 3.0 µs | 4.9 µs | 0.2 µs | 0.0 µs | 0.00 | 0.0 | 410 |
+| select_random_points | InnoDB | 88.3 µs | 77.6 µs | 3.3 µs | 7.2 µs | 0.1 µs | 0.0 µs | 0.00 | 0.0 | 412 |
+| select_random_points | MySup | 42.6 µs | 31.9 µs | 3.3 µs | 7.0 µs | 0.4 µs | 0.0 µs | 0.00 | 0.0 | 410 |
+| select_random_ranges | InnoDB | 91.7 µs | 82.0 µs | 3.3 µs | 6.3 µs | 0.1 µs | 0.0 µs | 0.00 | 0.0 | 412 |
+| select_random_ranges | MySup | 52.8 µs | 42.3 µs | 3.7 µs | 6.3 µs | 0.5 µs | 0.0 µs | 0.00 | 0.0 | 410 |
+
+### sysbench throughput
+
+Transactions per second. Reads: the best tenth of measured seconds, median in brackets. Writes: the whole run's mean, median second in brackets.
+
+| Test | Threads | InnoDB tps | MySup tps | against InnoDB |
+|---|---|---|---|---|
+| oltp_point_select | 1 | 22565 (21593) | 23581 (22874) | +4% |
+| oltp_point_select | 4 | 232496 (159691) | 266724 (146517) | +15% |
+| sum100 | 1 | 13869 (13518) | 16215 (16021) | +17% |
+| sum100 | 4 | 103378 (98269) | 135336 (125245) | +31% |
+| range100 | 1 | 12183 (11742) | 14448 (13724) | +19% |
+| range100 | 4 | 84617 (81298) | 109226 (99772) | +29% |
+| oltp_read_only | 1 | 1104 (1085) | 1187 (1168) | +8% |
+| oltp_read_only | 4 | 8947 (8717) | 10634 (10266) | +19% |
+| select_random_points | 1 | 8664 (8276) | 12641 (12322) | +46% |
+| select_random_points | 4 | 46752 (45230) | 98449 (95587) | +111% |
+| select_random_ranges | 1 | 8738 (8572) | 11427 (11171) | +31% |
+| select_random_ranges | 4 | 45461 (43551) | 80356 (77989) | +77% |
+
+### Against InnoDB, pass by pass
+
+Throughput against the rival's in the same pass. A pass measures each arm once, one after the other.
+
+| Test | Threads | Arm | All passes | Pass 1 | Pass 2 |
+|---|---|---|---|---|---|
+| oltp_point_select | 1 | MySup | +4% | +6% | +4% |
+| oltp_point_select | 4 | MySup | +15% | +13% | +16% |
+| sum100 | 1 | MySup | +17% | +16% | +18% |
+| sum100 | 4 | MySup | +31% | +30% | +30% |
+| range100 | 1 | MySup | +19% | +18% | +18% |
+| range100 | 4 | MySup | +29% | +29% | +30% |
+| oltp_read_only | 1 | MySup | +8% | +8% | +8% |
+| oltp_read_only | 4 | MySup | +19% | +17% | +20% |
+| select_random_points | 1 | MySup | +46% | +50% | +46% |
+| select_random_points | 4 | MySup | +111% | +111% | +115% |
+| select_random_ranges | 1 | MySup | +31% | +31% | +31% |
+| select_random_ranges | 4 | MySup | +77% | +78% | +81% |
+
+### By turns
+
+The arms' servers up together, a run of each arm a round, seconds apart. Transactions per second are the mean of the runs; the ratios are the geometric mean of the rounds' own, with its 95% interval.
+
+| Test | Threads | Rounds | MySup tps | InnoDB tps | MySup against InnoDB |
+|---|---|---|---|---|---|
+| oltp_point_select | 4 | 48 | 169919 | 171359 | -3.1% [-13.1%, +8.0%] |
+
+Where a query's time goes in those runs, per query:
+
+| Test | Threads | Arm | Thread time | Server user | Server kernel | Client CPU | Neither | Device time in reads | Disk reads | KiB read |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oltp_point_select | 4 | InnoDB | 23.3 µs | 10.4 µs | 4.7 µs | 6.5 µs | 1.8 µs | 0.0 µs | 0.00 | 0.0 |
+| oltp_point_select | 4 | MySup | 23.5 µs | 8.7 µs | 5.2 µs | 7.2 µs | 2.5 µs | 0.0 µs | 0.00 | 0.0 |
+
+### What supdb's controller did, cell by cell
+
+In the order the cells ran. The cells of a pass share one server start, so the controller comes to each with what the cells before it left. tps and the per-query counts are of the cell's measured runs together. The phase, the exits and the three costs are as they stood when its last run ended: E1 is the model saying the store fits, E2 a trial of the raw form that found it fits, E3 the form not repaying its CPU.
+
+| Run | Arm | Pass | Test | Threads | tps | Disk reads per query | Point reads and counts the compact form answered, per query | Scans it served, per query | Phase and form at the end | Times it has left the compact form: E1, E2, E3 | A fault, as it prices one | A read that hits | A read through the compact form |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | oltp_point_select | 1 | 22627 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | sum100 | 1 | 15861 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | range100 | 1 | 13347 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | sum100 | 4 | 115241 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | range100 | 4 | 95878 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | oltp_point_select | 4 | 175183 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | oltp_read_only | 1 | 1157 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | oltp_read_only | 4 | 9975 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | select_random_points | 1 | 12195 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | select_random_points | 4 | 94966 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | select_random_ranges | 1 | 11216 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 1 | select_random_ranges | 4 | 76776 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | oltp_point_select | 1 | 22922 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | sum100 | 1 | 16067 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | range100 | 1 | 14224 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | sum100 | 4 | 127395 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | range100 | 4 | 100526 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | oltp_point_select | 4 | 185508 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | oltp_read_only | 1 | 1176 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | oltp_read_only | 4 | 10339 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | select_random_points | 1 | 12369 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | select_random_points | 4 | 92774 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | select_random_ranges | 1 | 11162 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T005045Z-8eb3f9d.json | MySup | 2 | select_random_ranges | 4 | 74617 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T020544Z-3b8b86c.json | MySup | 1 | oltp_point_select | 4 | 164188 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+| mem/20261228T020544Z-3b8b86c.json | MySup | 2 | oltp_point_select | 4 | 175650 | 0.00 | 0.00 | 0.00 | FITS: raw | 0, 0, 0 | none | none | none |
+
+### Every cell
+
+| Test | Threads | Arm | tps | Queries per event | Server CPU per event | Disk reads per event | KiB written per event | p99 ms | Between passes | Peak MiB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oltp_point_select | 1 | InnoDB | 22565 | 1 | 34.2 µs | 0.00 | 0.0 | 0.07 | 3.2% | 389 |
+| oltp_point_select | 1 | MySup | 23581 | 1 | 32.4 µs | 0.00 | 0.0 | 0.07 | 1.6% | 385 |
+| oltp_point_select | 4 | InnoDB | 232496 | 1 | 12.7 µs | 0.00 | 0.0 | 0.09 | 0.3% | 411 |
+| oltp_point_select | 4 | MySup | 266724 | 1 | 10.5 µs | 0.00 | 0.0 | 0.09 | 2.7% | 410 |
+| sum100 | 1 | InnoDB | 13869 | 1 | 62.0 µs | 0.00 | 0.0 | 0.11 | 1.3% | 390 |
+| sum100 | 1 | MySup | 16215 | 1 | 51.8 µs | 0.00 | 0.0 | 0.09 | 0.8% | 385 |
+| sum100 | 4 | InnoDB | 103378 | 1 | 34.1 µs | 0.00 | 0.0 | 0.08 | 6.5% | 411 |
+| sum100 | 4 | MySup | 135336 | 1 | 25.0 µs | 0.00 | 0.0 | 0.10 | 6.7% | 410 |
+| range100 | 1 | InnoDB | 12183 | 1 | 66.9 µs | 0.00 | 0.0 | 0.12 | 5.1% | 390 |
+| range100 | 1 | MySup | 14448 | 1 | 54.6 µs | 0.00 | 0.0 | 0.10 | 5.8% | 385 |
+| range100 | 4 | InnoDB | 84617 | 1 | 39.3 µs | 0.00 | 0.0 | 0.10 | 6.9% | 411 |
+| range100 | 4 | MySup | 109226 | 1 | 28.9 µs | 0.00 | 0.0 | 0.10 | 7.7% | 410 |
+| oltp_read_only | 1 | InnoDB | 1104 | 16 | 722.2 µs | 0.00 | 0.0 | 1.18 | 1.5% | 411 |
+| oltp_read_only | 1 | MySup | 1187 | 16 | 659.1 µs | 0.00 | 0.0 | 1.12 | 1.4% | 410 |
+| oltp_read_only | 4 | InnoDB | 8947 | 16 | 370.0 µs | 0.00 | 0.0 | 0.57 | 0.2% | 412 |
+| oltp_read_only | 4 | MySup | 10634 | 16 | 302.4 µs | 0.00 | 0.0 | 0.59 | 2.2% | 410 |
+| select_random_points | 1 | InnoDB | 8664 | 1 | 102.1 µs | 0.00 | 0.0 | 0.17 | 4.3% | 412 |
+| select_random_points | 1 | MySup | 12641 | 1 | 66.3 µs | 0.00 | 0.0 | 0.11 | 0.9% | 410 |
+| select_random_points | 4 | InnoDB | 46752 | 1 | 78.4 µs | 0.00 | 0.0 | 0.12 | 4.0% | 412 |
+| select_random_points | 4 | MySup | 98449 | 1 | 33.9 µs | 0.00 | 0.0 | 0.09 | 2.1% | 410 |
+| select_random_ranges | 1 | InnoDB | 8738 | 1 | 103.0 µs | 0.00 | 0.0 | 0.15 | 0.3% | 411 |
+| select_random_ranges | 1 | MySup | 11427 | 1 | 76.6 µs | 0.00 | 0.0 | 0.12 | 0.1% | 410 |
+| select_random_ranges | 4 | InnoDB | 45461 | 1 | 81.9 µs | 0.00 | 0.0 | 0.14 | 4.0% | 412 |
+| select_random_ranges | 4 | MySup | 80356 | 1 | 43.9 µs | 0.00 | 0.0 | 0.10 | 2.0% | 410 |
+
+### Bytes on disk after the load
+
+| Arm | Table files, MiB | Bytes per row | Per byte stored | SST compression | Insert, s | Settle, s | Allocator |
+|---|---|---|---|---|---|---|---|
+| InnoDB | 232 | 243 | 1.29 |  | 9 | 0 | the C library's |
+| MySup | 303 | 318 | 1.69 |  | 9 | 2 | the C library's |
+
+### The host while it ran
+
+| Run | CPU | CPU floor, M iterations/s | 16 KiB direct read, µs |
+|---|---|---|---|
+| mem/20261228T005045Z-8eb3f9d.json | Intel(R) Xeon(R) Processor @ 2.10GHz | 9.46–10.16 | 29–47 |
+| mem/20261228T020544Z-3b8b86c.json | Intel(R) Xeon(R) Processor @ 2.10GHz | 10.01–10.42 | 35–39 |
+
 ## Under the memory limit
 
 16,000,000 rows, engine cache 640 MiB, memory limit 1 GiB.
