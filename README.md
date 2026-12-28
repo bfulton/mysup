@@ -11,15 +11,24 @@ engine can make them, on the same server and host.
 M3, transactions, is built: row locks, a write buffer with savepoints,
 InnoDB's isolation and its errors, commits in groups with one sync, and
 recovery after a crash. A client written for InnoDB gets the same answers,
-but for nine differences that [`docs/m3.md`](docs/m3.md) lists. Its write
-tests are not measured against InnoDB yet, in runs that count.
+but for nine differences that [`docs/m3.md`](docs/m3.md) lists.
 
-The read tests are, as of M2, in runs where both servers take turns. With a
-table larger than memory MySup is ahead of InnoDB in all twelve cells, by 6%
-to 45%, and by ten points or more in ten of them
-([`docs/m2.md`](docs/m2.md)). In memory it was ahead in all twelve in M1, by
-double digits in ten ([`docs/m1.md`](docs/m1.md)). The server is MariaDB
-12.3.4 for now.
+Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four
+([`docs/m3.md`](docs/m3.md#the-write-tests-against-innodb) has every figure and
+what it does not say):
+
+| | Table larger than memory | Table in memory |
+|---|---|---|
+| Reads, 12 tests | all ahead, 11% to 43% | 11 ahead, 6% to 107%; one cannot be told |
+| Reads and writes mixed | +28%, +34% | +7%, +15% |
+| Writes: `oltp_write_only` | +24%, +151% | +14%, +17% |
+| Updates of an indexed column | +75%, +123% | +11%, +6% |
+| Updates of a plain column | +34%, +97% | +3%, -3% |
+| Inserts | -4%, -5% | 0%, -3% |
+
+Over ten minutes of writes on end, with a table larger than memory and four
+clients, MySup does 2.7 times InnoDB's mixed writes and 2.3 times its updates
+of a plain column.
 
 Not there yet, and M4: prepared transactions, the binary log, and statistics
 kept for the optimizer.
@@ -34,7 +43,7 @@ rows and its arms in the harness stay as a reference.
 | [`docs/supdb-rows.md`](docs/supdb-rows.md) | supdb alone on sysbench's rows, against InnoDB's own code |
 | [`docs/m1.md`](docs/m1.md) | M1: the read path against InnoDB, in memory and under the limit, and what supdb needs |
 | [`docs/m2.md`](docs/m2.md) | M2: what supdb needed, one item at a time, and the reads under the limit after it |
-| [`docs/m3.md`](docs/m3.md) | M3: transactions: what a client gets, the design, how it is tested |
+| [`docs/m3.md`](docs/m3.md) | M3: transactions: what a client gets, the design, how it is tested, and reads and writes against InnoDB |
 | [`docs/tables/`](docs/tables/) | every table, drawn from the rows |
 | [`docs/servers.md`](docs/servers.md) | MySQL or MariaDB: what was read, with sources |
 | [`engine/`](engine/) | the engine: a C++ plugin for the server and a Rust core on supdb |
