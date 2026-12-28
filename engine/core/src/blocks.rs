@@ -165,21 +165,31 @@ mod tests {
         }
     }
 
+    /// In a process of its own: what other tests map meanwhile counts too.
     #[test]
     fn a_block_that_crosses_the_line_leaves_nothing_behind() {
+        const ALONE: &str = "MYSUP_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "blocks::tests::a_block_that_crosses_the_line_leaves_nothing_behind";
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            let run = test.args(["--exact", name]).env(ALONE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         let held = || -> usize {
             let pages = std::fs::read_to_string("/proc/self/statm").unwrap();
             pages.split(' ').next().unwrap().parse::<usize>().unwrap() * PAGE
         };
         let before = held();
-        for _ in 0..2_000 {
+        for _ in 0..(200 << 20) / LARGE {
             let mut block: Vec<u8> = Vec::with_capacity(LARGE - 1);
             block.reserve_exact(LARGE);
             block.shrink_to(LARGE - 1);
         }
-        // Left there, either half would be 500 MiB.
+        // Left there, either half would be 200 MiB.
         let more = held().saturating_sub(before);
-        assert!(more < 300 << 20, "{} MiB more", more >> 20);
+        assert!(more < 20 << 20, "{} MiB more", more >> 20);
     }
 
     #[test]

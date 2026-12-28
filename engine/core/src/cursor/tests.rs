@@ -148,6 +148,7 @@ fn a_known_range_is_one_page() {
             cursor.seek(index, &from, Some(&to), u64::from(high - low), Want::PLAIN);
             cursor.next(&mut trans, None).unwrap().unwrap();
             let page = cursor.entries.len();
+            assert!(cursor.pace.ask <= (high - low) as usize, "{} asked for", cursor.pace.ask);
             (page, 1 + walk(&mut cursor, &mut trans).len())
         };
         assert_eq!(range(100, 200), (100, 100));

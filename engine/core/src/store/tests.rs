@@ -443,14 +443,27 @@ fn readers_are_lent_beside_a_reopening() {
             let (home, done) = (&home, &done);
             s.spawn(move || {
                 with_pauses(seed);
+                let ask = |handle: &Handle| {
+                    let published = home.store.committed();
+                    let look = home.store.handle(handle).unwrap();
+                    let mut last = 0;
+                    look.read_all(dict::LAST, |v| last = dict::long(v).unwrap()).unwrap();
+                    assert!(last >= published, "{last} read, and {published} was published");
+                };
+                // A reader of the store as it was shows only once there is a
+                // commit that it has not: each handle is kept until then.
+                let mut kept = std::collections::VecDeque::new();
+                let mut seen = 0;
                 while !done.load(Ordering::Relaxed) {
                     let handle = Handle::default();
-                    for _ in 0..4 {
-                        let published = home.store.committed();
-                        let look = home.store.handle(&handle).unwrap();
-                        let mut last = 0;
-                        look.read_all(dict::LAST, |v| last = dict::long(v).unwrap()).unwrap();
-                        assert!(last >= published, "{last} read, and {published} was published");
+                    ask(&handle);
+                    kept.push_back(handle);
+                    if kept.len() > 200 {
+                        kept.pop_front();
+                    }
+                    let now = home.store.committed();
+                    if now != std::mem::replace(&mut seen, now) {
+                        kept.drain(..).for_each(|handle| ask(&handle));
                     }
                 }
             });
