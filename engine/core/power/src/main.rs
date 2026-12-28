@@ -1,12 +1,13 @@
 //! Power cuts and failing disks under MySup's core.
 //!
 //!     cargo run --release -- [SECONDS=50] [SEED]     rounds, several at a time
-//!     cargo run --release -- cut|fault|birth SEED    one of them
+//!     cargo run --release -- cut|fault|birth|answer SEED    one of them
 //!
-//! In a round twelve threads work on one store. Writers change rows of their own
+//! In a round thirteen threads work on one store. Writers change rows of their own
 //! in two tables at once, some of them by the hundred; others all raise the same
-//! few rows; one inserts under numbers of the table's; one makes, fills, renames
-//! and drops tables; two hold views, and read them again and again. Half of the
+//! few rows; one inserts under numbers of the table's; one makes, fills, renames,
+//! alters and drops tables, and counts their indexes; one puts new indexes in the place
+//! of old ones beside those who write; two hold views, and read them again and again. Half of the
 //! commits are in two phases, with a log beside the store as a server has one, and
 //! one thread has the store sync now and then and forgets what the log had. Then, by
 //! supdb's own file layer for tests (`tests/cutfs` in its repository):
@@ -18,6 +19,8 @@
 //!   end of some rounds. A failed commit must not have happened, nobody may be
 //!   answered wrongly meanwhile, and once the disk is well everybody goes on.
 //! - `birth`: the power goes at each step of a new store's making.
+//! - `answer`: one after another each kind of thing is done that is to last, with nobody
+//!   else at work, and the power goes as soon as it is answered.
 //!
 //! Everything answered has to be there, everything that failed must not, every
 //! transaction whole; each index and each count as its table's rows have it; no key
@@ -189,6 +192,33 @@ fn birth(root: &Path, seed: u64) {
         store.close().unwrap_or_else(|why| wrong!("{what}: {why}"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// What was answered is there, though the power goes at that very moment.
+fn answer(root: &Path, _: u64) {
+    let mut n = 0;
+    while let Some((what, done, look)) = work::ANSWERS.get(n) {
+        n += 1;
+        let options = store::fixed_options();
+        let dir = root.join(format!("{n}"));
+        std::fs::create_dir(&dir).unwrap();
+        let session = cutfs::watch(&[&dir]);
+        let store = open(&dir.join("store"), &options, "new");
+        work::make(&store);
+        done(&store);
+        session.cut_now();
+        store.crash();
+        drop(store);
+        session.restore(cutfs::Mode::Drop);
+        drop(session);
+        let store = open(&dir.join("store"), &options, what);
+        if !look(&store) {
+            wrong!("{what} was answered, and is not there after the power went");
+        }
+        store.close().unwrap_or_else(|why| wrong!("{what}: {why}"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    println!("answers={n}");
 }
 
 /// Calls that fail for a while.
@@ -378,7 +408,11 @@ fn rounds(seconds: u64, first: u64) -> bool {
                         *next += 1;
                         *next - 1
                     };
-                    let mode = if n == 0 { "birth" } else { ["cut", "fault"][n as usize % 2] };
+                    let mode = match n {
+                        0 => "birth",
+                        1 => "answer",
+                        _ => ["cut", "fault"][n as usize % 2],
+                    };
                     let (well, out) = round(mode, first + n);
                     let mut sums = sums.lock().unwrap();
                     *sums.entry(format!("{mode} rounds")).or_default() += 1;
@@ -413,6 +447,7 @@ fn main() {
         "cut" => Some(cut as fn(&Path, u64)),
         "fault" => Some(fault),
         "birth" => Some(birth),
+        "answer" => Some(answer),
         _ => None,
     }) else {
         let seed = number(1).unwrap_or_else(|| u64::from(std::process::id()) * 1_000);

@@ -156,7 +156,10 @@ pub fn entries_of(
         }
         if i == 0 {
             let number = number_of(&values[0]).unwrap();
-            let row = Small::read(&values[0][..values[0].len() - NUMBER]);
+            let mut row = [0; IMAGE];
+            let given = table.layout.give(number, &values[0][..values[0].len() - NUMBER], &mut row);
+            given.map_err(|why| format!("a row of commit {number}: {why:?}"))?;
+            let row = Small::read(&row);
             if *key != row.key(table) {
                 return Err(format!("{row:?} is under {key:?}"));
             }

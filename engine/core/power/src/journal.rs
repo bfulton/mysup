@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::testing::Small;
 
@@ -48,15 +48,15 @@ pub struct Raised {
     pub sure: AtomicU64,
 }
 
-/// The tables that come and go, each with how many rows it has.
-pub type Tables = BTreeMap<String, u32>;
+/// The tables that come and go, each with `k` and `pay` of its rows, whose numbers
+/// begin at zero.
+pub type Tables = BTreeMap<String, Arc<Vec<(u16, u32)>>>;
 
-/// The states those tables were to go through. The last answer from before
-/// the power went was of state `sure`.
+/// The states those tables were to go through, from the one that the last answer
+/// from before the power went was of.
 pub struct Defined {
     pub states: Vec<Tables>,
-    pub sure: usize,
-    /// A statement failed after the power went: any state from `sure` on.
+    /// A statement failed after the power went: any of the states.
     pub unclear: bool,
 }
 
@@ -77,6 +77,9 @@ pub struct Journal {
     pub defined: Mutex<Defined>,
     /// Rows of table `C`, whose numbers it gives itself.
     pub numbers: Mutex<BTreeMap<u32, Answer>>,
+    /// Held by every transaction on `A` and `B`, and alone by whoever alters them at
+    /// the end, as a server has it.
+    pub open: RwLock<()>,
     /// The power is gone.
     pub cut: Arc<AtomicBool>,
     /// Calls may fail.
@@ -91,8 +94,9 @@ impl Journal {
             log: Mutex::default(),
             tries: (0..WRITERS).map(|_| Mutex::default()).collect(),
             raised: HOT.map(|_| Raised::default()).collect(),
-            defined: Mutex::new(Defined { states: vec![Tables::new()], sure: 0, unclear: false }),
+            defined: Mutex::new(Defined { states: vec![Tables::new()], unclear: false }),
             numbers: Mutex::default(),
+            open: RwLock::default(),
             cut,
             faulty,
             stop: AtomicBool::new(false),

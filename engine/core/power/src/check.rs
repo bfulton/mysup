@@ -79,7 +79,15 @@ pub fn check(store: &Arc<Store>, j: &Journal, cut: bool, what: &str) {
     raised(j, [a, b], cut, what);
     numbered(j, c, tables["C"].next(), cut, what);
     let there = rows.iter().filter(|(name, _)| name.starts_with('x'));
-    let there: Tables = there.map(|(name, rows)| (name.to_string(), rows.len() as u32)).collect();
+    let there: Tables = there
+        .map(|(name, rows)| {
+            if rows.keys().ne(&(0..rows.len() as u32).collect::<Vec<_>>()) {
+                wrong!("{what}: {name} has rows {:?}", rows.keys());
+            }
+            let rows = rows.values().map(|(row, _)| (row.k, row.pay)).collect();
+            (name.to_string(), Arc::new(rows))
+        })
+        .collect();
     defined(j, &there, cut, what);
 }
 
@@ -198,7 +206,7 @@ fn numbered(j: &Journal, rows: &Rows1, next: u64, cut: bool, what: &str) {
 
 fn defined(j: &Journal, there: &Tables, cut: bool, what: &str) {
     let defined = j.defined.lock().unwrap();
-    let states = &defined.states[defined.sure..];
+    let states = &defined.states;
     let good = match cut {
         // The last that was answered, or the one that was asked for then.
         true if defined.unclear => states.contains(there),
@@ -206,7 +214,17 @@ fn defined(j: &Journal, there: &Tables, cut: bool, what: &str) {
         false => states.last() == Some(there),
     };
     if !good {
-        wrong!("{what}: the tables are {there:?}, and were to be one of {states:?}");
+        // Each with how many rows, and those where a value begins that goes on.
+        let brief = |tables: &Tables| {
+            let one = |(name, rows): (&String, &Arc<Vec<(u16, u32)>>)| {
+                let new = |i: &usize| *i == 0 || rows[*i].1 != rows[*i - 1].1 + 1;
+                let some: Vec<_> = (0..rows.len()).filter(new).map(|i| (i, rows[i])).collect();
+                format!("{name}: {} {:?}", rows.len(), &some[..some.len().min(5)])
+            };
+            tables.iter().map(one).collect::<Vec<_>>().join(", ")
+        };
+        let states: Vec<_> = states.iter().map(brief).collect();
+        wrong!("{what}: the tables are {}, and were to be one of {states:?}", brief(there));
     }
 }
 

@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use crate::dict::Table;
 use crate::journal::*;
+use crate::layout::{Move, Recast};
 use crate::locks::Mode;
-use crate::store::{Refusal, Store};
+use crate::store::{Alter, Part, Refusal, Source, Store};
 use crate::testing::*;
 use crate::trans::{Isolation, Stop, Trans, Want};
 
@@ -40,6 +41,88 @@ pub fn make(store: &Arc<Store>) {
     trans.commit().unwrap();
 }
 
+/// A thing that is to last once it is answered, and whether it is there.
+type Lasts = (&'static str, fn(&Arc<Store>), fn(&Arc<Store>) -> bool);
+
+/// Every kind of them. Each begins with what `make` makes.
+pub const ANSWERS: &[Lasts] = &[
+    ("a commit", |s| one_row(s).commit().unwrap(), |s| has_row(s)),
+    (
+        "a client's prepare",
+        |s| one_row(s).prepare(b"one", true).unwrap(),
+        |s| matches!(s.decide_alone(b"one", true), Some(Ok(()))) && has_row(s),
+    ),
+    (
+        "a client's commit of what was prepared",
+        |s| {
+            let mut trans = one_row(s);
+            trans.prepare(b"one", true).unwrap();
+            trans.commit().unwrap();
+        },
+        |s| s.prepared_now() == 0 && has_row(s),
+    ),
+    (
+        "a commit by name",
+        |s| {
+            let mut trans = one_row(s);
+            trans.prepare(b"one", true).unwrap();
+            drop(trans);
+            s.decide_alone(b"one", true).unwrap().unwrap();
+        },
+        |s| s.prepared_now() == 0 && has_row(s),
+    ),
+    (
+        "that the log may forget a commit",
+        |s| {
+            let mut trans = one_row(s);
+            trans.prepare(b"one", false).unwrap();
+            trans.commit_in_order();
+            trans.commit_and(false).unwrap();
+            s.reach(true).unwrap();
+        },
+        |s| s.prepared_now() == 0 && has_row(s),
+    ),
+    ("a new table", |s| s.create("D", &ENDS, 1, false).unwrap(), |s| s.table("D").is_some()),
+    ("a drop", |s| s.drop_table("C").unwrap(), |s| s.table("C").is_none()),
+    ("another name", |s| s.rename("C", "D").unwrap(), |s| s.table("D").is_some()),
+    (
+        "an ALTER of the rows",
+        |s| mark(s, "A", 10_000, false).unwrap(),
+        |s| s.table("A").unwrap().version == 1,
+    ),
+    (
+        "an ALTER with an index",
+        |s| mark(s, "A", 10_000, true).unwrap(),
+        |s| s.table("A").unwrap().version == 1,
+    ),
+    (
+        "an ALTER of the first number",
+        |s| {
+            let table = s.table("C").unwrap();
+            let mut alter = Alter::begin(s, &table, None, IMAGE, Vec::new()).unwrap();
+            alter.enter("C", &[0, 1, 2].map(Source::Old), Some(5_000)).unwrap();
+        },
+        |s| s.table("C").unwrap().next() == 5_000,
+    ),
+];
+
+/// A row for `C`, not committed.
+fn one_row(store: &Arc<Store>) -> Trans {
+    let mut trans = begin(store, Isolation::Repeatable);
+    let table = store.table("C").unwrap();
+    Small { id: 1, k: 2, g: 3, pay: 4 }.insert(&mut trans, &table, LONG).unwrap();
+    trans
+}
+
+fn has_row(store: &Arc<Store>) -> bool {
+    let table = store.table("C").unwrap();
+    let mut trans = begin(store, Isolation::Repeatable);
+    let mut out = [0; IMAGE];
+    let there = trans.get(7, &table, &key(&table, 1), &Want::PLAIN, &mut out).unwrap();
+    trans.rollback();
+    there && table.rows() == 1
+}
+
 /// Everybody at work, `until` it is enough.
 pub fn work(store: &Arc<Store>, j: &Journal, seed: u64, until: impl FnOnce()) {
     thread::scope(|s| {
@@ -57,6 +140,7 @@ pub fn work(store: &Arc<Store>, j: &Journal, seed: u64, until: impl FnOnce()) {
         spawn(30, numberer, 0);
         spawn(31, definer, 0);
         spawn(32, purger, 0);
+        spawn(33, alterer, 0);
         until();
         j.stop.store(true, SeqCst);
     });
@@ -174,9 +258,10 @@ fn purger(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
 /// Changes rows that are its own, in both tables. Row `who` of both says which
 /// of its transactions was the last.
 fn writer(store: &Arc<Store>, j: &Journal, who: u32, mut dice: Dice) {
-    let tables = pair(store);
     let mut has = Rows::new();
     while !j.over() {
+        let _open = j.open.read().unwrap();
+        let tables = pair(store);
         let isolation = if dice.one_in(3) { Isolation::Committed } else { Isolation::Repeatable };
         let mut trans = begin(store, isolation);
         let nth = j.tries[who as usize].lock().unwrap().len() as u32 + 1;
@@ -269,6 +354,7 @@ fn writer(store: &Arc<Store>, j: &Journal, who: u32, mut dice: Dice) {
 fn raiser(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
     while !j.over() {
         let n = dice.roll(HOT.len() as u64) as usize;
+        let _open = j.open.read().unwrap();
         let mut trans = begin(store, Isolation::Committed);
         let mut both = || {
             for table in pair(store) {
@@ -313,8 +399,9 @@ fn all(trans: &mut Trans, table: &Arc<Table>, index: usize) -> Result<Vec<Small>
 /// Holds a view and reads it again and again: it must not move, whatever
 /// becomes of the store beneath it, and has every transaction whole.
 fn viewer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
-    let tables = pair(store);
     while !j.over() {
+        let _open = j.open.read().unwrap();
+        let tables = pair(store);
         let mut trans = begin(store, Isolation::Repeatable);
         let mut first: Option<[Vec<Small>; 2]> = None;
         let was = store.reopened();
@@ -395,7 +482,80 @@ fn numberer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
     }
 }
 
-/// Makes tables, fills, renames, empties and drops them.
+/// An index of small rows on `k`, and one on `g`.
+fn swapped(n: usize) -> (Vec<Part>, [Source; 3]) {
+    use Source::{New, Old};
+    // Small rows have the highest byte of a number first, and a server's the lowest.
+    let byte = |at| Part { at, width: 1, signed: false };
+    if n == 1 {
+        (vec![byte(4), byte(5)], [Old(0), New(0), Old(2)])
+    } else {
+        (vec![byte(6)], [Old(0), Old(1), New(0)])
+    }
+}
+
+/// Makes an index of a table anew while everybody writes, and puts it in the place of
+/// the one that was there. Or gives up.
+fn alterer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
+    let dir = std::env::temp_dir();
+    while !j.over() {
+        thread::sleep(Duration::from_millis(dice.roll(600)));
+        let name = ["A", "B"][dice.roll(2) as usize];
+        let (parts, indexes) = swapped(1 + dice.roll(2) as usize);
+        let table = store.table(name).unwrap();
+        let one = || {
+            let mut alter = Alter::begin(store, &table, None, IMAGE, vec![parts])?;
+            if !alter.fill(&dir, || j.over())? || dice.one_in(5) {
+                j.count("alters_given_up");
+                return Ok(());
+            }
+            let _alone = j.open.write().unwrap();
+            match alter.enter(name, &indexes, None) {
+                Ok(()) => j.count("alters_under_load"),
+                Err(Refusal::Failed(why)) => return Err(why),
+                Err(other) => wrong!("an ALTER of {name}: {other:?}"),
+            }
+            Ok(())
+        };
+        if let Err(why) = one() {
+            j.failed("an ALTER", &why);
+        }
+    }
+}
+
+/// Alter a table so that all rows there are have `mark` for `pay`, and with an index
+/// made anew also for `k`. Its rows stay as they are: whoever reads one that is of a
+/// commit from before has those values, and of a later one its own.
+fn mark(store: &Arc<Store>, name: &str, mark: u16, both: bool) -> Result<(), String> {
+    let table = store.table(name).unwrap();
+    let row = Small { id: 0, k: mark, g: 0, pay: mark.into() };
+    let moves = if both {
+        vec![Move { from: 0, to: 0, len: 4 }, Move { from: 6, to: 6, len: 1 }]
+    } else {
+        vec![Move { from: 0, to: 0, len: 7 }]
+    };
+    let recast = Recast {
+        length: IMAGE as u32,
+        base: row.image().to_vec(),
+        moves,
+        signs: Vec::new(),
+        bits: Vec::new(),
+    };
+    let (parts, indexes) = swapped(1);
+    let (fresh, indexes) = match both {
+        true => (vec![parts], indexes),
+        false => (Vec::new(), [0, 1, 2].map(Source::Old)),
+    };
+    let mut alter = Alter::begin(store, &table, Some(recast), IMAGE, fresh)?;
+    alter.fill(&std::env::temp_dir(), || false)?;
+    match alter.enter(name, &indexes, None) {
+        Err(Refusal::Failed(why)) => Err(why),
+        Err(other) => wrong!("an ALTER of {name}: {other:?}"),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Makes tables, fills, renames, alters, empties and drops them.
 fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
     while !j.over() {
         let now = j.defined.lock().unwrap().states.last().unwrap().clone();
@@ -409,9 +569,15 @@ fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
             Err(other) => wrong!("a statement on tables: {other:?}, at {now:?}"),
             Ok(()) => Ok(()),
         };
-        let result = match (dice.roll(5), old) {
+        if let Some(old) = old.as_ref().filter(|_| dice.one_in(3)) {
+            // What is known of its indexes is saved then.
+            if let Err(why) = store.count(&store.table(old).unwrap(), || false) {
+                j.failed("ANALYZE", &why);
+            }
+        }
+        let result = match (dice.roll(8), old) {
             (0, _) if is_new => {
-                next.insert(fresh.clone(), 0);
+                next.insert(fresh.clone(), Arc::default());
                 begins(&next);
                 ddl(store.create(&fresh, &ENDS, 1, false))
             }
@@ -427,16 +593,19 @@ fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
                 ddl(store.rename(&old, &fresh))
             }
             (3, Some(old)) => {
-                next.insert(old.clone(), 0);
+                next.insert(old.clone(), Arc::default());
                 begins(&next);
                 ddl(store.create(&old, &ENDS, 1, true))
             }
-            (4, Some(old)) if now[&old] == 0 => {
-                let n = 1 + dice.roll(1500) as u32;
+            (4 | 5, Some(old)) if now[&old].len() < 3_000 => {
+                let had = now[&old].len() as u32;
+                let n = had + 1 + dice.roll(1500) as u32;
                 let table = store.table(&old).unwrap();
                 let mut trans = begin(store, Isolation::Repeatable);
-                let filled = (0..n).try_for_each(|id| {
+                let mut rows = now[&old].to_vec();
+                let filled = (had..n).try_for_each(|id| {
                     let row = Small { id, k: (id % 90) as u16, g: 1, pay: id };
+                    rows.push((row.k, row.pay));
                     row.insert(&mut trans, &table, LONG)
                 });
                 if let Err(why) = filled {
@@ -444,9 +613,18 @@ fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
                     trans.rollback();
                     continue;
                 }
-                next.insert(old, n);
+                next.insert(old, Arc::new(rows));
                 begins(&next);
                 trans.commit().map_err(|why| format!("{why:?}"))
+            }
+            // After so many forms of its rows a server copies the table.
+            (6 | 7, Some(old)) if store.table(&old).unwrap().layout.forms() < 60 => {
+                let (to, both) = (10_000 + dice.roll(50_000) as u16, dice.one_in(2));
+                let row = |(k, _): &(u16, u32)| (if both { to } else { *k }, u32::from(to));
+                next.insert(old.clone(), Arc::new(now[&old].iter().map(row).collect()));
+                begins(&next);
+                j.count("alters_of_rows");
+                mark(store, &old, to, both)
             }
             _ => continue,
         };
@@ -465,7 +643,10 @@ fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
             }
         }
         if before {
-            defined.sure = defined.states.len() - 1;
+            // Of what is before this nobody asks again.
+            let last = defined.states.pop();
+            defined.states.clear();
+            defined.states.extend(last);
         }
     }
 }

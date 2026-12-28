@@ -158,7 +158,8 @@ after each start for everything its clients had been told. A killed process lose
 nothing that it wrote: what only a sync keeps is `core/power`'s business. That runs
 the core over the file layer of supdb's own tests, which cuts the power or has
 calls fail at random moments of a workload, and compares what is then there with
-what was answered. A minute is some forty rounds; `cargo run --release -- 600`
+what was answered. One round does each kind of thing that is to last, by itself, and
+cuts the power as soon as it is answered. A minute is some forty rounds; `cargo run --release -- 600`
 runs ten, and `-- fault 1009` one round alone.
 
 `tests/phases.py` is for transactions in two phases. `crash` has a debug server crash
