@@ -12,9 +12,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr;
 
-/// From this many bytes on a block is large. An arena keeps a few times as much
-/// at the most, and it takes far longer to fill such a block than to map it.
-const LARGE: usize = 256 << 10;
+/// From this many bytes on a block is large: what supdb puts a file together
+/// from is. It holds all the file's blocks until the keys are written, on a
+/// thread that lives as long, and each such thread is given the next arena: a
+/// server of 128 sessions kept another 10 to 40 MiB with every table written
+/// out, until the kernel killed it at 512. Such a block takes longer to fill
+/// than to map.
+const LARGE: usize = 64 << 10;
 
 /// What a mapping is aligned to on every machine that supdb runs on.
 const PAGE: usize = 4096;
@@ -124,6 +128,12 @@ mod tests {
         };
         // Another test may have mapped something there meanwhile, now and then.
         assert!((0..100).any(|_| gone()), "kept");
+    }
+
+    #[test]
+    fn a_block_of_a_file_supdb_writes_is_large() {
+        let bytes = crate::store::fixed_options().segment.block_size;
+        assert!(large(Layout::array::<u8>(bytes).unwrap()), "{bytes}");
     }
 
     #[test]
