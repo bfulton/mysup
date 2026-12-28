@@ -461,6 +461,10 @@ fn a_crowd_on_few_locks() {
                         let mode = if taken == Taken::Raised { X } else { mode };
                         assert!(was == 0 || mode == S && was < 1_000, "{was} inside, for {mode:?}");
                         got.fetch_add(1, Ordering::Relaxed);
+                        // For somebody else, however few run at once.
+                        if dice.one_in(8) {
+                            thread::yield_now();
+                        }
                     }
                     for (key, mode) in mine {
                         inside[key as usize]

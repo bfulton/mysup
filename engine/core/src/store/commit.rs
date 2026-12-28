@@ -12,10 +12,14 @@
 //! from then on every transaction that began before is refused, unless it was
 //! prepared.
 
+use super::alter::{Build, Fed, Records};
 use super::*;
 
 pub(super) enum Write {
     Put(Vec<u8>, Vec<u8>),
+    /// The same of a value whose last eight bytes are to be the number of the
+    /// commit it is made in.
+    PutNumbered(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
 }
 
@@ -43,6 +47,8 @@ pub(super) enum Job {
     /// The same of what must not fail for want of room. By itself, so that no
     /// other job takes the room it is given.
     Must(Vec<Write>),
+    /// A step in making new indexes of a table.
+    Build(Arc<Build>, Step),
     /// Nothing but a place in the line: when it is answered, all before it is
     /// done, and on the device if it is to `sync`.
     Reach {
@@ -55,13 +61,29 @@ pub(super) enum Job {
     Close,
 }
 
+pub(super) enum Step {
+    /// The indexes are among the dropped ones, and from here on every commit feeds
+    /// them.
+    Begin(Vec<Write>),
+    /// Runs of rows that were read since.
+    Runs(Records),
+    /// They are the table's.
+    Enter(Vec<Write>),
+    /// Nothing comes of it.
+    End,
+}
+
 impl Job {
     pub fn size(&self) -> usize {
         match self {
             Job::Commit(work) | Job::Prepare { work, .. } | Job::Decide { work, .. } => {
                 work.buffer.size()
             }
-            Job::Write(writes) => writes.len() * 64,
+            Job::Write(writes) | Job::Build(_, Step::Begin(writes) | Step::Enter(writes)) => {
+                writes.len() * 64
+            }
+            Job::Build(_, Step::Runs(runs)) => runs.size(),
+            Job::Build(_, Step::End) => 0,
             Job::Reach { .. } => 0,
             // Not in one group with commits, which would wait for it.
             Job::Must(_) | Job::Flush | Job::Settle | Job::Close => usize::MAX,
@@ -71,20 +93,22 @@ impl Job {
     /// Whether others see a difference when it is done.
     fn shows(&self) -> bool {
         match self {
-            Job::Commit(_) | Job::Write(_) | Job::Must(_) => true,
+            Job::Commit(_) | Job::Write(_) | Job::Must(_) | Job::Build(_, Step::Enter(_)) => true,
             Job::Decide { commit, .. } => *commit,
             _ => false,
         }
     }
 
     fn writes(&self) -> bool {
-        self.shows() || matches!(self, Job::Prepare { .. } | Job::Decide { .. })
+        self.shows() || matches!(self, Job::Prepare { .. } | Job::Decide { .. } | Job::Build(..))
     }
 
     /// Whether its answer says that it is on the device.
     fn syncs(&self) -> bool {
         match self {
             Job::Decide { sync, .. } | Job::Reach { sync } => *sync,
+            // Lost, they are lost with the build.
+            Job::Build(_, Step::Runs(_)) => false,
             _ => true,
         }
     }
@@ -98,6 +122,14 @@ impl Job {
     fn began(&self) -> Option<u64> {
         match self {
             Job::Commit(work) | Job::Prepare { work, .. } => Some(work.began),
+            _ => None,
+        }
+    }
+
+    /// Why the indexes it is about are given up.
+    fn spoiled(&self) -> Option<String> {
+        match self {
+            Job::Build(build, _) => build.spoiled(),
             _ => None,
         }
     }
@@ -133,6 +165,8 @@ pub(super) struct Writer {
     /// The number of the last group.
     pub group: u64,
     owed: Vec<Owed>,
+    /// Indexes that are being made.
+    builds: Vec<Fed>,
     run: Run,
     record: Vec<u8>,
     /// When a failure was logged last.
@@ -146,11 +180,45 @@ impl Writer {
             db: Some(db),
             group,
             owed: Vec::new(),
+            builds: Vec::new(),
             run: Run::default(),
             record: Vec::new(),
             said: None,
             reserve,
         }
+    }
+
+    /// Give up every index that is being made.
+    fn spoil(&mut self, why: &str) {
+        for fed in self.builds.drain(..) {
+            fed.build.spoil(why);
+        }
+    }
+
+    /// What a group's commits are to the indexes that are being made. Before any of
+    /// it is staged: it is told by what the store has now.
+    fn feed(&mut self, group: &Group) -> Records {
+        let mut records = Records::default();
+        let db = self.db.as_ref().unwrap();
+        self.builds.retain_mut(|fed| {
+            let table = fed.build.table();
+            for job in group.left() {
+                let (Job::Commit(work) | Job::Decide { work, commit: true, .. }) = job else {
+                    continue;
+                };
+                if !work.tables.iter().any(|t| t.primary().id == table) {
+                    continue;
+                }
+                // What it has put into the records so far does no harm: nobody will
+                // read the index.
+                if let Err(why) = fed.feed(db, &work.buffer, &mut records) {
+                    fed.build.spoil(&why);
+                    return false;
+                }
+            }
+            true
+        });
+        records
     }
 
     /// Every word that was answered is on the device.
@@ -183,7 +251,7 @@ fn moved<'a>(jobs: impl Iterator<Item = &'a Job>) -> Vec<(Arc<Table>, i64)> {
         };
         for table in &work.tables {
             let by = if commits { work.buffer.moved(table.primary().id) } else { 0 };
-            match all.iter_mut().find(|t| Arc::ptr_eq(&t.0, table)) {
+            match all.iter_mut().find(|t| t.0.primary().id == table.primary().id) {
                 Some(one) => one.1 += by,
                 None => all.push((table.clone(), by)),
             }
@@ -201,10 +269,14 @@ fn tallies<'a>(jobs: impl Iterator<Item = &'a Job>) -> Vec<Tally> {
     moved(jobs).into_iter().filter_map(tally).collect()
 }
 
-fn stage(db: &mut Db, writes: &[Write]) {
+fn stage(number: u64, db: &mut Db, writes: &[Write]) {
     for write in writes {
         match write {
             Write::Put(key, value) => db.put(key, value),
+            Write::PutNumbered(key, value) => {
+                let head = &value[..value.len() - 8];
+                db.put(key, &[head, &number.to_le_bytes()].concat());
+            }
             Write::Delete(key) => db.delete(key),
         }
     }
@@ -340,9 +412,20 @@ impl Store {
                 writer.reserve.keep(*room);
             }
         };
+        group.answer_each(|job| match job {
+            Job::Build(build, Step::End) => {
+                writer.builds.retain(|fed| !Arc::ptr_eq(&fed.build, build));
+                Some(Ok(0))
+            }
+            _ => None,
+        });
         let (mut tries, mut gave) = (0, false);
         let mut until = None;
-        while group.left().next().is_some() {
+        loop {
+            group.answer_each(|job| job.spoiled().map(Err));
+            if group.left().next().is_none() {
+                break;
+            }
             if writer.db.is_none() {
                 group.answer(&Err(CLOSED.to_string()), |_| true, |_| {});
                 break;
@@ -352,6 +435,8 @@ impl Store {
             };
             tries += 1;
             self.say(writer, &format!("a commit failed, try {tries} of {TRIES}: {e}"));
+            // Not at the cost of anybody's commit.
+            writer.spoil(&format!("a commit failed: {e}"));
             // Not for those who can be told that it failed.
             let least = |job: &Job| job.decides() || matches!(job, Job::Must(_));
             let room = |job: &Job| match job {
@@ -457,8 +542,8 @@ impl Store {
         number: u64,
         which: impl Fn(&Job) -> bool,
     ) {
-        group.answer(&Ok(number), which, |job| {
-            if let Job::Decide { record, commit, sync, .. } = job {
+        group.answer(&Ok(number), which, |job| match job {
+            Job::Decide { record, commit, sync, .. } => {
                 if *sync {
                     writer.reserve.keep(record.room);
                 } else {
@@ -466,6 +551,11 @@ impl Store {
                 }
                 self.slots.give_back(record.slot);
             }
+            Job::Build(build, Step::Begin(_)) => writer.builds.push(Fed::new(build.clone())),
+            Job::Build(build, Step::Enter(_)) => {
+                writer.builds.retain(|fed| !Arc::ptr_eq(&fed.build, build));
+            }
+            _ => {}
         });
     }
 
@@ -477,7 +567,11 @@ impl Store {
         tallies: &[Tally],
     ) -> supdb::Result<()> {
         writer.group += 1;
+        let fed = if writer.builds.is_empty() { Records::default() } else { writer.feed(group) };
         let db = writer.db.as_mut().unwrap();
+        for (run, record) in fed.iter() {
+            db.append(run, record);
+        }
         db.put(dict::LAST, &dict::encode_last(number, writer.group));
         for tally in tallies {
             db.put(&dict::tally_key(tally.table.primary().id), &tally.value);
@@ -494,7 +588,20 @@ impl Store {
                     }
                     record.delete(db);
                 }
-                Some(Job::Write(writes) | Job::Must(writes)) => stage(db, writes),
+                Some(
+                    Job::Write(writes)
+                    | Job::Must(writes)
+                    | Job::Build(_, Step::Begin(writes) | Step::Enter(writes)),
+                ) => stage(number, db, writes),
+                Some(Job::Build(build, Step::Runs(runs))) => {
+                    // Not there where feeding it has just failed.
+                    if let Some(fed) = writer.builds.iter().find(|f| Arc::ptr_eq(&f.build, build)) {
+                        if let Err(why) = fed.put(db, &mut writer.run, &mut writer.record, runs) {
+                            build.spoil(&why);
+                        }
+                    }
+                }
+                Some(Job::Build(_, Step::End)) => {}
                 Some(Job::Reach { .. } | Job::Flush | Job::Settle | Job::Close) | None => {}
             }
         }
@@ -521,6 +628,8 @@ impl Store {
     /// may be told anything, and the server must not go on.
     fn reopen(&self, writer: &mut Writer, after: &supdb::Error) -> Option<u64> {
         self.say(writer, &format!("the store is opened again, as it failed: {after}"));
+        // Runs that were answered may be gone.
+        writer.spoil(&format!("the store failed and was opened again: {after}"));
         // Until this is let go no handle gets a reader.
         let mut readers = self.readers.lock().unwrap();
         readers.take_back();

@@ -6,10 +6,12 @@
 //! 00 n          the next index number
 //! 00 l          the last commit's number, and the last group's
 //! 00 p <slot>   a prepared transaction, in parts (prepared.rs)
-//! 00 t <name>   a table's indexes, the primary key's first
+//! 00 t <name>   a table's indexes, the primary key's first; how often it was
+//!               altered; and its layout
 //! 00 r <id>     a table's rows and its next AUTO_INCREMENT value
 //! 00 c <id>     rows and keys of a table's indexes when last counted
-//! 00 d <id>     a dropped index whose keys are still to be deleted
+//! 00 d <id>     a dropped index whose keys are still to be deleted, or one that
+//!               is being made
 //! ```
 //!
 //! What is under `l` is written with every commit, and what is under `r` with
@@ -18,9 +20,10 @@
 //! next value is above every one in use.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::key::push_index;
+use crate::layout::Layout;
 
 pub const FORMAT: u32 = 1;
 
@@ -106,13 +109,16 @@ pub struct Index {
     pub width: u16,
     /// The number as keys have it.
     pub prefix: Vec<u8>,
+    /// The commit that made it, where that was in this run of the server and
+    /// after the table was made. A view from before has a part of it.
+    pub born: u64,
 }
 
 impl Index {
     pub fn new(id: u32, width: u16) -> Index {
         let mut prefix = Vec::new();
         push_index(id, &mut prefix);
-        Index { id, width, prefix }
+        Index { id, width, prefix, born: 0 }
     }
 
     /// Bytes of a key of this index.
@@ -159,28 +165,55 @@ const UNKNOWN: u64 = 0;
 
 /// A table, for as long as anybody uses it: under one name today and perhaps
 /// under another tomorrow, so the name is not here.
+///
+/// An ALTER makes another of these, for whoever opens the table after it.
 pub struct Table {
     /// The primary key's first.
     pub indexes: Vec<Index>,
-    /// Rows committed.
-    rows: AtomicI64,
-    ids: Mutex<Ids>,
+    /// How often it was altered: the server asks after a crash whether an ALTER
+    /// was done.
+    pub version: u64,
+    pub layout: Layout,
+    sums: Arc<Sums>,
     counted: RwLock<Vec<Counted>>,
     /// The commit after which the table is as others may see it. A view from
     /// before has none of it, or a part.
     born: AtomicU64,
 }
 
+/// What a table has whatever is altered. A commit counts in it, and may do so
+/// after its transaction has been answered and the table been altered.
+struct Sums {
+    /// Rows committed.
+    rows: AtomicI64,
+    ids: Mutex<Ids>,
+}
+
 impl Table {
     /// A table whose first AUTO_INCREMENT value is `next`.
     pub fn new(indexes: Vec<Index>, next: u64) -> Table {
         let n = indexes.len();
+        let ids = Mutex::new(Ids { next: next.max(1), saved: next.max(1) });
         Table {
             indexes,
-            rows: AtomicI64::new(0),
-            ids: Mutex::new(Ids { next: next.max(1), saved: next.max(1) }),
+            version: 0,
+            layout: Layout::default(),
+            sums: Arc::new(Sums { rows: AtomicI64::new(0), ids }),
             counted: RwLock::new(vec![Counted::default(); n]),
             born: AtomicU64::new(0),
+        }
+    }
+
+    /// The table with other indexes, or with more columns.
+    pub fn altered(&self, indexes: Vec<Index>, counted: Vec<Counted>, layout: Layout) -> Table {
+        debug_assert!(indexes[0] == self.indexes[0] && counted.len() == indexes.len());
+        Table {
+            indexes,
+            version: self.version + 1,
+            layout,
+            sums: self.sums.clone(),
+            counted: RwLock::new(counted),
+            born: AtomicU64::new(self.born()),
         }
     }
 
@@ -188,30 +221,49 @@ impl Table {
         &self.indexes[0]
     }
 
-    /// The indexes as the dictionary keeps them.
+    /// The numbers of its indexes.
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.indexes.iter().map(|i| i.id)
+    }
+
+    /// The table as the dictionary keeps it.
     pub fn encode(&self) -> Vec<u8> {
-        let mut value = vec![1, self.indexes.len() as u8];
+        let mut value = vec![2, self.indexes.len() as u8];
         for index in &self.indexes {
             value.extend_from_slice(&index.id.to_le_bytes());
             value.extend_from_slice(&index.width.to_le_bytes());
         }
+        value.extend_from_slice(&self.version.to_le_bytes());
+        self.layout.encode(&mut value);
         value
     }
 
     pub fn decode(value: &[u8]) -> Option<Table> {
-        let [1, n, rest @ ..] = value else {
+        let [form, n, rest @ ..] = value else {
             return None;
         };
-        if *n == 0 || rest.len() != usize::from(*n) * 6 {
+        if *n == 0 {
             return None;
         }
+        let (indexes, rest) = rest.split_at_checked(usize::from(*n) * 6)?;
         let index =
             |c: &[u8; 6]| Index::new(word(&c[..4]).unwrap(), u16::from_le_bytes([c[4], c[5]]));
-        Some(Table::new(rest.as_chunks().0.iter().map(index).collect(), 1))
+        let mut table = Table::new(indexes.as_chunks().0.iter().map(index).collect(), 1);
+        match form {
+            // From before tables could be altered.
+            1 if rest.is_empty() => {}
+            2 => {
+                let (version, layout) = rest.split_at_checked(8)?;
+                table.version = long(version)?;
+                table.layout = Layout::decode(layout)?;
+            }
+            _ => return None,
+        }
+        Some(table)
     }
 
     pub fn rows(&self) -> i64 {
-        self.rows.load(Ordering::Relaxed)
+        self.sums.rows.load(Ordering::Relaxed)
     }
 
     /// What is to be written with a commit after which the table has `by` rows
@@ -220,7 +272,7 @@ impl Table {
     pub fn tally(&self, by: i64) -> Option<(Vec<u8>, u64)> {
         // Read here, by whoever writes the commit: every row of it took its
         // value from the counter, or raised it, before.
-        let ids = self.ids.lock().unwrap();
+        let ids = self.sums.ids.lock().unwrap();
         if by == 0 && ids.next == ids.saved {
             return None;
         }
@@ -228,20 +280,31 @@ impl Table {
         Some(([rows, ids.next.to_le_bytes()].concat(), ids.next))
     }
 
+    /// What is to be written of a table that nobody else has, for its next value to
+    /// be `next`.
+    pub fn tally_from(&self, next: u64) -> Vec<u8> {
+        [self.rows().to_le_bytes(), next.max(1).to_le_bytes()].concat()
+    }
+
+    /// That is written.
+    pub fn go_on_from(&self, next: u64) {
+        *self.sums.ids.lock().unwrap() = Ids { next: next.max(1), saved: next.max(1) };
+    }
+
     /// That commit is made.
     pub fn tallied(&self, by: i64, next: u64) {
-        self.rows.fetch_add(by, Ordering::Relaxed);
-        self.ids.lock().unwrap().saved = next;
+        self.sums.rows.fetch_add(by, Ordering::Relaxed);
+        self.sums.ids.lock().unwrap().saved = next;
     }
 
     /// That commit is lost, and `by` rows with it.
     pub fn untallied(&self, by: i64) {
-        self.rows.fetch_sub(by, Ordering::Relaxed);
+        self.sums.rows.fetch_sub(by, Ordering::Relaxed);
     }
 
     /// The store may not have what it had: the next commit is to write it.
     pub fn forget_saved(&self) {
-        self.ids.lock().unwrap().saved = UNKNOWN;
+        self.sums.ids.lock().unwrap().saved = UNKNOWN;
     }
 
     pub fn load_tally(&self, value: &[u8]) -> bool {
@@ -251,8 +314,8 @@ impl Table {
         let (Some(rows), Some(next)) = (long(rows), long(next)) else {
             return false;
         };
-        self.rows.store(rows as i64, Ordering::Relaxed);
-        *self.ids.lock().unwrap() = Ids { next, saved: next };
+        self.sums.rows.store(rows as i64, Ordering::Relaxed);
+        *self.sums.ids.lock().unwrap() = Ids { next, saved: next };
         true
     }
 
@@ -260,7 +323,7 @@ impl Table {
     /// `increment`: answers the first, and nobody else gets any of them. Where
     /// it is above `max`, there is none left and nothing is taken.
     pub fn reserve(&self, offset: u64, increment: u64, n: u64, max: u64) -> u64 {
-        let mut ids = self.ids.lock().unwrap();
+        let mut ids = self.sums.ids.lock().unwrap();
         let first = fitting(ids.next, offset, increment);
         if first <= max {
             ids.next = first.saturating_add(n.max(1).saturating_mul(increment.max(1)));
@@ -273,13 +336,13 @@ impl Table {
         if value > max {
             return;
         }
-        let mut ids = self.ids.lock().unwrap();
+        let mut ids = self.sums.ids.lock().unwrap();
         ids.next = ids.next.max(fitting(value.saturating_add(1), offset, increment));
     }
 
     /// The next AUTO_INCREMENT value.
     pub fn next(&self) -> u64 {
-        self.ids.lock().unwrap().next
+        self.sums.ids.lock().unwrap().next
     }
 
     pub fn counted(&self) -> Vec<Counted> {
@@ -309,11 +372,18 @@ impl Table {
     pub fn set_born(&self, number: u64) {
         self.born.store(number, Ordering::Relaxed);
     }
+
+    /// Whether a view that has all commits up to `seen`, and none after it, has
+    /// the whole of an index.
+    pub fn whole_in(&self, seen: u64, index: usize) -> bool {
+        self.born() <= seen && self.indexes[index].born <= seen
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Move, Recast};
 
     #[test]
     fn a_table_reads_as_it_was_written() {
@@ -328,6 +398,27 @@ mod tests {
         for bad in [&value[..0], &value[..1], &value[..value.len() - 1], &[1, 0], &[2, 1]] {
             assert!(Table::decode(bad).is_none(), "{bad:?}");
         }
+        // As it was written before there were versions.
+        let old = [&[1], &value[1..value.len() - 8]].concat();
+        assert_eq!(Table::decode(&old).unwrap().indexes, table.indexes);
+        assert!(Table::decode(&old[..old.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn an_altered_table_counts_with_the_one_before() {
+        let table = Table::new(vec![Index::new(7, 4), Index::new(8, 4)], 5);
+        table.set_born(77);
+        let moves = vec![Move { from: 0, to: 2, len: 9 }];
+        let more = Recast { length: 9, base: vec![7; 11], moves, bits: Vec::new() };
+        let layout = table.layout.with(more, 78).unwrap();
+        let indexes = vec![table.indexes[0].clone(), Index::new(300, 12)];
+        let other = table.altered(indexes, vec![Counted::default(); 2], layout.clone());
+        assert_eq!((other.version, other.born(), other.next()), (1, 77, 5));
+        table.tallied(3, 5);
+        assert_eq!((other.rows(), other.reserve(1, 1, 1, 99), table.next()), (3, 5, 6));
+        let again = Table::decode(&other.encode()).unwrap();
+        assert_eq!((again.version, &again.layout), (1, &layout));
+        assert_eq!(again.indexes, other.indexes);
     }
 
     #[test]

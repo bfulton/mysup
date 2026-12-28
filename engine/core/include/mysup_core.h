@@ -48,7 +48,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 7u
+#define MYSUP_ABI_VERSION 8u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -150,6 +150,76 @@ void mysup_table_close(const mysup_table *table);
 /* The bytes every key of index i begins with: writes 1, 2 or 5 of them and
    answers how many. */
 size_t mysup_index_prefix(const mysup_table *table, size_t i, uint8_t out[5]);
+
+/* -- altering a table ---------------------------------------------------
+
+   What an ALTER can do without writing the table's rows anew: other columns, and
+   indexes added, dropped and put into another order. Between begin and enter the
+   table is read and written as before, by those who have it open as it was. */
+typedef struct mysup_alter mysup_alter;
+
+/* Bytes that a row brings along. */
+typedef struct mysup_move
+{
+  uint32_t from, to, length;
+} mysup_move;
+/* And the bits that say which of its columns are NULL: for each the byte that has
+   it, and a mask of it alone. No byte has bits and is moved. */
+typedef struct mysup_bit
+{
+  uint16_t from, to;
+  uint8_t from_mask, to_mask;
+} mysup_bit;
+/* How a row becomes one of the altered table. `length` is what it has now, and
+   `row` is what it becomes, but for what it brings along. The rows stay as they
+   are, and are made into those whenever they are read. */
+typedef struct mysup_recast
+{
+  size_t length;
+  const uint8_t *row;
+  const mysup_move *moves;
+  size_t n_moves;
+  const mysup_bit *bits;
+  size_t n_bits;
+} mysup_recast;
+/* A column of a new index's key: where in a row of the altered table there is an
+   integer, least significant byte first. After the `last` one of a key the next
+   index's begins. */
+typedef struct mysup_part
+{
+  uint32_t at;
+  uint8_t width, with_sign, last;
+} mysup_part;
+
+/* `recast`: null where the rows are what they were. `row_len`: of a row of the
+   altered table. `parts`: the new indexes. From here on every commit writes to
+   those, so this waits for nobody and nobody waits for it. */
+int mysup_alter_begin(const mysup_store *store, const mysup_table *table,
+                      const mysup_recast *recast, size_t row_len,
+                      const mysup_part *parts, size_t n_parts,
+                      mysup_alter **out);
+/* Every row into the new indexes. `dir` is where to put what is sorted and does
+   not fit into memory. MYSUP_KILLED where the session was. */
+int mysup_alter_fill(const mysup_store *store, const mysup_alter *alter,
+                     void *session, const char *dir, size_t dir_len);
+/* Make the table of this name what it was altered to. Its indexes by number, the
+   primary key's first: those it had, as they were, and behind them the new ones.
+   Those that are not named are dropped. `next`: its next AUTO_INCREMENT value, or
+   0 for the one it has. Nobody else has the table open, and no prepared
+   transaction has changed it. Those who have it open have it as it was. */
+int mysup_alter_enter(const mysup_store *store, mysup_alter *alter,
+                      const char *name, size_t name_len, const uint32_t *indexes,
+                      size_t n_indexes, uint64_t next);
+/* The end of it, entered or not. Null is nothing. */
+void mysup_alter_free(mysup_alter *alter);
+
+/* Forms that the table's rows once had, each of them kept with the table. */
+size_t mysup_table_forms(const mysup_table *table);
+/* How often the table was altered. */
+uint64_t mysup_table_version(const mysup_table *table);
+/* MYSUP_FOUND where a table of this name was altered just so often. */
+int mysup_table_is(const mysup_store *store, const char *name, size_t name_len,
+                   uint64_t version);
 
 /* -- transactions ------------------------------------------------------
 

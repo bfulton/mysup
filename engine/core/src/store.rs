@@ -36,11 +36,14 @@ use crate::reserve::Reserve;
 use crate::run::Run;
 
 // With its path, for `power`, which has this file from elsewhere.
+#[path = "store/alter.rs"]
+mod alter;
 #[path = "store/commit.rs"]
 mod commit;
 
+pub use alter::{Alter, Part, Source};
 pub use commit::Answer;
-use commit::{Job, Write, Writer};
+use commit::{Job, Step, Write, Writer};
 
 /// What went wrong, in words.
 pub type Res<T> = Result<T, String>;
@@ -718,7 +721,7 @@ impl Store {
         names.tables.insert(name.to_string(), Arc::new(table));
         drop(names);
         if let Some(old) = old {
-            self.purge.add(&old);
+            self.purge.add(old.ids());
         }
         Ok(())
     }
@@ -731,7 +734,7 @@ impl Store {
         drop_writes(&table, &mut writes);
         self.must_write(writes)?;
         self.names().tables.remove(name);
-        self.purge.add(&table);
+        self.purge.add(table.ids());
         Ok(())
     }
 
@@ -752,7 +755,7 @@ impl Store {
         self.must_write(writes)?;
         self.names().tables.retain(|name, _| !gone.contains_key(name));
         for table in gone.values() {
-            self.purge.add(table);
+            self.purge.add(table.ids());
         }
         Ok(())
     }
@@ -854,8 +857,12 @@ impl Store {
             counted.push(c);
         }
         let value = dict::encode_counted(&counted);
-        self.write(vec![Write::Put(dict::counts_key(table.primary().id), value)])?;
-        table.set_counted(counted);
+        // What was altered or dropped meanwhile has other indexes, or none.
+        let _defining = self.defining.lock().unwrap();
+        if self.names().tables.values().any(|now| Arc::ptr_eq(now, table)) {
+            self.write(vec![Write::Put(dict::counts_key(table.primary().id), value)])?;
+            table.set_counted(counted);
+        }
         Ok(true)
     }
 
@@ -917,8 +924,8 @@ impl Purge {
         self.state.lock().unwrap()
     }
 
-    fn add(&self, table: &Table) {
-        self.state().ids.extend(table.indexes.iter().map(|i| i.id));
+    fn add(&self, ids: impl IntoIterator<Item = u32>) {
+        self.state().ids.extend(ids);
         self.wake.notify_all();
     }
 
@@ -1030,4 +1037,4 @@ fn purge_index(store: &Weak<Store>, purge: &Purge, id: u32) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

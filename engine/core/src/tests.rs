@@ -572,3 +572,113 @@ fn options_and_counters_have_names() {
     assert_eq!((values[0], values[1], values[n]), (1, 1, u64::MAX), "one commit made the table");
     unsafe { mysup_table_close(table) };
 }
+
+#[test]
+fn a_table_is_altered_through_the_line() {
+    let server = Server::new("altered");
+    let client = Client::default();
+    let session = (&raw const client).cast_mut().cast();
+    let table = server.table("t");
+    let trx = server.session(&client);
+    let keys = unsafe { &*table };
+    let row = Small { id: 5, k: 1, g: 2, pay: 3 };
+    let image = row.image();
+    unsafe {
+        mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        let (key, runs) = (row.key(keys), row.runs(keys));
+        let put = mysup_insert(
+            table,
+            trx,
+            key.as_ptr(),
+            key.len(),
+            image.as_ptr(),
+            image.len(),
+            runs.as_ptr(),
+            runs.len(),
+            0,
+            NO_WAIT,
+        );
+        assert_eq!((put, mysup_trx_commit(trx, 1)), (OK, OK));
+    }
+    // `g` before all else, and its first bit in front as if it said something.
+    let base = [&[0, 0][..], &[9; IMAGE - 1]].concat();
+    let moves = [
+        MoveOf { from: 0, to: 2, length: 4 },
+        MoveOf { from: 4, to: 6, length: 2 },
+        MoveOf { from: 7, to: 8, length: 4 },
+    ];
+    let bits = [BitOf { from: 6, to: 1, from_mask: 2, to_mask: 0x80 }];
+    let recast = RecastOf {
+        length: IMAGE,
+        row: base.as_ptr(),
+        moves: moves.as_ptr(),
+        n_moves: moves.len(),
+        bits: bits.as_ptr(),
+        n_bits: bits.len(),
+    };
+    let parts = [
+        PartOf { at: 8, width: 4, with_sign: 0, last: 0 },
+        PartOf { at: 6, width: 2, with_sign: 0, last: 1 },
+        PartOf { at: 2, width: 1, with_sign: 1, last: 1 },
+    ];
+    let begin = |recast: &RecastOf| {
+        let mut alter = null_mut();
+        let (table, parts) = (table, parts.as_ptr());
+        let r = unsafe {
+            mysup_alter_begin(server.store, table, recast, base.len(), parts, 3, &mut alter)
+        };
+        (r, alter)
+    };
+    let (t, t_len) = at("t");
+    let temp = std::env::temp_dir().to_string_lossy().into_owned();
+    let (dir, dir_len) = at(&temp);
+    let (r, alter) = begin(&recast);
+    assert_eq!(r, OK);
+    let is = |version| unsafe { mysup_table_is(server.store, t, t_len, version) };
+    unsafe {
+        client.killed.store(true, Ordering::Relaxed);
+        assert_eq!(mysup_alter_fill(server.store, alter, session, dir, dir_len), KILLED);
+        client.killed.store(false, Ordering::Relaxed);
+        assert_eq!(mysup_alter_fill(server.store, alter, session, dir, dir_len), OK);
+        assert_eq!((is(0), is(1), mysup_table_version(table)), (FOUND, OK, 0));
+        let enter = |indexes: &[u32]| {
+            let (from, n) = (indexes.as_ptr(), indexes.len());
+            mysup_alter_enter(server.store, alter, t, t_len, from, n, 40)
+        };
+        assert_eq!(enter(&[0, 1, 3]), ERR);
+        assert_eq!(enter(&[0, 4, 1, 3]), OK);
+        mysup_alter_free(alter);
+        mysup_alter_free(null_mut());
+        assert_eq!((is(0), is(1)), (OK, FOUND));
+        let (u, u_len) = at("u");
+        assert_eq!(mysup_table_is(server.store, u, u_len, 0), OK);
+        let mut altered = null();
+        assert_eq!(mysup_table_open(server.store, t, t_len, &mut altered), OK);
+        assert_eq!((mysup_table_version(altered), mysup_table_forms(altered)), (1, 1));
+        assert_eq!((mysup_table_version(table), mysup_table_forms(table)), (0, 0));
+        assert_eq!(mysup_auto_next(altered), 40);
+        let widths: Vec<u16> = (*altered).indexes.iter().map(|i| i.width).collect();
+        assert_eq!(widths, [4, 1, 2, 6]);
+        let mut out = vec![0; base.len()];
+        mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
+        let cursor = mysup_cursor_open(altered);
+        let key = row.key(&*altered);
+        let got =
+            mysup_get(cursor, trx, &PLAIN, key.as_ptr(), key.len(), out.as_mut_ptr(), out.len());
+        assert_eq!(got, FOUND);
+        assert_eq!(out, [&[0, 0x80], &image[..4], &image[4..6], &image[7..]].concat());
+        mysup_cursor_close(cursor);
+        mysup_trx_free(trx);
+        mysup_table_close(altered);
+        // The one from before is no table's any more.
+        let (r, alter) = begin(&recast);
+        assert_eq!(r, OK);
+        assert_eq!(mysup_alter_fill(server.store, alter, session, dir, dir_len), OK);
+        assert_eq!(mysup_alter_enter(server.store, alter, t, t_len, [0, 3, 4].as_ptr(), 3, 0), ERR);
+        assert!(said().contains("another by now"), "{}", said());
+        mysup_alter_free(alter);
+        let wrong = RecastOf { length: 3, ..recast };
+        assert_eq!(begin(&wrong).0, ERR);
+        mysup_table_close(table);
+    }
+}

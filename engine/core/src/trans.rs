@@ -15,6 +15,7 @@ use supdb::Reader;
 use crate::buffer::{Change, Savepoint, NUMBER};
 use crate::dict::Table;
 use crate::key::Key;
+use crate::layout::{Layout, OWN};
 use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
 use crate::prepared::{Alone, Record};
 use crate::run::{says, weigh, Grown};
@@ -186,14 +187,19 @@ fn number_at(reader: &Reader, key: &[u8]) -> Result<Option<u64>, Stop> {
 
 /// The row under `key`, as `reader` sees it: its image to `out`, and its
 /// number answered.
-fn row_at(reader: &Reader, key: &[u8], out: &mut [u8]) -> Result<Option<u64>, Stop> {
+fn row_at(
+    reader: &Reader,
+    layout: &Layout,
+    key: &[u8],
+    out: &mut [u8],
+) -> Result<Option<u64>, Stop> {
     let mut found = None;
     let mut wrong = None;
     reader
         .read_all(key, |v| match number_of(v) {
             Some(number) => {
                 let image = &v[..v.len() - NUMBER];
-                match give(image, out) {
+                match layout.give(number, image, out) {
                     Ok(()) => found = Some(number),
                     Err(stop) => wrong = Some(stop),
                 }
@@ -205,16 +211,6 @@ fn row_at(reader: &Reader, key: &[u8], out: &mut [u8]) -> Result<Option<u64>, St
         Some(stop) => Err(stop),
         None => Ok(found),
     }
-}
-
-/// A row's image to where the caller wants it, which has just the room for it.
-pub fn give(image: &[u8], out: &mut [u8]) -> Result<(), Stop> {
-    if image.len() != out.len() {
-        let why = format!("a row is {} bytes long and not {}", image.len(), out.len());
-        return Err(Stop::Damaged(why));
-    }
-    out.copy_from_slice(image);
-    Ok(())
 }
 
 /// That a row's key, and its keys in the secondary indexes that `which` has
@@ -609,9 +605,9 @@ impl Trans {
     }
 
     /// Whether a view, if there is one, is of a time when the table was there.
-    fn seen_by_view(&self, table: &Table) -> Result<(), Stop> {
+    fn seen_by_view(&self, table: &Table, index: usize) -> Result<(), Stop> {
         match self.seen {
-            Some(seen) if table.born() > seen => Err(Stop::NewTable),
+            Some(seen) if !table.whole_in(seen, index) => Err(Stop::NewTable),
             _ => Ok(()),
         }
     }
@@ -626,15 +622,20 @@ impl Trans {
         Ok(self.view.look()?)
     }
 
-    /// A scan of `table` is about to read a page: whether by the view, and the
-    /// last commit that is known to be in what it will read. Rows that are to
+    /// A scan of an index of `table` is about to read a page: whether by the view,
+    /// and the last commit that is known to be in what it will read. Rows that are to
     /// be locked are found by the view too where one is held.
-    pub fn scans(&mut self, table: &Table, locking: bool) -> Result<(bool, u64), Stop> {
+    pub fn scans(
+        &mut self,
+        table: &Table,
+        index: usize,
+        locking: bool,
+    ) -> Result<(bool, u64), Stop> {
         self.alive()?;
         if !locking {
             self.take_view()?;
         }
-        self.seen_by_view(table)?;
+        self.seen_by_view(table, index)?;
         if let Some(seen) = self.seen {
             return Ok((true, seen));
         }
@@ -794,17 +795,19 @@ impl Trans {
             // The first plain read takes the view, whatever it finds.
             self.take_view()?;
         }
-        self.seen_by_view(table)?;
+        self.seen_by_view(table, 0)?;
         let Some(mode) = want.lock else {
             return match self.work.buffer.get(key) {
-                Some(change) => self.own(change, Some(out)).map(|there| there != There::Nothing),
-                None => Ok(row_at(&*self.view()?, key, out)?.is_some()),
+                Some(change) => {
+                    self.own(table, change, Some(out)).map(|there| there != There::Nothing)
+                }
+                None => Ok(row_at(&*self.view()?, &table.layout, key, out)?.is_some()),
             };
         };
         if !self.lock(by, key, mode, want)? {
             return Ok(false);
         }
-        let there = self.get_locked(key, Some(out))? != There::Nothing;
+        let there = self.get_locked(table, key, Some(out))? != There::Nothing;
         if !there && self.isolation == Isolation::Committed {
             // Nothing is there to be kept as it is.
             self.unlock(by);
@@ -814,14 +817,19 @@ impl Trans {
 
     /// The row under a key that is locked, its image to `out` where that is
     /// asked for.
-    pub fn get_locked(&mut self, key: &[u8], out: Option<&mut [u8]>) -> Result<There, Stop> {
+    pub fn get_locked(
+        &mut self,
+        table: &Table,
+        key: &[u8],
+        out: Option<&mut [u8]>,
+    ) -> Result<There, Stop> {
         if let Some(change) = self.work.buffer.get(key) {
-            return self.own(change, out);
+            return self.own(table, change, out);
         }
         race!();
         let now = self.newest()?;
         let newest = match out {
-            Some(out) => row_at(&now, key, out)?,
+            Some(out) => row_at(&now, &table.layout, key, out)?,
             None => number_at(&now, key)?,
         };
         drop(now);
@@ -855,12 +863,12 @@ impl Trans {
         Err(self.conflict(key))
     }
 
-    fn own(&self, change: Change, out: Option<&mut [u8]>) -> Result<There, Stop> {
+    fn own(&self, table: &Table, change: Change, out: Option<&mut [u8]>) -> Result<There, Stop> {
         if !matches!(change, Change::Row { .. }) {
             return Ok(There::Nothing);
         }
         if let Some(out) = out {
-            give(self.work.buffer.image(change), out)?;
+            table.layout.give(OWN, self.work.buffer.image(change), out)?;
         }
         Ok(There::Own)
     }
@@ -889,7 +897,7 @@ impl Trans {
         checked(table, key, u64::MAX, runs, 1)?;
         let copying = self.copies_into(table);
         let there = if !copying {
-            self.lock_new(key, found, most)?
+            self.lock_new(table, key, found, most)?
         } else if let Some(change) = self.work.buffer.get(key) {
             matches!(change, Change::Row { .. })
         } else {
@@ -944,7 +952,7 @@ impl Trans {
         }
         self.relied_on(key)?;
         if let Some(new_key) = new_key {
-            if self.lock_new(new_key, Mode::Shared, most)? {
+            if self.lock_new(table, new_key, Mode::Shared, most)? {
                 return Err(Stop::Duplicate);
             }
         }
@@ -996,7 +1004,13 @@ impl Trans {
     ///
     /// A row that is there and to be locked shared is not waited for while
     /// others only keep it as it is.
-    fn lock_new(&mut self, key: &[u8], found: Mode, most: Duration) -> Result<bool, Stop> {
+    fn lock_new(
+        &mut self,
+        table: &Table,
+        key: &[u8],
+        found: Mode,
+        most: Duration,
+    ) -> Result<bool, Stop> {
         let wait = Want { lock: None, most, skip: false };
         let mut taken = None;
         if found == Mode::Shared {
@@ -1004,7 +1018,7 @@ impl Trans {
             taken = self.take_lock(NOBODY, key, Mode::Exclusive, &at_once)?;
             if taken.is_none() {
                 self.lock(NOBODY, key, Mode::Shared, &wait)?;
-                if self.get_locked(key, None)? != There::Nothing {
+                if self.get_locked(table, key, None)? != There::Nothing {
                     return Ok(true);
                 }
                 // Not raised: two who both hold it would wait for each other.
@@ -1014,7 +1028,7 @@ impl Trans {
         if taken.is_none() {
             taken = self.take_lock(NOBODY, key, Mode::Exclusive, &wait)?;
         }
-        let there = self.get_locked(key, None)? != There::Nothing;
+        let there = self.get_locked(table, key, None)? != There::Nothing;
         if there && found == Mode::Shared && taken != Some(Taken::Had) {
             self.store.locks.lower(&self.owner, key);
         }

@@ -18,9 +18,10 @@ use supdb::Reader;
 use crate::buffer::{Change, NUMBER};
 use crate::dict::Table;
 use crate::key::{past, Key};
+use crate::layout::OWN;
 use crate::run::{Run, HAD, HAS};
 use crate::store::text;
-use crate::trans::{give, number_of, Stop, There, Trans, Want, SHORT};
+use crate::trans::{number_of, Stop, There, Trans, Want, SHORT};
 
 /// Keys in the first page of a walk, and in the largest. A page is read whole
 /// before its first entry is handed over, so a short walk should not pay for a
@@ -328,7 +329,7 @@ impl Cursor {
         to: &[u8],
         own: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>, Stop> {
-        let (by_view, _) = trans.scans(&self.table, self.want.lock.is_some())?;
+        let (by_view, _) = trans.scans(&self.table, self.index, self.want.lock.is_some())?;
         let length = self.table.indexes[self.index].key_len();
         let own = own.filter(|key| *key < to).map(<[u8]>::to_vec);
         let reader = trans.reader(by_view)?;
@@ -410,7 +411,8 @@ impl Cursor {
         // The row is now as it will stay. That it still has this key is
         // certain where it is the row that the page's state had: the view's,
         // or one that was committed before the page was read.
-        let has = match (trans.get_locked(&self.row, out)?, trans.own_entry(run, name)) {
+        let has = match (trans.get_locked(&self.table, &self.row, out)?, trans.own_entry(run, name))
+        {
             (There::Nothing, _) => false,
             (_, Some(has)) => has,
             (There::Stored(number), None) if self.by_view || number <= self.as_of => true,
@@ -436,7 +438,7 @@ impl Cursor {
             if trans.work.buffer.get(key).is_some()
                 || !trans.still(key, entry.number, self.by_view, self.as_of)?
             {
-                let there = trans.get_locked(key, out)? != There::Nothing;
+                let there = trans.get_locked(&self.table, key, out)? != There::Nothing;
                 if !there {
                     trans.unlock(self.id);
                 }
@@ -444,7 +446,7 @@ impl Cursor {
             }
         }
         if let Some(out) = out {
-            give(part(&self.bytes, entry.value), out)?;
+            self.table.layout.give(entry.number, part(&self.bytes, entry.value), out)?;
         }
         Ok(true)
     }
@@ -455,7 +457,8 @@ impl Cursor {
             self.bytes.clear();
             self.entries.clear();
             self.at = 0;
-            (self.by_view, self.as_of) = trans.scans(&self.table, self.want.lock.is_some())?;
+            (self.by_view, self.as_of) =
+                trans.scans(&self.table, self.index, self.want.lock.is_some())?;
             race!();
             let keys = match self.index {
                 0 => self.fill_rows(trans, &from)?,
@@ -518,7 +521,7 @@ impl Cursor {
             if let Change::Row { .. } = change {
                 let key = push(&mut self.bytes, key);
                 let value = push(&mut self.bytes, buffer.image(*change));
-                self.entries.push(Entry { key, value, number: 0 });
+                self.entries.push(Entry { key, value, number: OWN });
             }
         }
         self.entries.extend(page);

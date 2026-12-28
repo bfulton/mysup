@@ -776,7 +776,7 @@ fn a_copy_is_committed_as_it_goes() {
     assert_eq!(got, Err(Stop::NewTable));
     let lock = Want { lock: Some(Mode::Shared), ..Want::PLAIN };
     assert_eq!(before.get(1, &new, &key(&new, 1), &lock, &mut out), Err(Stop::NewTable));
-    assert_eq!(before.scans(&new, true).err(), Some(Stop::NewTable));
+    assert_eq!(before.scans(&new, 0, true).err(), Some(Stop::NewTable));
     before.rollback();
     before.begin(Isolation::Repeatable, false, usize::MAX);
     assert_eq!(before.get(1, &new, &key(&new, 1), &Want::PLAIN, &mut out), Ok(true));
@@ -864,13 +864,13 @@ fn a_transaction_that_has_rested_goes_on() {
     };
     insert(0..100);
     let mut trans = trans_of(&home);
-    assert!(trans.scans(&table, false).unwrap().0, "by its view");
+    assert!(trans.scans(&table, 0, false).unwrap().0, "by its view");
     rest();
     insert(100..200);
     assert_eq!(count(&trans, true), 100);
     trans.rollback();
     trans.begin(Isolation::Committed, false, usize::MAX);
-    assert!(!trans.scans(&table, true).unwrap().0, "by the newest state");
+    assert!(!trans.scans(&table, 0, true).unwrap().0, "by the newest state");
     rest();
     assert!(trans.now.look().is_err(), "it was not taken back, so this shows nothing");
     assert_eq!(count(&trans, false), 200);

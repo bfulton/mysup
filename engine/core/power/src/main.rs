@@ -59,6 +59,8 @@ mod cursor;
 mod dict;
 #[path = "../../src/key.rs"]
 mod key;
+#[path = "../../src/layout.rs"]
+mod layout;
 #[path = "../../src/locks.rs"]
 mod locks;
 #[path = "../../src/prepared.rs"]
@@ -69,6 +71,8 @@ mod queue;
 mod reserve;
 #[path = "../../src/run.rs"]
 mod run;
+#[path = "../../src/sorter.rs"]
+mod sorter;
 #[path = "../../src/store.rs"]
 mod store;
 #[path = "../../src/testing.rs"]

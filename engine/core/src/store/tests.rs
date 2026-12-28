@@ -8,7 +8,7 @@ use crate::trans::{Isolation, Stop, Trans, Want};
 
 const LONG: Duration = Duration::from_secs(20);
 
-fn fill(home: &Home, table: &Arc<Table>, rows: std::ops::Range<u32>) {
+pub fn fill(home: &Home, table: &Arc<Table>, rows: std::ops::Range<u32>) {
     let mut trans = home.trans();
     trans.begin(Isolation::Repeatable, false, usize::MAX);
     for id in rows {
@@ -18,7 +18,7 @@ fn fill(home: &Home, table: &Arc<Table>, rows: std::ops::Range<u32>) {
     trans.commit().unwrap();
 }
 
-fn purged(home: &Home) {
+pub fn purged(home: &Home) {
     let began = Instant::now();
     while home.store.purging() > 0 {
         assert!(began.elapsed() < LONG, "still purging");
@@ -28,7 +28,7 @@ fn purged(home: &Home) {
 
 /// Keys of the store that belong to none of its tables, and are not the
 /// dictionary's own three.
-fn strays(home: &Home) -> Vec<Vec<u8>> {
+pub fn strays(home: &Home) -> Vec<Vec<u8>> {
     let names = home.store.names();
     let prefixes: Vec<&[u8]> =
         names.tables.values().flat_map(|t| t.indexes.iter().map(|i| &i.prefix[..])).collect();

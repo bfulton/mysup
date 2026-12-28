@@ -21,11 +21,13 @@ mod buffer;
 mod cursor;
 mod dict;
 mod key;
+mod layout;
 mod locks;
 mod prepared;
 mod queue;
 mod reserve;
 mod run;
+mod sorter;
 mod store;
 #[cfg(test)]
 mod testing;
@@ -45,8 +47,9 @@ use supdb::{Options, ReadAdvice, ZPages};
 use buffer::Savepoint;
 use cursor::{Cursor, Shape};
 use dict::Table;
+use layout::{Bit, Move, Recast};
 use locks::{Client, For, Mode, Owner, Refused};
-use store::{text, Host, Level, Refusal, Res, Store};
+use store::{text, Alter, Host, Level, Part, Refusal, Res, Source, Store};
 use trans::{Isolation, Stop, Trans, Want};
 
 const OK: c_int = 0;
@@ -64,7 +67,7 @@ const NEW_TABLE: c_int = -7;
 const FULL: c_int = -8;
 const DAMAGED: c_int = -9;
 
-const ABI_VERSION: u32 = 7;
+const ABI_VERSION: u32 = 8;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "26a5185c7436d9c8e6a8ce87b8480b62a7c66a62\0";
 
@@ -855,6 +858,205 @@ pub unsafe extern "C" fn mysup_table_wait(
             Err(Refused::Killed) => KILLED,
             Err(_) => TIMEOUT,
         }
+    })
+}
+
+// -- altering a table --
+
+/// `mysup_move` of the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoveOf {
+    from: u32,
+    to: u32,
+    length: u32,
+}
+
+/// `mysup_bit` of the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BitOf {
+    from: u16,
+    to: u16,
+    from_mask: u8,
+    to_mask: u8,
+}
+
+/// `mysup_recast` of the header.
+#[repr(C)]
+pub struct RecastOf {
+    length: usize,
+    row: *const u8,
+    moves: *const MoveOf,
+    n_moves: usize,
+    bits: *const BitOf,
+    n_bits: usize,
+}
+
+/// `mysup_part` of the header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PartOf {
+    at: u32,
+    width: u8,
+    with_sign: u8,
+    last: u8,
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` of them.
+unsafe fn items<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+impl RecastOf {
+    /// # Safety
+    /// Everything it points to must be valid, and `row` for `row_len` bytes.
+    unsafe fn read(&self, row_len: usize) -> Recast {
+        let moves = unsafe { items(self.moves, self.n_moves) }.iter();
+        let bits = unsafe { items(self.bits, self.n_bits) }.iter();
+        Recast {
+            length: self.length as u32,
+            base: unsafe { bytes(self.row, row_len) }.to_vec(),
+            moves: moves.map(|m| Move { from: m.from, to: m.to, len: m.length }).collect(),
+            bits: bits
+                .map(|b| Bit { from: (b.from, b.from_mask), to: (b.to, b.to_mask) })
+                .collect(),
+        }
+    }
+}
+
+/// # Safety
+/// `opened` and `table` must be open, `recast` null or valid with all it points
+/// to, `parts` valid for `n_parts` and `out` for a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_alter_begin(
+    opened: *const Opened,
+    table: *const Table,
+    recast: *const RecastOf,
+    row_len: usize,
+    parts: *const PartOf,
+    n_parts: usize,
+    out: *mut *mut Alter,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let table = unsafe { table_of(table) };
+        let recast = unsafe { recast.as_ref().map(|r| r.read(row_len)) };
+        let mut fresh = Vec::new();
+        for parts in unsafe { items(parts, n_parts) }.split_inclusive(|p| p.last != 0) {
+            let part = |p: &PartOf| Part { at: p.at, width: p.width, signed: p.with_sign != 0 };
+            fresh.push(parts.iter().map(part).collect());
+        }
+        match Alter::begin(store, &table, recast, row_len, fresh) {
+            Ok(alter) => {
+                unsafe { *out = Box::into_raw(Box::new(alter)) };
+                OK
+            }
+            Err(why) => fail(why),
+        }
+    })
+}
+
+/// # Safety
+/// `opened` must be open, `alter` from `mysup_alter_begin`, `dir` valid for
+/// `dir_len` bytes; `session` is handed back to the host.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_alter_fill(
+    opened: *const Opened,
+    alter: *const Alter,
+    session: *mut c_void,
+    dir: *const c_char,
+    dir_len: usize,
+) -> c_int {
+    let Opened { store, host } = unsafe { &*opened };
+    guard_store(store, || {
+        let dir = match unsafe { name_of(dir, dir_len) } {
+            Ok(dir) => PathBuf::from(dir),
+            Err(why) => return fail(why),
+        };
+        match unsafe { &*alter }.fill(&dir, || (host.killed)(session) != 0) {
+            Ok(true) => OK,
+            Ok(false) => KILLED,
+            Err(why) => fail(why),
+        }
+    })
+}
+
+/// # Safety
+/// As `mysup_alter_fill`; `name` must be valid for `name_len` bytes and `indexes`
+/// for `n` numbers.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_alter_enter(
+    opened: *const Opened,
+    alter: *mut Alter,
+    name: *const c_char,
+    name_len: usize,
+    indexes: *const u32,
+    n: usize,
+    next: u64,
+) -> c_int {
+    guard_store(unsafe { &(*opened).store }, || {
+        let name = match unsafe { name_of(name, name_len) } {
+            Ok(name) => name,
+            Err(why) => return fail(why),
+        };
+        let alter = unsafe { &mut *alter };
+        let old = alter.indexes();
+        let source = |i: &u32| match *i as usize {
+            i if i < old => Source::Old(i),
+            i => Source::New(i - old),
+        };
+        let indexes: Vec<Source> = unsafe { items(indexes, n) }.iter().map(source).collect();
+        let next = (next > 0).then_some(next);
+        alter.enter(name, &indexes, next).map_or_else(refused, |()| OK)
+    })
+}
+
+/// # Safety
+/// `alter` must be null or from `mysup_alter_begin`, and freed once.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_alter_free(alter: *mut Alter) {
+    if !alter.is_null() {
+        guard(|| {
+            drop(unsafe { Box::from_raw(alter) });
+            OK
+        });
+    }
+}
+
+/// # Safety
+/// `table` must be open.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_table_forms(table: *const Table) -> usize {
+    unsafe { &*table }.layout.forms()
+}
+
+/// # Safety
+/// `table` must be open.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_table_version(table: *const Table) -> u64 {
+    unsafe { &*table }.version
+}
+
+/// # Safety
+/// `opened` must be open and `name` valid for `name_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_table_is(
+    opened: *const Opened,
+    name: *const c_char,
+    name_len: usize,
+    version: u64,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || match unsafe { name_of(name, name_len) } {
+        Ok(name) if store.table(name).is_some_and(|t| t.version == version) => FOUND,
+        Ok(_) => OK,
+        Err(why) => fail(why),
     })
 }
 

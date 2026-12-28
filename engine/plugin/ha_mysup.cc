@@ -27,6 +27,7 @@
 #include "handler.h"
 #include "table.h"
 #include "field.h"
+#include "sql_alter.h"
 #include "log.h"
 #include "mysqld.h"
 
@@ -622,8 +623,238 @@ extern "C" void die(const char *message, size_t length)
   abort();
 }
 
+/* Whether an ALTER that a crash has cut short was done: 0 where it was. */
+int check_version(handlerton *, const char *path, const LEX_CUSTRING *,
+                  ulonglong version)
+{
+  return mysup_table_is(store, path, strlen(path), version) != MYSUP_FOUND;
+}
+
 const mysup_host host= {wait_begins, wait_ends,   is_killed, wants_to_know,
                         waits_for,   log_message, die};
+
+/* -- altering a table without a copy ------------------------------------------ */
+
+/* An ALTER TABLE, from what is to be done to its end. */
+struct Altering final : public inplace_alter_handler_ctx
+{
+  /* A row of the altered table that has nothing from before, and what one from
+     before brings along. Of no meaning where rows stay what they are. */
+  bool recasts= false;
+  std::vector<uchar> row;
+  std::vector<mysup_move> moves;
+  std::vector<mysup_bit> bits;
+  /* The new indexes, and all by the core's numbers. */
+  std::vector<mysup_part> parts;
+  std::vector<uint32_t> indexes;
+  mysup_alter *alter= nullptr;
+
+  ~Altering() override { mysup_alter_free(alter); }
+};
+
+/* What an ALTER may consist of. For the rest the server copies the table. */
+const alter_table_operations ALTERS_IN_PLACE=
+    ALTER_COLUMN_DEFAULT | ALTER_COLUMN_NAME | ALTER_RENAME_COLUMN |
+    ALTER_COLUMN_ORDER | ALTER_STORED_COLUMN_ORDER | ALTER_COLUMN_NULLABLE |
+    ALTER_COLUMN_TYPE_CHANGE_BY_ENGINE | ALTER_ADD_STORED_BASE_COLUMN |
+    ALTER_DROP_STORED_COLUMN | ALTER_ADD_CHECK_CONSTRAINT |
+    ALTER_DROP_CHECK_CONSTRAINT | ALTER_ADD_NON_UNIQUE_NON_PRIM_INDEX |
+    ALTER_DROP_NON_UNIQUE_NON_PRIM_INDEX | ALTER_RENAME_INDEX |
+    ALTER_CHANGE_INDEX_COMMENT | ALTER_INDEX_ORDER | ALTER_INDEX_IGNORABILITY |
+    ALTER_RENAME | ALTER_OPTIONS | ALTER_CONVERT_TO;
+
+/* The table keeps each form its rows once had. After so many it is time for a
+   copy, which has one. */
+const size_t FORMS_MOST= 64;
+
+const char ROWS_ANEW[]= "MySup has to write every row anew";
+const char ROWS_LOOKED_AT[]= "MySup has to look at every row";
+const char KEYS_ANEW[]= "MySup makes no such index beside a table's use";
+
+uint null_byte(const Field *field, const TABLE *of)
+{
+  return (uint) (field->null_ptr - of->record[0]);
+}
+
+bool grows(const Field *old, const Field *field)
+{
+  return old->real_type() == MYSQL_TYPE_VARCHAR &&
+         field->real_type() == MYSQL_TYPE_VARCHAR &&
+         static_cast<const Field_varstring *>(old)->length_bytes ==
+             static_cast<const Field_varstring *>(field)->length_bytes &&
+         old->pack_length() < field->pack_length();
+}
+
+/* Whether a column added has the same value in every row, and which: it is in the
+   altered table's record[0]. The rule is the server's own, for a default that is an
+   expression: the time is the statement's, and so are the session's functions. */
+bool one_default(Field *field)
+{
+  if (field->default_value &&
+      (field->default_value->flags & ~(VCOL_SESSION_FUNC | VCOL_TIME_FUNC)))
+    return false;
+  const int r= field->set_default();
+  /* 3: a time of day was given as a date or the like. */
+  return r == 0 || r == 3;
+}
+
+/* Whether rows would have to be looked at for a CHECK that is new. */
+bool checks_more(THD *thd, const TABLE *table, const TABLE *altered,
+                 bool renamed)
+{
+  if (!altered->check_constraints || !*altered->check_constraints ||
+      (thd->variables.option_bits & OPTION_NO_CHECK_CONSTRAINT_CHECKS))
+    return false;
+  /* The same words can be about another column. */
+  if (renamed)
+    return true;
+  for (Virtual_column_info **now= altered->check_constraints; *now; now++)
+  {
+    StringBuffer<256> wanted, had;
+    (*now)->print(&wanted);
+    bool found= false;
+    for (Virtual_column_info **old= table->check_constraints;
+         old && *old && !found; old++)
+    {
+      had.length(0);
+      (*old)->print(&had);
+      found= !stringcmp(&wanted, &had);
+    }
+    if (!found)
+      return true;
+  }
+  return false;
+}
+
+/* What is to be done to make `altered` of a table whose rows and indexes stay
+   where they are. Answers why it cannot be, or null. */
+const char *plan(THD *thd, const TABLE *table, TABLE *altered,
+                 const Alter_inplace_info *info, uint forms, Altering *to)
+{
+  if (info->handler_flags & ~ALTERS_IN_PLACE)
+    return ROWS_ANEW;
+  if (table->s->table_type == TABLE_TYPE_SEQUENCE || table->versioned() ||
+      altered->versioned())
+    return ROWS_ANEW;
+
+  /* The columns, and which of the old ones each of them is. */
+  struct Slot
+  {
+    uint at, length;
+  };
+  std::vector<const Field *> was;
+  std::vector<Slot> brought;
+  bool renamed= false, same= table->s->reclength == altered->s->reclength &&
+                             table->s->null_bytes == altered->s->null_bytes;
+  uint kept= 0;
+  List_iterator_fast<Create_field> all(info->alter_info->create_list);
+  for (Field **f= altered->field; *f; f++)
+  {
+    Field *field= *f;
+    const Create_field *given= all++;
+    if (!given || field->vcol_info)
+      return ROWS_ANEW;
+    const Field *old= given->field;
+    was.push_back(old);
+    /* A column that begins to number the rows has to be looked at. */
+    if (field == altered->found_next_number_field &&
+        (!old || old != table->found_next_number_field))
+      return ROWS_LOOKED_AT;
+    if (!old)
+    {
+      if (info->error_if_not_empty)
+        return ROWS_LOOKED_AT;
+      if (!one_default(field))
+        return ROWS_ANEW;
+      same= false;
+      continue;
+    }
+    kept++;
+    renamed|= cmp(&old->field_name, &field->field_name) != 0;
+    if (old->real_type() != field->real_type() ||
+        ((old->flags ^ field->flags) & UNSIGNED_FLAG) ||
+        (old->pack_length() != field->pack_length() && !grows(old, field)))
+      return ROWS_ANEW;
+    const uint from= old->offset(table->record[0]);
+    const uint at= field->offset(altered->record[0]);
+    to->moves.push_back({from, at, old->pack_length()});
+    brought.push_back({at, field->pack_length()});
+    same&= from == at && old->pack_length() == field->pack_length() &&
+           old->maybe_null() == field->maybe_null();
+    if (!old->maybe_null())
+      continue;
+    if (!field->maybe_null())
+      return ROWS_LOOKED_AT;
+    const mysup_bit bit= {(uint16_t) null_byte(old, table),
+                          (uint16_t) null_byte(field, altered), old->null_bit,
+                          field->null_bit};
+    to->bits.push_back(bit);
+    same&= bit.from == bit.to && bit.from_mask == bit.to_mask;
+  }
+  if (checks_more(thd, table, altered, renamed))
+    return ROWS_LOOKED_AT;
+  to->recasts= !same || kept != table->s->fields;
+  if (to->recasts)
+  {
+    if (forms >= FORMS_MOST)
+      return ROWS_ANEW;
+    to->row.assign(altered->record[0],
+                   altered->record[0] + altered->s->reclength);
+    for (const Slot &slot : brought)
+      std::fill_n(to->row.begin() + slot.at, slot.length, 0);
+    for (Field **f= altered->field; *f; f++)
+      if (was[(*f)->field_index] && (*f)->maybe_null())
+        to->row[null_byte(*f, altered)]&= (uchar) ~(*f)->null_bit;
+  }
+
+  /* An index is its columns, whatever it is called. */
+  const auto is= [&](const KEY &key, const KEY &old) {
+    if (key.user_defined_key_parts != old.user_defined_key_parts)
+      return false;
+    for (uint i= 0; i < key.user_defined_key_parts; i++)
+    {
+      const Field *from= was[key.key_part[i].field->field_index];
+      if (!from || from->field_index != old.key_part[i].field->field_index)
+        return false;
+    }
+    return true;
+  };
+  const uint pk= table->s->primary_key, n= table->s->keys;
+  const uint altered_pk= altered->s->primary_key;
+  if (altered_pk == MAX_KEY ||
+      !is(altered->key_info[altered_pk], table->key_info[pk]))
+    return ROWS_ANEW;
+  to->indexes.push_back(0);
+  std::vector<bool> taken(n);
+  uint fresh= 0;
+  for (uint i= 0; i < altered->s->keys; i++)
+  {
+    const KEY &key= altered->key_info[i];
+    if (i == altered_pk)
+      continue;
+    if (key.flags & HA_NOSAME)
+      return KEYS_ANEW;
+    uint old= 0;
+    while (old < n && (old == pk || taken[old] || !is(key, table->key_info[old])))
+      old++;
+    if (old < n)
+    {
+      taken[old]= true;
+      to->indexes.push_back(old < pk ? old + 1 : old);
+      continue;
+    }
+    to->indexes.push_back(n + fresh++);
+    for (uint j= 0; j < key.user_defined_key_parts; j++)
+    {
+      const KEY_PART_INFO &part= key.key_part[j];
+      if (!orderable(part) || (part.key_part_flag & HA_REVERSE_SORT))
+        return KEYS_ANEW;
+      to->parts.push_back({part.offset, (uint8_t) part.length, is_signed(part),
+                           j + 1 == key.user_defined_key_parts});
+    }
+  }
+  return nullptr;
+}
 
 /* -- the handler ------------------------------------------------------------ */
 
@@ -652,6 +883,8 @@ class ha_mysup final : public handler
   } m_place= NOWHERE;
   uint m_index= MAX_KEY;
   Place m_at;
+  /* An ALTER of the table is under way that copies nothing. */
+  bool m_altering= false;
   /* AUTO_INCREMENT values this statement was promised and has not used. */
   ulonglong m_promised_ids= 0;
   /* The statement replaces a row that it finds under a new row's key, or
@@ -1011,6 +1244,151 @@ public:
     if (table->found_next_number_field &&
         !(info->used_fields & HA_CREATE_USED_AUTO))
       info->auto_increment_value= mysup_auto_next(m_table);
+  }
+
+  /* -- altering it without a copy --------------------------------------- */
+
+  /* The server's log of what it does to tables has the number that the table
+     will have, and looks after a crash whether it does. */
+  ulonglong table_version() const override
+  {
+    return mysup_table_version(m_table) + m_altering;
+  }
+
+  /* A longer VARCHAR has the same bytes at its beginning. */
+  bool can_convert_nocopy(const Field &old,
+                          const Column_definition &wanted) const override
+  {
+    return old.real_type() == MYSQL_TYPE_VARCHAR &&
+           wanted.type_handler() == old.type_handler() &&
+           wanted.charset->eq_collation(old.charset()) &&
+           !wanted.compression_method() && !old.compression_method() &&
+           wanted.length >= old.field_length &&
+           HA_VARCHAR_PACKLENGTH(wanted.length) ==
+               HA_VARCHAR_PACKLENGTH(old.field_length);
+  }
+
+  /* Nobody waits for a new index but at the end, when the table changes. Whoever
+     asked for an ALTER at once is told that there is more to do. */
+  enum_alter_inplace_result
+  check_if_supported_inplace_alter(TABLE *altered,
+                                   Alter_inplace_info *info) override
+  {
+    Altering what;
+    if (const char *why= plan(ha_thd(), table, altered, info,
+                              (uint) mysup_table_forms(m_table), &what))
+    {
+      info->unsupported_reason= why;
+      return HA_ALTER_INPLACE_NOT_SUPPORTED;
+    }
+    if (what.parts.empty())
+      return HA_ALTER_INPLACE_INSTANT;
+    return info->alter_info->algorithm(ha_thd()) ==
+                   Alter_info::ALTER_TABLE_ALGORITHM_INSTANT
+               ? HA_ALTER_INPLACE_NOCOPY_NO_LOCK
+               : HA_ALTER_INPLACE_NO_LOCK;
+  }
+
+  bool prepare_inplace_alter_table(TABLE *altered,
+                                   Alter_inplace_info *info) override
+  {
+    Altering *to= new (ha_thd()->mem_root) Altering;
+    info->handler_ctx= to;
+    if (const char *why= plan(ha_thd(), table, altered, info,
+                              (uint) mysup_table_forms(m_table), to))
+    {
+      my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0),
+               "ALGORITHM=INPLACE", why, "ALGORITHM=COPY");
+      return true;
+    }
+    const mysup_recast recast= {table->s->reclength, to->row.data(),
+                                to->moves.data(),    to->moves.size(),
+                                to->bits.data(),     to->bits.size()};
+    if (mysup_alter_begin(store, m_table, to->recasts ? &recast : nullptr,
+                          altered->s->reclength, to->parts.data(),
+                          to->parts.size(), &to->alter) != MYSUP_OK)
+    {
+      core_failed("altering a table");
+      return true;
+    }
+    m_altering= true;
+    return false;
+  }
+
+  bool inplace_alter_table(TABLE *, Alter_inplace_info *info) override
+  {
+    const Altering *to= static_cast<Altering *>(info->handler_ctx);
+    switch (mysup_alter_fill(store, to->alter, ha_thd(), mysql_tmpdir,
+                             strlen(mysql_tmpdir))) {
+    case MYSUP_OK:
+      return false;
+    case MYSUP_KILLED:
+      print_error(HA_ERR_ABORTED_BY_USER, MYF(0));
+      return true;
+    default:
+      core_failed("making an index");
+      return true;
+    }
+  }
+
+  /* Everybody else has closed the table, where there is anything to `commit`. */
+  bool commit_inplace_alter_table(TABLE *altered, Alter_inplace_info *info,
+                                  bool commit) override
+  {
+    Altering *to= static_cast<Altering *>(info->handler_ctx);
+    if (!to || !to->alter)
+      return false;
+    if (commit)
+    {
+      const char *name= table->s->normalized_path.str;
+      ulonglong next= 0;
+      int error= wait_for_prepared(ha_thd(), name);
+      if (!error && (info->create_info->used_fields & HA_CREATE_USED_AUTO) &&
+          altered->found_next_number_field)
+        error= first_free_id(info->create_info->auto_increment_value, &next);
+      if (error)
+      {
+        print_error(error, MYF(0));
+        return true;
+      }
+      if (mysup_alter_enter(store, to->alter, name, strlen(name),
+                            to->indexes.data(), to->indexes.size(),
+                            next) != MYSUP_OK)
+      {
+        core_failed("altering a table");
+        return true;
+      }
+    }
+    mysup_alter_free(to->alter);
+    to->alter= nullptr;
+    m_altering= false;
+    return false;
+  }
+
+  /* `wish`, or what comes after the greatest value there is. 0: as it is. */
+  int first_free_id(ulonglong wish, ulonglong *next)
+  {
+    const Field *field= table->found_next_number_field;
+    uchar *row= table->record[0];
+    Place first;
+    m_index= table->s->next_number_index;
+    first_place(m_index, &first);
+    const int error= last_entry(row, first, nullptr);
+    mysup_cursor_stop(m_cursor);
+    m_place= NOWHERE;
+    if (error && error != HA_ERR_END_OF_FILE && error != HA_ERR_KEY_NOT_FOUND)
+      return error;
+    ulonglong greatest= 0;
+    if (!error)
+    {
+      const bool with_sign= !(field->flags & UNSIGNED_FLAG);
+      const longlong value= integer_at(row + field->offset(row),
+                                       field->pack_length(), with_sign);
+      greatest= with_sign && value < 0 ? 0 : (ulonglong) value;
+    }
+    *next= greatest < field->get_max_int_value()
+               ? std::max<ulonglong>(std::max(wish, greatest + 1), 1) : 0;
+    return 0;
   }
 
   /* -- a statement's beginning and end ---------------------------------- */
@@ -1758,6 +2136,7 @@ int mysup_init(void *p)
   hton->kill_query= kill_query;
   hton->close_connection= close_connection;
   hton->drop_table= drop_by_name;
+  hton->check_version= check_version;
   hton->drop_database= drop_database;
   hton->signal_ddl_recovery_done= ddl_recovery_done;
   hton->panic= stop;
