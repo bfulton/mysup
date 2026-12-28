@@ -30,14 +30,16 @@ Over ten minutes of writes on end, with a table larger than memory and four
 clients, MySup does 2.7 times InnoDB's mixed writes and 2.3 times its updates
 of a plain column.
 
-Not there yet, and M4: prepared transactions, the binary log, and statistics
-kept for the optimizer.
+Not there yet, and M4: prepared transactions, the binary log, online schema
+changes, and statistics kept for the optimizer. [`ROADMAP.md`](ROADMAP.md) has
+what is left, with three improvements to supdb.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.
 
 | where | what |
 |---|---|
+| [`ROADMAP.md`](ROADMAP.md) | what is left: the milestones, and what supdb could do better |
 | [`docs/brief.md`](docs/brief.md) | the project brief: what is decided, what is open, the design, the milestones |
 | [`docs/baselines.md`](docs/baselines.md) | M0: the goal as registered, what InnoDB measures, what that changes in the brief |
 | [`docs/supdb-rows.md`](docs/supdb-rows.md) | supdb alone on sysbench's rows, against InnoDB's own code |
