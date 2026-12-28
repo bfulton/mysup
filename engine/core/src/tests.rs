@@ -4,7 +4,7 @@
 use super::*;
 use crate::testing::{Small, IMAGE, WIDTHS};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 /// The server: a session is a pointer to one of these.
 #[derive(Default)]
@@ -12,6 +12,7 @@ struct Client {
     killed: AtomicBool,
     began: AtomicU32,
     ended: AtomicU32,
+    waits_for: AtomicUsize,
 }
 
 extern "C" fn wait_begins(session: *mut c_void, _: c_int) {
@@ -30,7 +31,15 @@ extern "C" fn die(message: *const c_char, length: usize) {
     std::process::abort();
 }
 
-const HOST: HostCalls = HostCalls { wait_begins, wait_ends, killed, log, die };
+extern "C" fn wants_to_know(_: *mut c_void) -> c_int {
+    1
+}
+extern "C" fn waits_for(session: *mut c_void, other: *mut c_void) {
+    unsafe { &*session.cast::<Client>() }.waits_for.store(other as usize, Ordering::Relaxed);
+}
+
+const HOST: HostCalls =
+    HostCalls { wait_begins, wait_ends, killed, wants_to_know, waits_for, log, die };
 const REPEATABLE: c_int = 1;
 const NO_WAIT: u64 = 0;
 const PLAIN: WantOf = WantOf { lock: 0, skip: 0, wait_ms: NO_WAIT };
@@ -171,7 +180,7 @@ fn a_statement_goes_through_the_line() {
         mysup_savepoint_undo(trx, &savepoint);
         mysup_savepoint_release(trx, &savepoint);
         assert_eq!(get(cursor, trx, &PLAIN, 2), Ok(B));
-        assert_eq!(mysup_trx_commit(trx), OK);
+        assert_eq!(mysup_trx_commit(trx, 0), OK);
         assert_eq!((mysup_rows(table, null()), mysup_trx_locks(trx)), (2, 0));
 
         // Through an index, and the last of it.
@@ -214,7 +223,7 @@ fn a_statement_goes_through_the_line() {
         assert_eq!(get(cursor, trx, &EXCLUSIVE, 1), Ok(A));
         let (key, runs) = (A.key(of), A.runs(of));
         let deleted = mysup_delete(table, trx, key.as_ptr(), key.len(), runs.as_ptr(), runs.len());
-        assert_eq!((deleted, mysup_trx_commit(trx)), (OK, OK));
+        assert_eq!((deleted, mysup_trx_commit(trx, 0)), (OK, OK));
         assert_eq!(mysup_auto_reserve(table, 1, 1, 5, 127), 1);
         mysup_auto_raise(table, 9, 1, 1, 127);
         assert_eq!(mysup_auto_next(table), 10);
@@ -279,7 +288,10 @@ fn each_refusal_has_its_answer() {
         let cursors = [mysup_cursor_open(table), mysup_cursor_open(table)];
         let begin = |trx| mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX);
         begin(a);
-        assert_eq!((insert(table, a, &A), insert(table, a, &B), mysup_trx_commit(a)), (OK, OK, OK));
+        assert_eq!(
+            (insert(table, a, &A), insert(table, a, &B), mysup_trx_commit(a, 0)),
+            (OK, OK, OK)
+        );
 
         begin(a);
         begin(b);
@@ -315,10 +327,10 @@ fn each_refusal_has_its_answer() {
         let (key, runs) = (A.key(of), A.runs(of));
         let delete =
             |trx| mysup_delete(table, trx, key.as_ptr(), key.len(), runs.as_ptr(), runs.len());
-        assert_eq!((delete(b), mysup_trx_commit(b)), (OK, OK));
+        assert_eq!((delete(b), mysup_trx_commit(b, 0)), (OK, OK));
         assert_eq!(get(cursors[0], a, &EXCLUSIVE, 1), Err(CHANGED));
         assert_eq!(get(cursors[0], a, &PLAIN, 1), Err(UNDONE));
-        assert_eq!(mysup_trx_commit(a), UNDONE);
+        assert_eq!(mysup_trx_commit(a, 0), UNDONE);
 
         // A view from before a table was made.
         begin(a);
@@ -420,6 +432,103 @@ fn a_panic_does_not_cross() {
         assert_eq!(get(cursor, trx, &PLAIN, 1), Err(OK));
         mysup_cursor_close(cursor);
         mysup_trx_free(trx);
+        mysup_table_close(table);
+    }
+}
+
+#[test]
+fn two_phases_go_through_the_line() {
+    extern "C" fn each(to: *mut c_void, name: *const u8, len: usize) {
+        unsafe { &mut *to.cast::<Vec<Vec<u8>>>() }.push(unsafe { bytes(name, len) }.to_vec());
+    }
+    let mut server = Server::new("phases");
+    let name = "./d/t";
+    let mut table = server.table(name);
+    let (p, n) = at(name);
+    let client = Client::default();
+    let session = std::ptr::from_ref(&client).cast_mut().cast::<c_void>();
+    let begin = |trx: *const Trx| unsafe { mysup_trx_begin(trx, REPEATABLE, 0, u64::MAX) };
+    let prepared = |server: &Server, most: usize| {
+        let mut all: Vec<Vec<u8>> = Vec::new();
+        let n = unsafe {
+            mysup_prepared(server.store, most, each, std::ptr::from_mut(&mut all).cast())
+        };
+        assert_eq!(n, all.len());
+        all
+    };
+    let decide = |server: &Server, name: &[u8], commit: c_int| unsafe {
+        mysup_decide(server.store, name.as_ptr(), name.len(), commit)
+    };
+    unsafe {
+        // Between the server and its engines: the word comes from another thread.
+        let trx = server.session(&client);
+        begin(trx);
+        assert_eq!(insert(table, trx, &A), OK);
+        assert_eq!(mysup_trx_is_prepared(trx), 0);
+        assert_eq!(mysup_trx_prepare(trx, b"1".as_ptr(), 1, 0), OK, "{}", said());
+        assert_eq!(mysup_trx_is_prepared(trx), 1);
+        assert_eq!(mysup_trx_prepare(trx, b"1".as_ptr(), 1, 0), ERR);
+        assert_eq!((prepared(&server, 9).len(), mysup_rows(table, null())), (0, 0));
+        assert_eq!(mysup_table_wait(server.store, p, n, null_mut(), 0), OK);
+        let there = trx as usize;
+        std::thread::spawn(move || mysup_trx_commit_in_order(there as *const Trx)).join().unwrap();
+        assert_eq!((mysup_reach(server.store, 0), mysup_rows(table, null())), (OK, 1));
+        assert_eq!(mysup_trx_commit(trx, 0), OK, "{}", said());
+
+        // The client's own, which outlives its session.
+        begin(trx);
+        assert_eq!(insert(table, trx, &B), OK);
+        assert_eq!(mysup_trx_prepare(trx, b"xa".as_ptr(), 2, 1), OK);
+        mysup_trx_commit_in_order(trx);
+        mysup_trx_free(trx);
+        assert_eq!(prepared(&server, 9), Vec::<Vec<u8>>::new(), "it had the word");
+        assert_eq!(mysup_rows(table, null()), 2);
+        for commit in [0, 1] {
+            let trx = server.session(&client);
+            begin(trx);
+            let row = Small { id: 3 + commit as u32, ..A };
+            assert_eq!(insert(table, trx, &row), OK);
+            assert_eq!(mysup_trx_prepare(trx, b"xa".as_ptr(), 2, 1), OK);
+            mysup_trx_free(trx);
+            assert_eq!(prepared(&server, 1), [b"xa"]);
+            assert!(prepared(&server, 1).is_empty());
+            // Its table stays, and its row is locked, by nobody who has a session.
+            assert_eq!(mysup_table_wait(server.store, p, n, null_mut(), 20), TIMEOUT);
+            client.killed.store(true, Ordering::Relaxed);
+            assert_eq!(mysup_table_wait(server.store, p, n, session, 60_000), KILLED);
+            client.killed.store(false, Ordering::Relaxed);
+            assert_eq!(mysup_table_drop(server.store, p, n), ERR);
+            assert!(said().contains("a prepared XA transaction"), "{}", said());
+            // Found again by a store that is opened anew.
+            mysup_table_close(table);
+            let (dir, len) = at(server.dir.to_str().unwrap());
+            assert_eq!(mysup_stop(server.store), OK, "{}", said());
+            assert_eq!(mysup_start(dir, len, &HOST, &mut server.store), OK, "{}", said());
+            assert_eq!(mysup_table_open(server.store, p, n, &mut table), OK);
+            assert_eq!(prepared(&server, 9), [b"xa"]);
+            assert_eq!(
+                (decide(&server, b"nobody", 1), decide(&server, b"xa", commit)),
+                (ABSENT, OK)
+            );
+            assert_eq!((decide(&server, b"xa", 1), mysup_reach(server.store, 1)), (ABSENT, OK));
+            assert_eq!(mysup_rows(table, null()), 2 + commit as u64);
+        }
+
+        // Who waits is told of whom.
+        let other = Client::default();
+        let (a, b) = (server.session(&client), server.session(&other));
+        let cursor = mysup_cursor_open(table);
+        begin(a);
+        begin(b);
+        assert_eq!(get(cursor, a, &EXCLUSIVE, 1), Ok(A));
+        let want = WantOf { wait_ms: 20, ..EXCLUSIVE };
+        assert_eq!(get(cursor, b, &want, 1), Err(TIMEOUT));
+        assert_eq!(other.waits_for.load(Ordering::Relaxed), session as usize);
+        mysup_cursor_close(cursor);
+        mysup_trx_free(a);
+        mysup_trx_free(b);
+        assert_eq!(mysup_table_drop(server.store, p, n), OK, "{}", said());
+        assert_eq!(mysup_table_wait(server.store, p, n, null_mut(), 0), ABSENT);
         mysup_table_close(table);
     }
 }

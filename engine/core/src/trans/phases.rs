@@ -38,8 +38,7 @@ struct Session {
     phase: Phase,
     name: Vec<u8>,
     own: bool,
-    /// Whether the store has to know of it: it is the client's own, or has
-    /// changed something.
+    /// Whether the store has to know of it: it has changed something.
     known: bool,
     changes: Changes,
 }
@@ -153,7 +152,7 @@ impl Model {
                 let name = format!("{}", self.names).into_bytes();
                 let own = self.dice.one_in(3);
                 let session = &mut self.sessions[i];
-                session.known = own || session.trans.has_changes();
+                session.known = session.trans.has_changes();
                 session.trans.prepare(&name, own).unwrap();
                 (session.name, session.own, session.phase) = (name, own, Phase::Prepared);
                 self.did("prepared");
@@ -168,7 +167,7 @@ impl Model {
                 self.sessions[i].trans.commit_and(sync).unwrap();
                 self.settle(i);
             }
-            (Phase::Prepared, 6) if self.sessions[i].own => {
+            (Phase::Prepared, 6) if self.sessions[i].own && self.sessions[i].known => {
                 let gone = std::mem::replace(&mut self.sessions[i].trans, self.home.trans());
                 drop(gone);
                 let session = &mut self.sessions[i];

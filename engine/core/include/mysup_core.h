@@ -32,7 +32,7 @@ extern "C" {
 #define MYSUP_DUPLICATE 2    /* the key has a row. It is locked, and nothing
                                 was put */
 #define MYSUP_EXISTS 3       /* there is a table of that name */
-#define MYSUP_ABSENT 4       /* there is no table of that name */
+#define MYSUP_ABSENT 4       /* there is nothing of that name */
 
 #define MYSUP_ERR (-1)       /* mysup_last_error has why */
 #define MYSUP_TIMEOUT (-2)   /* the lock was not free in time */
@@ -48,7 +48,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 6u
+#define MYSUP_ABI_VERSION 7u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -68,14 +68,20 @@ enum { MYSUP_WAIT_ROW= 0, MYSUP_WAIT_COMMIT= 1 };
 enum { MYSUP_LOG_NOTE= 0, MYSUP_LOG_WARNING= 1, MYSUP_LOG_ERROR= 2 };
 
 /* The server, as far as the core has something to ask of it. `session` is
-   what mysup_trx_new was given. The first three are called in the thread that
-   has the session, the others in any, and none with a lock of the core's
-   held. */
+   what mysup_trx_new was given. Those that have one are called in the thread
+   that has the session, the others in any. None is called with a lock of the
+   core's held but waits_for, which must not come back to the core. */
 typedef struct mysup_host
 {
   void (*wait_begins)(void *session, int what);
   void (*wait_ends)(void *session, int what);
   int (*killed)(void *session);
+  /* Whether waits_for is to be called. */
+  int (*wants_to_know)(void *session);
+  /* The session waits for a row that `other` has, or is to have before it.
+     `other` does not end while this runs. Said of everybody who is before it,
+     as the wait begins and whenever somebody goes in front. */
+  void (*waits_for)(void *session, void *other);
   void (*log)(int level, const char *message, size_t length);
   void (*die)(const char *message, size_t length); /* does not return */
 } mysup_host;
@@ -148,13 +154,15 @@ size_t mysup_index_prefix(const mysup_table *table, size_t i, uint8_t out[5]);
 /* -- transactions ------------------------------------------------------
 
    A mysup_trx is a session's, for one transaction after another. All calls
-   with it but mysup_trx_kill come from whichever thread has the session. */
+   with it but mysup_trx_kill and mysup_trx_commit_in_order come from whichever
+   thread has the session. */
 typedef struct mysup_trx mysup_trx;
 
 enum { MYSUP_READ_COMMITTED= 0, MYSUP_REPEATABLE_READ= 1 };
 
 mysup_trx *mysup_trx_new(const mysup_store *store, void *session);
-/* Undoes what is open. */
+/* Undoes what is open. What is prepared for the client stays prepared, for
+   mysup_decide. */
 void mysup_trx_free(mysup_trx *trx);
 /* From any thread: a wait looks whether the session was killed, now or as it
    begins. */
@@ -169,13 +177,57 @@ void mysup_trx_begin(const mysup_trx *trx, int isolation, int alone,
    on. The view ends with it at READ COMMITTED. */
 void mysup_trx_statement(const mysup_trx *trx, int undo);
 /* Answers when it is on the device. After any other answer nothing of it is
-   there. The transaction is over either way. */
-int mysup_trx_commit(const mysup_trx *trx);
+   there. The transaction is over either way. Of one that is prepared, see
+   below. */
+int mysup_trx_commit(const mysup_trx *trx, int sync);
 void mysup_trx_rollback(const mysup_trx *trx);
+
+/* The transaction in two phases. After MYSUP_OK it is on the device under this
+   name, and a commit of it cannot fail: the store does it, now or when it is
+   next opened, or stops the server. After any other answer it is as it was.
+   `own`: it is the client's own two-phase commit, and outlives the session. One
+   that has changed nothing is not kept.
+
+   Then either mysup_trx_rollback, or mysup_trx_commit. That answers when others
+   can see the changes and, if it is to `sync` or the transaction is the client's
+   own, when they are on the device. Otherwise a crash may leave the transaction
+   prepared, and whoever wrote down that it commits says so again, by
+   mysup_decide, until mysup_reach has answered. */
+int mysup_trx_prepare(const mysup_trx *trx, const uint8_t *name,
+                      size_t name_len, int own);
+/* Commits are made in the order of these calls, and nothing is waited for:
+   mysup_trx_commit has to follow, and then waits. From any thread, while the
+   session waits for it. After this mysup_trx_rollback commits too. Nothing,
+   for a transaction that is not prepared. */
+void mysup_trx_commit_in_order(const mysup_trx *trx);
 /* Take the view now, and not at the first plain read. */
 int mysup_trx_view(const mysup_trx *trx);
 /* Locks held. */
 uint64_t mysup_trx_locks(const mysup_trx *trx);
+
+int mysup_trx_is_prepared(const mysup_trx *trx);
+
+/* Prepared transactions without a session: found when the store was opened, or
+   left behind. The names of up to `most`, one call of `each` a name, and how
+   many. They are told once each, until a call answers fewer than `most`; the
+   next one begins anew. */
+size_t mysup_prepared(const mysup_store *store, size_t most,
+                      void (*each)(void *arg, const uint8_t *name,
+                                   size_t name_len),
+                      void *arg);
+/* Commit one, or roll it back; on the device when this answers. MYSUP_ABSENT
+   where there is none of that name. One whose session is just ending is waited
+   for. */
+int mysup_decide(const mysup_store *store, const uint8_t *name,
+                 size_t name_len, int commit);
+/* Every commit that was made or put in order before this call is to be seen when
+   it answers, and on the device if it is to `sync`. */
+int mysup_reach(const mysup_store *store, int sync);
+/* Wait until no transaction that is prepared for a client has changed the table,
+   but no longer than `most_ms`: MYSUP_TIMEOUT, or MYSUP_KILLED. Before that the
+   table can be neither dropped nor replaced. `session` may be null. */
+int mysup_table_wait(const mysup_store *store, const char *name,
+                     size_t name_len, void *session, uint64_t most_ms);
 
 /* Plain numbers, that can be forgotten without a word. */
 typedef struct mysup_savepoint

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use crate::buffer::Batch;
 use crate::dict;
 use crate::key::Key;
-use crate::locks::Owner;
+use crate::locks::{Owner, Refused};
 use crate::store::Work;
 
 const PART: usize = 1 << 20;
@@ -220,6 +220,10 @@ pub struct Registry {
 /// about to leave it behind.
 const LEAVING: Duration = Duration::from_secs(10);
 
+fn have_changed(known: &HashMap<Vec<u8>, Known>, table: u32) -> bool {
+    known.values().any(|k| k.tables.contains(&table))
+}
+
 impl Registry {
     fn known(&self) -> MutexGuard<'_, HashMap<Vec<u8>, Known>> {
         self.known.lock().unwrap()
@@ -279,7 +283,31 @@ impl Registry {
 
     /// Whether one of them has changed a table.
     pub fn have_changed(&self, table: u32) -> bool {
-        self.known().values().any(|k| k.tables.contains(&table))
+        have_changed(&self.known(), table)
+    }
+
+    /// Wait until none of them has changed a table, but no longer than `most`.
+    /// `stop` is asked now and then.
+    pub fn wait_for(
+        &self,
+        table: u32,
+        most: Duration,
+        stop: impl Fn() -> bool,
+    ) -> Result<(), Refused> {
+        const ASK: Duration = Duration::from_millis(100);
+        let began = Instant::now();
+        let mut known = self.known();
+        while have_changed(&known, table) {
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Err(Refused::Timeout);
+            }
+            known = self.changed.wait_timeout(known, left.min(ASK)).unwrap().0;
+            if stop() {
+                return Err(Refused::Killed);
+            }
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

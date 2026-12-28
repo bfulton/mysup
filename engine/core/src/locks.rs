@@ -53,13 +53,25 @@ pub enum For {
 }
 
 /// Whoever a wait is made for. Nothing of the lock table is held while any of
-/// these runs.
+/// these runs, but for `waits_for`.
 pub trait Client: Send {
     fn killed(&self) -> bool {
         false
     }
     fn wait_begins(&self, _: For) {}
     fn wait_ends(&self, _: For) {}
+    /// What others know its session by: not 0, if there is one.
+    fn session(&self) -> usize {
+        0
+    }
+    /// Whether it is to be told whom it waits for.
+    fn wants_to_know(&self) -> bool {
+        false
+    }
+    /// It waits for this session, which does not end while this runs: the part of
+    /// the lock table with the key is held for that, so this must not come back
+    /// here.
+    fn waits_for(&self, _: usize) {}
 }
 
 /// How a request may wait.
@@ -73,6 +85,8 @@ pub struct Patience<'a> {
 /// Somebody who holds locks: a transaction.
 pub struct Owner {
     id: u64,
+    /// The session it is of, or 0.
+    session: Mutex<usize>,
     sleep: Mutex<Sleep>,
     wake: Condvar,
 }
@@ -90,12 +104,20 @@ struct Sleep {
 impl Owner {
     /// `id` is nobody else's.
     pub fn new(id: u64) -> Owner {
-        Owner { id, sleep: Mutex::default(), wake: Condvar::new() }
+        Owner { id, session: Mutex::new(0), sleep: Mutex::default(), wake: Condvar::new() }
     }
 
-    pub fn another() -> Owner {
+    pub fn another(session: usize) -> Owner {
         static OWNERS: AtomicU64 = AtomicU64::new(1);
-        Owner::new(OWNERS.fetch_add(1, Ordering::Relaxed))
+        let owner = Owner::new(OWNERS.fetch_add(1, Ordering::Relaxed));
+        *owner.session.lock().unwrap() = session;
+        owner
+    }
+
+    /// Its session ends, and it does not. When this returns nobody uses the
+    /// session any more.
+    pub fn leave(&self) {
+        *self.session.lock().unwrap() = 0;
     }
 
     pub fn id(&self) -> u64 {
@@ -246,7 +268,7 @@ impl Locks {
         self.counts.waits.fetch_add(1, Ordering::Relaxed);
         patience.client.wait_begins(For::Row);
         race!();
-        let end = self.wait(owner, began, patience);
+        let end = self.wait(owner, key, began, patience);
         race!();
         let granted = end.is_ok() || !self.leave(owner, key);
         race!();
@@ -287,6 +309,8 @@ impl Locks {
         *owner.sleep() = Sleep { waits: true, stirred: true, ..Sleep::default() };
         let waiter = Waiter { owner: owner.clone(), mode };
         if raises {
+            // Those in the queue wait for this one too now, and are to say so.
+            lock.queue.iter().for_each(|w| w.owner.tell(|s| s.stirred = true));
             lock.queue.push_front(waiter);
         } else {
             lock.queue.push_back(waiter);
@@ -298,7 +322,13 @@ impl Locks {
     }
 
     /// Sleep until the lock is granted, or there is no more waiting for it.
-    fn wait(&self, owner: &Owner, began: Instant, patience: &Patience) -> Result<(), Refused> {
+    fn wait(
+        &self,
+        owner: &Owner,
+        key: &[u8],
+        began: Instant,
+        patience: &Patience,
+    ) -> Result<(), Refused> {
         let mut sleep = owner.sleep();
         loop {
             if sleep.granted {
@@ -312,6 +342,9 @@ impl Locks {
                 if patience.client.killed() {
                     return Err(Refused::Killed);
                 }
+                if patience.client.wants_to_know() {
+                    self.tell_of(owner, key, patience.client);
+                }
                 sleep = owner.sleep();
                 continue;
             }
@@ -320,6 +353,26 @@ impl Locks {
                 return Err(Refused::Timeout);
             }
             sleep = owner.wake.wait_timeout(sleep, left).unwrap().0;
+        }
+    }
+
+    /// Tell a client of everybody who has the lock or is to have it before
+    /// `owner`.
+    fn tell_of(&self, owner: &Owner, key: &[u8], client: &dyn Client) {
+        let shard = self.shard(key);
+        let Some(lock) = shard.get(key) else {
+            return;
+        };
+        let Some(at) = lock.queue.iter().position(|w| w.owner.id == owner.id) else {
+            return;
+        };
+        let before = lock.queue.iter().take(at).map(|w| &w.owner);
+        for other in lock.holders().chain(before).filter(|o| o.id != owner.id) {
+            // Its locks go before its session does, unless it has left it.
+            let session = other.session.lock().unwrap();
+            if *session != 0 {
+                client.waits_for(*session);
+            }
         }
     }
 

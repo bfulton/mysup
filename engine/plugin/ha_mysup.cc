@@ -28,8 +28,14 @@
 #include "table.h"
 #include "field.h"
 #include "log.h"
+#include "mysqld.h"
 
 #include "mysup_core.h"
+
+/* The server's, for engines: of replicas that apply in parallel. It has them in
+   no header. */
+extern "C" int thd_need_wait_reports(const MYSQL_THD thd);
+extern "C" int thd_rpl_deadlock_check(MYSQL_THD thd, MYSQL_THD other);
 
 namespace {
 
@@ -243,6 +249,22 @@ uint64_t patience(THD *thd)
   return seconds * 1000;
 }
 
+/* The server names a transaction by the number of its query, and those begin at 1
+   with each start. A log inside another engine goes on over a start. After a
+   crash the server then takes a transaction that never came to the log for
+   an older one that did, by the same name, and has us commit it (12.3.4). So where
+   the log is kept that way the number is one that was never there: at the
+   server's start, the time in microseconds. */
+ulonglong first_number;
+Atomic_counter<ulonglong> next_number;
+
+void name_anew(THD *thd)
+{
+  XID &name= thd->transaction->implicit_xid;
+  if (opt_binlog_engine_hton && name.get_my_xid() < first_number)
+    name.set(next_number++);
+}
+
 /* A statement is about to use a table: the session's transaction, begun and
    known to the server, or null after an error the client has been told. */
 mysup_trx *begin(THD *thd)
@@ -268,9 +290,10 @@ mysup_trx *begin(THD *thd)
                     "not SERIALIZABLE", MYF(0));
     return nullptr;
   }
-  if (thd->transaction->xid_state.is_explicit_XA())
+  if (thd->transaction->xid_state.is_explicit_XA() && !mysup_hton->prepare)
   {
-    unsupported("no XA transactions yet");
+    unsupported("no XA transactions, as the server was running when the plugin "
+                "was loaded: load it at the server's start");
     return nullptr;
   }
   mysup_trx *trx= trx_of(thd);
@@ -283,12 +306,120 @@ mysup_trx *begin(THD *thd)
   trans_register_ha(thd, false, mysup_hton, 0);
   if (!alone)
     trans_register_ha(thd, true, mysup_hton, 0);
+  name_anew(thd);
   mysup_trx_begin(trx,
                   isolation == ISO_REPEATABLE_READ ? MYSUP_REPEATABLE_READ
                                                    : MYSUP_READ_COMMITTED,
                   alone, THDVAR(thd, max_transaction_bytes));
   return trx;
 }
+
+/* A transaction's name in the store: what the server knows it by. */
+struct Name
+{
+  uchar bytes[2 + 8 + XIDDATASIZE];
+  size_t length;
+
+  explicit Name(const XID &xid)
+  {
+    const size_t data= xid.gtrid_length + xid.bqual_length;
+    bytes[0]= (uchar) xid.gtrid_length;
+    bytes[1]= (uchar) xid.bqual_length;
+    int8store(bytes + 2, (longlong) xid.formatID);
+    memcpy(bytes + 10, xid.data, data);
+    length= 10 + data;
+  }
+
+  static void read(const uint8_t *from, size_t length, XID *xid)
+  {
+    DBUG_ASSERT(length == size_t(10) + from[0] + from[1]);
+    xid->set((long) sint8korr(from + 2), (const char *) from + 10, from[0],
+             (const char *) from + 10 + from[0], from[1]);
+  }
+};
+
+/* Where the server keeps its log inside another engine, that log is on the
+   device only once that engine says so. What it has of a transaction must be
+   there before the transaction is here: it can be repeated from the log, and
+   the log not from it. */
+void log_first()
+{
+  if (opt_binlog_engine_hton && opt_binlog_engine_hton->flush_logs)
+    opt_binlog_engine_hton->flush_logs(opt_binlog_engine_hton);
+}
+
+int prepare(THD *thd, bool all)
+{
+  mysup_trx *trx= trx_of(thd);
+  /* Of a statement inside a transaction there is nothing to promise. */
+  if (!trx || !ends_all(thd, all))
+    return 0;
+  /* XA COMMIT ... ONE PHASE has the client's name and is not in the client's
+     hands: the server's log has it by the server's. */
+  const bool own= thd->transaction->xid_state.is_explicit_XA() &&
+                  thd_sql_command(thd) == SQLCOM_XA_PREPARE;
+  const Name name(own ? *thd->transaction->xid_state.get_xid()
+                      : thd->transaction->implicit_xid);
+  switch (mysup_trx_prepare(trx, name.bytes, name.length, own)) {
+  case MYSUP_OK:
+    return 0;
+  case MYSUP_UNDONE:
+    return HA_ERR_ROLLBACK;
+  default:
+    return core_failed("preparing a commit");
+  }
+}
+
+/* In whatever thread writes the server's log, for one transaction of it after
+   another. */
+void commit_ordered(THD *thd, bool)
+{
+  mysup_trx *trx= trx_of(thd);
+  /* A log inside another engine gets the transaction only after this. Then
+     commit() does it all. */
+  if (trx && !opt_binlog_engine_hton)
+    mysup_trx_commit_in_order(trx);
+}
+
+/* The server would forget what its log has up to now. */
+void commit_checkpoint_request(void *cookie)
+{
+  if (mysup_reach(store, 1) == MYSUP_OK)
+    commit_checkpoint_notify_ha(cookie);
+}
+
+/* The prepared transactions nobody has in hand, for the server to decide or to
+   show to its clients: as many as there is room for, and the others when it asks
+   again. */
+int recover(XID *list, uint room)
+{
+  auto each= [](void *to, const uint8_t *name, size_t length) {
+    Name::read(name, length, (*static_cast<XID **>(to))++);
+  };
+  return (int) mysup_prepared(store, room, each, &list);
+}
+
+/* X/Open's answers. The server only looks whether it is the first. */
+enum { X_DONE= 0, X_ERROR= -3, X_UNKNOWN= -4 };
+
+int decide(const XID &xid, bool commit)
+{
+  log_first();
+  const Name name(xid);
+  switch (mysup_decide(store, name.bytes, name.length, commit)) {
+  case MYSUP_OK:
+    return X_DONE;
+  case MYSUP_ABSENT:
+    return X_UNKNOWN;
+  default:
+    /* The server goes by this, and not by the answer. */
+    core_failed("deciding an XA transaction");
+    return X_ERROR;
+  }
+}
+
+int commit_by_xid(XID *xid) { return decide(*xid, true); }
+int rollback_by_xid(XID *xid) { return decide(*xid, false); }
 
 int commit(THD *thd, bool all)
 {
@@ -300,7 +431,16 @@ int commit(THD *thd, bool all)
     mysup_trx_statement(trx, 0);
     return 0;
   }
-  switch (mysup_trx_commit(trx)) {
+  /* A log in files has said that this commits, and is read again after a crash
+     until commit_checkpoint_request has its answer. One inside another engine is
+     done with the transaction as soon as this returns. And with no log the
+     server keeps a file for two engines at once, but does not look into it
+     after a crash, and rolls back whatever it finds prepared (12.3.4). */
+  const bool sync= mysup_trx_is_prepared(trx) &&
+                   (opt_binlog_engine_hton || !opt_bin_log);
+  if (sync)
+    log_first();
+  switch (mysup_trx_commit(trx, sync)) {
   case MYSUP_OK:
     return 0;
   case MYSUP_UNDONE:
@@ -386,8 +526,28 @@ int close_connection(THD *thd)
 
 /* -- tables by name -------------------------------------------------------- */
 
+/* A transaction that is prepared for a client holds no metadata lock once its
+   session is gone. So whoever would change or drop a table waits here for those
+   that have changed it, as for a row. */
+int wait_for_prepared(THD *thd, const char *name)
+{
+  switch (mysup_table_wait(store, name, strlen(name), thd,
+                           thd ? patience(thd) : 0)) {
+  case MYSUP_TIMEOUT:
+    return HA_ERR_LOCK_WAIT_TIMEOUT;
+  case MYSUP_KILLED:
+    return HA_ERR_ABORTED_BY_USER;
+  case MYSUP_ERR:
+    return core_failed("waiting for prepared transactions");
+  default:
+    return 0;
+  }
+}
+
 int drop_by_name(handlerton *, const char *name)
 {
+  if (int error= wait_for_prepared(current_thd, name))
+    return error;
   switch (mysup_table_drop(store, name, strlen(name))) {
   case MYSUP_OK:
     return 0;
@@ -429,6 +589,19 @@ extern "C" int is_killed(void *session)
   return thd_kill_level(static_cast<THD *>(session)) != THD_IS_NOT_KILLED;
 }
 
+extern "C" int wants_to_know(void *session)
+{
+  return thd_need_wait_reports(static_cast<THD *>(session));
+}
+
+/* On a replica one transaction can wait for another that is to be committed
+   after it. The server then stops the other. */
+extern "C" void waits_for(void *session, void *other)
+{
+  thd_rpl_deadlock_check(static_cast<THD *>(session),
+                         static_cast<THD *>(other));
+}
+
 extern "C" void log_message(int level, const char *message, size_t length)
 {
   const int n= (int) length;
@@ -449,7 +622,8 @@ extern "C" void die(const char *message, size_t length)
   abort();
 }
 
-const mysup_host host= {wait_begins, wait_ends, is_killed, log_message, die};
+const mysup_host host= {wait_begins, wait_ends,   is_killed, wants_to_know,
+                        waits_for,   log_message, die};
 
 /* -- the handler ------------------------------------------------------------ */
 
@@ -760,6 +934,9 @@ public:
     }
     /* TRUNCATE makes the table again over the one that is there. */
     const bool again= thd_sql_command(ha_thd()) == SQLCOM_TRUNCATE;
+    if (again)
+      if (int error= wait_for_prepared(ha_thd(), name))
+        return error;
     switch (mysup_table_create(store, name, strlen(name), widths, n,
                                info->auto_increment_value, again)) {
     case MYSUP_OK:
@@ -842,6 +1019,18 @@ public:
   {
     if (type != F_UNLCK)
     {
+      switch (thd_sql_command(thd)) {
+      case SQLCOM_ALTER_TABLE:
+      case SQLCOM_CREATE_INDEX:
+      case SQLCOM_DROP_INDEX:
+      case SQLCOM_OPTIMIZE:
+        /* What they copy is to have everything that will be committed. */
+        if (int error= wait_for_prepared(thd, table->s->normalized_path.str))
+          return error;
+        break;
+      default:
+        break;
+      }
       /* The copy behind ALTER TABLE locks the new table without a word to
          store_lock. */
       if (type == F_WRLCK)
@@ -1546,10 +1735,18 @@ int mysup_init(void *p)
   stat_vars[n].value= NullS;
   stat_vars[n].type= SHOW_LONG;
 
+  next_number= first_number= my_hrtime().val;
+
   handlerton *hton= mysup_hton= static_cast<handlerton *>(p);
   hton->create= create_handler;
   hton->flags= HTON_CAN_RECREATE | HTON_TEMPORARY_NOT_SUPPORTED |
                HTON_NO_PARTITION;
+  hton->prepare= prepare;
+  hton->recover= recover;
+  hton->commit_by_xid= commit_by_xid;
+  hton->rollback_by_xid= rollback_by_xid;
+  hton->commit_ordered= commit_ordered;
+  hton->commit_checkpoint_request= commit_checkpoint_request;
   hton->commit= commit;
   hton->rollback= rollback;
   hton->savepoint_offset= sizeof(mysup_savepoint);

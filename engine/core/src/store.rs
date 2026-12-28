@@ -619,7 +619,7 @@ impl Store {
                 work.tables.push(table.ok_or_else(absent)?.clone());
             }
         }
-        let owner = Arc::new(Owner::another());
+        let owner = Arc::new(Owner::another(0));
         let at_once = Patience { most: Duration::ZERO, weight: 0, client: &Nobody };
         let locked: Vec<Key> = work.buffer.changed().cloned().collect();
         for key in &locked {
@@ -697,6 +697,9 @@ impl Store {
         if old.is_some() && !replace {
             return Err(Refusal::Exists);
         }
+        if let Some(old) = &old {
+            self.may_go(old)?;
+        }
         let next = first + widths.len() as u32;
         let indexes = (first..next).zip(widths).map(|(id, w)| Index::new(id, *w)).collect();
         let table = Table::new(indexes, auto);
@@ -723,6 +726,7 @@ impl Store {
     pub fn drop_table(&self, name: &str) -> Result<(), Refusal> {
         let _defining = self.defining.lock().unwrap();
         let table = self.table(name).ok_or(Refusal::Absent)?;
+        self.may_go(&table)?;
         let mut writes = vec![Write::Delete(dict::table_key(name))];
         drop_writes(&table, &mut writes);
         self.must_write(writes)?;
@@ -741,6 +745,7 @@ impl Store {
         }
         let mut writes = Vec::new();
         for (name, table) in &gone {
+            self.may_go(table)?;
             writes.push(Write::Delete(dict::table_key(name)));
             drop_writes(table, &mut writes);
         }
@@ -748,6 +753,14 @@ impl Store {
         self.names().tables.retain(|name, _| !gone.contains_key(name));
         for table in gone.values() {
             self.purge.add(table);
+        }
+        Ok(())
+    }
+
+    /// Whether nobody was promised anything about the table.
+    fn may_go(&self, table: &Table) -> Res<()> {
+        if self.prepared.have_changed(table.primary().id) {
+            return Err("a prepared XA transaction has changed the table".to_string());
         }
         Ok(())
     }

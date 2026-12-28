@@ -14,12 +14,13 @@ Tables that are read and written in transactions as InnoDB's are: row locks,
 READ COMMITTED and REPEATABLE READ, savepoints, deadlocks found, and a COMMIT
 that is on the device when it answers. [`docs/m3.md`](../docs/m3.md) says what a
 client gets, where that differs from InnoDB, and how it is done;
-[`docs/m1.md`](../docs/m1.md) has the reads.
+[`docs/m1.md`](../docs/m1.md) has the reads. It commits in two phases with the
+server's binary log or another engine, and takes XA transactions
+([`docs/m4.md`](../docs/m4.md)).
 
 What it does not do yet:
 
-- **SERIALIZABLE, XA transactions, two-phase commit** with the binary log or
-  another engine. The first two are refused.
+- **SERIALIZABLE**, which is refused.
 - **Read backward.** A descending order is read forward and sorted by the
   server. `MAX()` of an index finds the last key by halving the range.
 - **Add an index in place.** `CREATE INDEX` is the server's copy of the
@@ -108,6 +109,7 @@ python3 engine/test.py /opt/servers/mariadb-12.3.4      # the plugin in a server
 python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statements
 python3 engine/tests/crowd.py /opt/servers/mariadb-12.3.4    # many sessions at once
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
+python3 engine/tests/phases.py /opt/servers/mariadb-12.3.4 engine/build xa   # and crash, and replica
 python3 engine/tests/full.py /opt/servers/mariadb-12.3.4     # its disk full
 python3 engine/tests/limited.py /opt/servers/mariadb-12.3.4  # little memory
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
@@ -155,6 +157,13 @@ the core over the file layer of supdb's own tests, which cuts the power or has
 calls fail at random moments of a workload, and compares what is then there with
 what was answered. A minute is some forty rounds; `cargo run --release -- 600`
 runs ten, and `-- fault 1009` one round alone.
+
+`tests/phases.py` is for transactions in two phases. `crash` has a debug server crash
+at each point of a commit that it has a name for, with its log in files, inside InnoDB,
+and with none but both engines: afterwards the log and the tables must agree.
+`xa` tells sessions the same about XA transactions of both engines, over disconnects and
+kills. `replica` kills a primary under load and two replicas that apply in parallel,
+and in the end all three must hold the same rows.
 
 `tests/full.py` gives the store a small filesystem, fills it to the last byte three
 times and makes room again, under three writers and two sessions that copy, rename

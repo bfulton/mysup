@@ -56,5 +56,3 @@ trx.cons_snapshot_serializable    SERIALIZABLE
 trx.level_serializable            SERIALIZABLE
 trx.level_read_uncommitted        READ UNCOMMITTED reads what is committed
 trx.level_repeatable_read         INSERT ... SELECT reads its view
-trx.xa                            XA
-trx.xa_recovery                   XA

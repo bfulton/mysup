@@ -241,7 +241,7 @@ fn checked(table: &Table, key: &[u8], which: u64, runs: &[u8], each: usize) -> R
 
 impl Trans {
     pub fn new(store: Arc<Store>, client: Box<dyn Client>) -> Trans {
-        let owner = Arc::new(Owner::another());
+        let owner = Arc::new(Owner::another(client.session()));
         let id = owner.id();
         Trans {
             store,
@@ -361,7 +361,8 @@ impl Trans {
 
     /// Promise that a commit will succeed, whatever happens until then. `name` is
     /// what the store knows the transaction by after a crash, and, if it is the
-    /// client's `own`, after its session has ended.
+    /// client's `own`, after its session has ended. One that has changed nothing
+    /// is not written down, and nobody finds it then.
     pub fn prepare(&mut self, name: &[u8], own: bool) -> Result<(), Stop> {
         self.alive()?;
         if self.promise.is_some() {
@@ -369,7 +370,7 @@ impl Trans {
         }
         self.end_view();
         let mut record = None;
-        if own || self.has_changes() {
+        if self.has_changes() {
             self.look_at_grown();
             let work = std::mem::take(&mut self.work);
             self.client.wait_begins(For::Commit);
@@ -377,13 +378,17 @@ impl Trans {
             self.client.wait_ends(For::Commit);
             self.work = work.unwrap_or_default();
             record = Some(done.map_err(Stop::Failed)?);
-        }
-        if own {
-            let tables = self.work.tables.iter().map(|t| t.primary().id).collect();
-            self.store.prepared.hold(name, own, tables);
+            if own {
+                let tables = self.work.tables.iter().map(|t| t.primary().id).collect();
+                self.store.prepared.hold(name, own, tables);
+            }
         }
         self.promise = Some(Promise { record, name: name.to_vec(), own, given: false });
         Ok(())
+    }
+
+    pub fn is_prepared(&self) -> bool {
+        self.promise.is_some()
     }
 
     /// Whether it has had the word to commit, and nobody has come for the answer.
@@ -408,6 +413,7 @@ impl Trans {
     fn decided(&mut self, commit: bool, sync: bool) -> Result<(), Stop> {
         let Promise { record, name, own, given } = self.promise.take().unwrap();
         let mut result = Ok(());
+        let known = own && record.is_some();
         if let Some(record) = record {
             if !given {
                 let work = std::mem::take(&mut self.work);
@@ -428,23 +434,24 @@ impl Trans {
         }
         race!();
         self.end();
-        if own {
+        if known {
             self.store.prepared.forget(&name);
         }
         result
     }
 
-    /// The session ends, or goes on without this transaction. If it is prepared,
-    /// and the client's own, it stays, with its locks, for whoever names it.
-    pub fn leave(&mut self) {
-        match self.promise.take_if(|p| p.own) {
+    /// The session ends. If the transaction is prepared, and the client's own, it
+    /// stays, with its locks, for whoever names it.
+    fn leave(&mut self) {
+        match self.promise.take_if(|p| p.own && !p.given) {
             Some(Promise { record: Some(record), name, own, .. }) => {
                 let work = std::mem::take(&mut self.work);
                 let tables = work.tables.iter().map(|t| t.primary().id).collect();
                 self.loose.clear();
                 self.locked_heap = 0;
                 let locked = std::mem::take(&mut self.locked);
-                let owner = std::mem::replace(&mut self.owner, Arc::new(Owner::another()));
+                let owner = self.owner.clone();
+                owner.leave();
                 self.store.prepared.leave(name, own, tables, Alone { record, work, owner, locked });
                 self.end();
             }

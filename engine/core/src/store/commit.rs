@@ -400,7 +400,7 @@ impl Store {
             let mut synced = false;
             if let Err(e) = done {
                 // Of any other kind it is known: nothing of the group is there.
-                if e.kind() != ErrorKind::Kept || self.reopen(writer) != Some(writer.group) {
+                if e.kind() != ErrorKind::Kept || self.reopen(writer, &e) != Some(writer.group) {
                     return Err(e);
                 }
                 synced = true;
@@ -434,7 +434,7 @@ impl Store {
                 self.say(writer, &format!("a sync failed, try {tries} of {TRIES}: {e}"));
                 continue;
             }
-            if self.reopen(writer) == Some(writer.group) {
+            if self.reopen(writer, &e) == Some(writer.group) {
                 break;
             }
             for (table, by) in moved(group.left()) {
@@ -519,7 +519,8 @@ impl Store {
     /// is there: whether one in doubt is, only this can tell. And that is on the
     /// device then, with every word that was answered. So where this fails, nobody
     /// may be told anything, and the server must not go on.
-    fn reopen(&self, writer: &mut Writer) -> Option<u64> {
+    fn reopen(&self, writer: &mut Writer, after: &supdb::Error) -> Option<u64> {
+        self.say(writer, &format!("the store is opened again, as it failed: {after}"));
         // Until this is let go no handle gets a reader.
         let mut readers = self.readers.lock().unwrap();
         readers.take_back();
@@ -633,7 +634,7 @@ impl Store {
             return Ok(());
         };
         if e.kind() == ErrorKind::Kept {
-            self.reopen(writer);
+            self.reopen(writer, &e);
         }
         Err(text(e))
     }

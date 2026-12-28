@@ -67,6 +67,76 @@ fn shared_goes_with_shared_and_with_nothing_else() {
     }
 }
 
+/// Whoever waits is told of everybody who is before it: those who hold the lock,
+/// those who came first, and whoever goes in front later; and not of itself, nor
+/// of one whose session is over.
+#[test]
+fn a_waiter_knows_whom_it_waits_for() {
+    struct Asks(Mutex<Vec<usize>>);
+    impl Client for &Asks {
+        fn wants_to_know(&self) -> bool {
+            true
+        }
+        fn waits_for(&self, other: usize) {
+            self.0.lock().unwrap().push(other);
+        }
+    }
+    let locks = Locks::new(4);
+    let o: Vec<_> = (0..6).map(|i| Arc::new(Owner::another(100 + i))).collect();
+    let told: Vec<_> = (0..6).map(|_| Asks(Mutex::default())).collect();
+    let knows = |i: usize, whom: &[usize]| {
+        let began = Instant::now();
+        loop {
+            let mut now = told[i].0.lock().unwrap().clone();
+            now.sort_unstable();
+            now.dedup();
+            if now == whom {
+                return;
+            }
+            assert!(began.elapsed() < LONG, "{i} knows of {now:?} and not {whom:?}");
+            thread::yield_now();
+        }
+    };
+    // 0, 1 and 5 read, and 5 has no session any more.
+    for i in [0, 1, 5] {
+        now(&locks, &o[i], b"k", S).unwrap();
+    }
+    o[5].leave();
+    let ask = |i: usize, mode: Mode, taken: Taken| {
+        let patience = Patience { most: LONG, weight: 0, client: &&told[i] };
+        assert_eq!(locks.take(&o[i], b"k", mode, &patience), Ok(taken));
+        locks.release(&o[i], b"k");
+    };
+    thread::scope(|s| {
+        s.spawn(|| ask(2, X, Taken::New));
+        waits(&o[2]);
+        knows(2, &[100, 101]);
+        s.spawn(|| ask(3, S, Taken::New));
+        waits(&o[3]);
+        knows(3, &[100, 101, 102]);
+        // 1 raises its lock, and has it before the two.
+        s.spawn(|| ask(1, X, Taken::Raised));
+        waits(&o[1]);
+        knows(1, &[100]);
+        locks.release(&o[0], b"k");
+        locks.release(&o[5], b"k");
+    });
+    knows(2, &[100, 101]);
+    assert_eq!(locks.held(), 0);
+    // Where a reader waits, one who goes in front of it is news to it.
+    told.iter().for_each(|t| t.0.lock().unwrap().clear());
+    now(&locks, &o[0], b"k", S).unwrap();
+    now(&locks, &o[1], b"k", S).unwrap();
+    thread::scope(|s| {
+        s.spawn(|| ask(2, X, Taken::New));
+        knows(2, &[100, 101]);
+        told[2].0.lock().unwrap().clear();
+        s.spawn(|| ask(1, X, Taken::Raised));
+        knows(2, &[100, 101]);
+        locks.release(&o[0], b"k");
+    });
+}
+
 /// Have each of these ask in turn for one key that `o[0]` holds, let it go,
 /// and see who gets it and in what order: each lets go of it once told to.
 fn order(first: Mode, asks: &[Mode]) -> Vec<Vec<usize>> {

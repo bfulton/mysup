@@ -45,7 +45,7 @@ use supdb::{Options, ReadAdvice, ZPages};
 use buffer::Savepoint;
 use cursor::{Cursor, Shape};
 use dict::Table;
-use locks::{Client, For, Mode, Owner};
+use locks::{Client, For, Mode, Owner, Refused};
 use store::{text, Host, Level, Refusal, Res, Store};
 use trans::{Isolation, Stop, Trans, Want};
 
@@ -64,7 +64,7 @@ const NEW_TABLE: c_int = -7;
 const FULL: c_int = -8;
 const DAMAGED: c_int = -9;
 
-const ABI_VERSION: u32 = 6;
+const ABI_VERSION: u32 = 7;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "26a5185c7436d9c8e6a8ce87b8480b62a7c66a62\0";
 
@@ -161,6 +161,8 @@ pub struct HostCalls {
     wait_begins: extern "C" fn(*mut c_void, c_int),
     wait_ends: extern "C" fn(*mut c_void, c_int),
     killed: extern "C" fn(*mut c_void) -> c_int,
+    wants_to_know: extern "C" fn(*mut c_void) -> c_int,
+    waits_for: extern "C" fn(*mut c_void, *mut c_void),
     log: extern "C" fn(c_int, *const c_char, usize),
     die: extern "C" fn(*const c_char, usize),
 }
@@ -201,6 +203,15 @@ impl Client for Session {
     }
     fn wait_ends(&self, what: For) {
         (self.host.wait_ends)(self.session, waited_for(what));
+    }
+    fn session(&self) -> usize {
+        self.session as usize
+    }
+    fn wants_to_know(&self) -> bool {
+        (self.host.wants_to_know)(self.session) != 0
+    }
+    fn waits_for(&self, other: usize) {
+        (self.host.waits_for)(self.session, other as *mut c_void);
     }
 }
 
@@ -732,8 +743,28 @@ pub unsafe extern "C" fn mysup_trx_statement(trx: *const Trx, undo: c_int) {
 /// # Safety
 /// As `mysup_trx_begin`.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_trx_commit(trx: *const Trx) -> c_int {
-    unsafe { (*trx).with(|trans| trans.commit().map(|()| OK)) }
+pub unsafe extern "C" fn mysup_trx_prepare(
+    trx: *const Trx,
+    name: *const u8,
+    name_len: usize,
+    own: c_int,
+) -> c_int {
+    let name = unsafe { bytes(name, name_len) };
+    unsafe { (*trx).with(|trans| trans.prepare(name, own != 0).map(|()| OK)) }
+}
+
+/// # Safety
+/// As `mysup_trx_begin`, or from another thread while the session waits for it.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_commit_in_order(trx: *const Trx) {
+    unsafe { &*trx }.with_nothing(|trans| trans.commit_in_order());
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_commit(trx: *const Trx, sync: c_int) -> c_int {
+    unsafe { (*trx).with(|trans| trans.commit_and(sync != 0).map(|()| OK)) }
 }
 
 /// # Safety
@@ -741,6 +772,90 @@ pub unsafe extern "C" fn mysup_trx_commit(trx: *const Trx) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn mysup_trx_rollback(trx: *const Trx) {
     unsafe { &*trx }.with_nothing(|trans| trans.rollback());
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_is_prepared(trx: *const Trx) -> c_int {
+    c_int::from(unsafe { (*(*trx).trans.get()).is_prepared() })
+}
+
+// -- what is prepared and has no session --
+
+/// # Safety
+/// `opened` must be open; `each` is handed `to` and bytes that are valid while it
+/// runs.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_prepared(
+    opened: *const Opened,
+    most: usize,
+    each: extern "C" fn(*mut c_void, *const u8, usize),
+    to: *mut c_void,
+) -> usize {
+    let store = unsafe { &(*opened).store };
+    let mut names = Vec::new();
+    guard_store(store, || {
+        names = store.prepared.tell(most);
+        OK
+    });
+    names.iter().for_each(|name| each(to, name.as_ptr(), name.len()));
+    names.len()
+}
+
+/// # Safety
+/// `opened` must be open and `name` valid for `name_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_decide(
+    opened: *const Opened,
+    name: *const u8,
+    name_len: usize,
+    commit: c_int,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    let name = unsafe { bytes(name, name_len) };
+    guard_store(store, || match store.decide_alone(name, commit != 0) {
+        Some(done) => done.map_or_else(fail, |()| OK),
+        None => ABSENT,
+    })
+}
+
+/// # Safety
+/// `opened` must be open.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_reach(opened: *const Opened, sync: c_int) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || store.reach(sync != 0).map_or_else(fail, |()| OK))
+}
+
+/// # Safety
+/// `opened` must be open and `name` valid for `name_len` bytes; `session` is handed
+/// back to the host, where it is not null.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_table_wait(
+    opened: *const Opened,
+    name: *const c_char,
+    name_len: usize,
+    session: *mut c_void,
+    most_ms: u64,
+) -> c_int {
+    let Opened { store, host } = unsafe { &*opened };
+    guard_store(store, || {
+        let table = match unsafe { name_of(name, name_len) } {
+            Ok(name) => store.table(name),
+            Err(why) => return fail(why),
+        };
+        let Some(table) = table else {
+            return ABSENT;
+        };
+        let killed = || !session.is_null() && (host.killed)(session) != 0;
+        let most = Duration::from_millis(most_ms);
+        match store.prepared.wait_for(table.primary().id, most, killed) {
+            Ok(()) => OK,
+            Err(Refused::Killed) => KILLED,
+            Err(_) => TIMEOUT,
+        }
+    })
 }
 
 /// # Safety
