@@ -9,7 +9,7 @@
 //! 00 t <name>   a table's indexes, the primary key's first; how often it was
 //!               altered; and its layout
 //! 00 r <id>     a table's rows and its next AUTO_INCREMENT value
-//! 00 c <id>     rows and keys of a table's indexes when last counted
+//! 00 c <id>     what is known of an index for the optimizer (`stats`)
 //! 00 d <id>     a dropped index whose keys are still to be deleted, or one that
 //!               is being made
 //! ```
@@ -20,10 +20,11 @@
 //! next value is above every one in use.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use crate::key::push_index;
 use crate::layout::Layout;
+use crate::stats::Stats;
 
 pub const FORMAT: u32 = 1;
 
@@ -103,22 +104,39 @@ pub fn long(value: &[u8]) -> Option<u64> {
 
 /// An index of a table: its number, which its keys begin with, and how many
 /// bytes the columns of a key take.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Index {
     pub id: u32,
+    /// Where each column of a key ends, counted from the first one's beginning.
+    pub ends: Vec<u16>,
     pub width: u16,
     /// The number as keys have it.
     pub prefix: Vec<u8>,
     /// The commit that made it, where that was in this run of the server and
     /// after the table was made. A view from before has a part of it.
     pub born: u64,
+    /// One for the index, whatever is altered.
+    pub stats: Arc<Stats>,
+}
+
+impl std::fmt::Debug for Index {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "index {} of {:?}", self.id, self.ends)
+    }
+}
+
+impl PartialEq for Index {
+    fn eq(&self, other: &Index) -> bool {
+        self.id == other.id && self.ends == other.ends
+    }
 }
 
 impl Index {
-    pub fn new(id: u32, width: u16) -> Index {
+    pub fn new(id: u32, ends: &[u16]) -> Index {
         let mut prefix = Vec::new();
         push_index(id, &mut prefix);
-        Index { id, width, prefix, born: 0 }
+        let width = ends.last().copied().unwrap_or(0);
+        Index { id, ends: ends.to_vec(), width, prefix, born: 0, stats: Arc::default() }
     }
 
     /// Bytes of a key of this index.
@@ -138,17 +156,6 @@ fn fitting(from: u64, offset: u64, increment: u64) -> u64 {
     }
     let steps = (from - offset).div_ceil(increment);
     steps.saturating_mul(increment).saturating_add(offset)
-}
-
-pub fn encode_counted(counted: &[Counted]) -> Vec<u8> {
-    counted.iter().flat_map(|c| [c.rows.to_le_bytes(), c.keys.to_le_bytes()].concat()).collect()
-}
-
-/// What an index held when it was last counted.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct Counted {
-    pub rows: u64,
-    pub keys: u64,
 }
 
 /// A table's AUTO_INCREMENT values.
@@ -175,7 +182,6 @@ pub struct Table {
     pub version: u64,
     pub layout: Layout,
     sums: Arc<Sums>,
-    counted: RwLock<Vec<Counted>>,
     /// The commit after which the table is as others may see it. A view from
     /// before has none of it, or a part.
     born: AtomicU64,
@@ -187,32 +193,32 @@ struct Sums {
     /// Rows committed.
     rows: AtomicI64,
     ids: Mutex<Ids>,
+    /// Bytes of a row with its key on average, and the table's rows when some were
+    /// looked at for it.
+    long: Mutex<(f64, u64)>,
 }
 
 impl Table {
     /// A table whose first AUTO_INCREMENT value is `next`.
     pub fn new(indexes: Vec<Index>, next: u64) -> Table {
-        let n = indexes.len();
         let ids = Mutex::new(Ids { next: next.max(1), saved: next.max(1) });
         Table {
             indexes,
             version: 0,
             layout: Layout::default(),
-            sums: Arc::new(Sums { rows: AtomicI64::new(0), ids }),
-            counted: RwLock::new(vec![Counted::default(); n]),
+            sums: Arc::new(Sums { rows: AtomicI64::new(0), ids, long: Mutex::default() }),
             born: AtomicU64::new(0),
         }
     }
 
     /// The table with other indexes, or with more columns.
-    pub fn altered(&self, indexes: Vec<Index>, counted: Vec<Counted>, layout: Layout) -> Table {
-        debug_assert!(indexes[0] == self.indexes[0] && counted.len() == indexes.len());
+    pub fn altered(&self, indexes: Vec<Index>, layout: Layout) -> Table {
+        debug_assert!(indexes[0] == self.indexes[0]);
         Table {
             indexes,
             version: self.version + 1,
             layout,
             sums: self.sums.clone(),
-            counted: RwLock::new(counted),
             born: AtomicU64::new(self.born()),
         }
     }
@@ -228,10 +234,11 @@ impl Table {
 
     /// The table as the dictionary keeps it.
     pub fn encode(&self) -> Vec<u8> {
-        let mut value = vec![2, self.indexes.len() as u8];
+        let mut value = vec![3, self.indexes.len() as u8];
         for index in &self.indexes {
             value.extend_from_slice(&index.id.to_le_bytes());
-            value.extend_from_slice(&index.width.to_le_bytes());
+            value.push(index.ends.len() as u8);
+            value.extend(index.ends.iter().flat_map(|end| end.to_le_bytes()));
         }
         value.extend_from_slice(&self.version.to_le_bytes());
         self.layout.encode(&mut value);
@@ -242,17 +249,33 @@ impl Table {
         let [form, n, rest @ ..] = value else {
             return None;
         };
-        if *n == 0 {
+        let mut rest = rest;
+        let mut indexes = Vec::new();
+        for _ in 0..*n {
+            let (id, more) = rest.split_at_checked(4)?;
+            // From before it was known what the columns are.
+            let (columns, more) = if *form < 3 {
+                (1, more)
+            } else {
+                more.split_first().map(|(n, more)| (*n, more))?
+            };
+            let (ends, more) = more.split_at_checked(usize::from(columns) * 2)?;
+            let ends: Vec<u16> =
+                ends.as_chunks().0.iter().map(|e| u16::from_le_bytes(*e)).collect();
+            if ends.is_empty() || !ends.is_sorted_by(|a, b| a < b) {
+                return None;
+            }
+            indexes.push(Index::new(word(id)?, &ends));
+            rest = more;
+        }
+        if indexes.is_empty() {
             return None;
         }
-        let (indexes, rest) = rest.split_at_checked(usize::from(*n) * 6)?;
-        let index =
-            |c: &[u8; 6]| Index::new(word(&c[..4]).unwrap(), u16::from_le_bytes([c[4], c[5]]));
-        let mut table = Table::new(indexes.as_chunks().0.iter().map(index).collect(), 1);
+        let mut table = Table::new(indexes, 1);
         match form {
             // From before tables could be altered.
             1 if rest.is_empty() => {}
-            2 => {
+            2 | 3 => {
                 let (version, layout) = rest.split_at_checked(8)?;
                 table.version = long(version)?;
                 table.layout = Layout::decode(layout)?;
@@ -264,6 +287,22 @@ impl Table {
 
     pub fn rows(&self) -> i64 {
         self.sums.rows.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of a row with its key, on average: zero where it is not known.
+    pub fn row_bytes(&self) -> f64 {
+        self.sums.long.lock().unwrap().0
+    }
+
+    /// Whether the table has become so much larger or smaller since rows were looked
+    /// at for that, that the others may be longer or shorter.
+    pub fn row_bytes_due(&self) -> bool {
+        let (rows, then) = (self.rows().max(0) as u64, self.sums.long.lock().unwrap().1);
+        rows > then.saturating_mul(2) || rows < then / 2
+    }
+
+    pub fn set_row_bytes(&self, bytes: f64) {
+        *self.sums.long.lock().unwrap() = (bytes, self.rows().max(0) as u64);
     }
 
     /// What is to be written with a commit after which the table has `by` rows
@@ -345,24 +384,6 @@ impl Table {
         self.sums.ids.lock().unwrap().next
     }
 
-    pub fn counted(&self) -> Vec<Counted> {
-        self.counted.read().unwrap().clone()
-    }
-
-    pub fn set_counted(&self, counted: Vec<Counted>) {
-        *self.counted.write().unwrap() = counted;
-    }
-
-    pub fn load_counted(&self, value: &[u8]) -> bool {
-        if value.len() != self.indexes.len() * 16 {
-            return false;
-        }
-        let counted =
-            |c: &[u8; 16]| Counted { rows: long(&c[..8]).unwrap(), keys: long(&c[8..]).unwrap() };
-        self.set_counted(value.as_chunks().0.iter().map(counted).collect());
-        true
-    }
-
     /// The commit that made the table, in this run of the server. A view from
     /// before it does not have the table.
     pub fn born(&self) -> u64 {
@@ -387,33 +408,42 @@ mod tests {
 
     #[test]
     fn a_table_reads_as_it_was_written() {
-        let table = Table::new(vec![Index::new(7, 4), Index::new(300, 12), Index::new(9999, 8)], 5);
+        let table = Table::new(
+            vec![Index::new(7, &[4]), Index::new(300, &[12]), Index::new(9999, &[8])],
+            5,
+        );
         table.set_born(77);
         let value = table.encode();
+        let mut layout = Vec::new();
+        table.layout.encode(&mut layout);
         let again = Table::decode(&value).unwrap();
         assert_eq!(again.indexes, table.indexes);
         assert_eq!(again.born(), 0, "older than every view of this run of the server");
         assert_eq!(again.indexes[1].prefix, [0xf0, 60]);
         assert_eq!(again.indexes[2].key_len(), 5 + 8);
-        for bad in [&value[..0], &value[..1], &value[..value.len() - 1], &[1, 0], &[2, 1]] {
+        for bad in [&value[..0], &value[..1], &value[..value.len() - 1], &[1, 0], &[3, 1]] {
             assert!(Table::decode(bad).is_none(), "{bad:?}");
         }
-        // As it was written before there were versions.
-        let old = [&[1], &value[1..value.len() - 8]].concat();
-        assert_eq!(Table::decode(&old).unwrap().indexes, table.indexes);
-        assert!(Table::decode(&old[..old.len() - 1]).is_none());
+        // As it was written before it was known what the columns are, and before there
+        // were versions.
+        let ids = [[7, 0, 0, 0, 4, 0], [44, 1, 0, 0, 12, 0], [15, 39, 0, 0, 8, 0]].concat();
+        let older = [&[2, 3][..], &ids, &value[value.len() - 8 - layout.len()..]].concat();
+        for old in [older, [&[1, 3][..], &ids].concat()] {
+            assert_eq!(Table::decode(&old).unwrap().indexes, table.indexes);
+            assert!(Table::decode(&old[..old.len() - 1]).is_none());
+        }
     }
 
     #[test]
     fn an_altered_table_counts_with_the_one_before() {
-        let table = Table::new(vec![Index::new(7, 4), Index::new(8, 4)], 5);
+        let table = Table::new(vec![Index::new(7, &[4]), Index::new(8, &[4])], 5);
         table.set_born(77);
         let moves = vec![Move { from: 0, to: 2, len: 9 }];
         let more =
             Recast { length: 9, base: vec![7; 11], moves, signs: Vec::new(), bits: Vec::new() };
         let layout = table.layout.with(more, 78).unwrap();
-        let indexes = vec![table.indexes[0].clone(), Index::new(300, 12)];
-        let other = table.altered(indexes, vec![Counted::default(); 2], layout.clone());
+        let indexes = vec![table.indexes[0].clone(), Index::new(300, &[12])];
+        let other = table.altered(indexes, layout.clone());
         assert_eq!((other.version, other.born(), other.next()), (1, 77, 5));
         table.tallied(3, 5);
         assert_eq!((other.rows(), other.reserve(1, 1, 1, 99), table.next()), (3, 5, 6));
@@ -424,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_tally_is_written_when_it_has_moved() {
-        let table = Table::new(vec![Index::new(1, 4), Index::new(2, 4)], 0);
+        let table = Table::new(vec![Index::new(1, &[4]), Index::new(2, &[4])], 0);
         assert_eq!((table.next(), table.tally(0)), (1, None), "there is no value 0");
         let (value, next) = table.tally(10).unwrap();
         assert_eq!(table.rows(), 0, "the commit is not made yet");
@@ -447,7 +477,7 @@ mod tests {
 
     #[test]
     fn values_are_given_once_and_fit() {
-        let table = || Table::new(vec![Index::new(1, 4)], 1);
+        let table = || Table::new(vec![Index::new(1, &[4])], 1);
         let t = table();
         assert_eq!([t.reserve(5, 10, 2, 999), t.reserve(5, 10, 1, 999), t.next()], [5, 25, 35]);
         // As the server: an offset above the increment is none.
@@ -479,7 +509,7 @@ mod tests {
 
     #[test]
     fn many_who_take_values_get_different_ones() {
-        let table = Table::new(vec![Index::new(1, 4)], 1);
+        let table = Table::new(vec![Index::new(1, &[4])], 1);
         let mut all: Vec<u64> = std::thread::scope(|s| {
             let take = |who: u64| {
                 let table = &table;
@@ -504,15 +534,6 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), n, "given twice");
-    }
-
-    #[test]
-    fn counts_read_as_they_were_written() {
-        let table = Table::new(vec![Index::new(1, 4), Index::new(2, 4)], 1);
-        let counted = vec![Counted { rows: 9, keys: 9 }, Counted { rows: 9, keys: 2 }];
-        assert!(table.load_counted(&encode_counted(&counted)));
-        assert_eq!(table.counted(), counted);
-        assert!(!table.load_counted(&[0; 31]) && !table.load_counted(&[]));
     }
 
     #[test]

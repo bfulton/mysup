@@ -297,10 +297,14 @@ impl Players {
         assert_eq!(self.trans[who].rows(&self.table), rows);
         let k = self.dice.roll(12) as u16;
         let run = Small { id: 0, k, g: 0, pay: 0 }.run(&self.table, 1);
+        // A key alone is looked at, and with it what is not committed.
         let twin = &self.model.twins[who];
         let state = twin.view.as_ref().unwrap_or(&self.model.state);
-        let expected = state.values().filter(|r| r.0.k == k).count() as u64;
-        assert_eq!(self.trans[who].count_run(&run, 4), Ok(expected));
+        let expected = over(state, &twin.own).values().filter(|r| r.k == k).count() as u64;
+        let said = self.trans[who].estimate(&self.table, 1, &run, past(&run).as_deref());
+        if twin.own.is_empty() {
+            assert_eq!(said, Ok(expected.max(1)));
+        }
     }
 
     fn get(&mut self, who: usize) {
@@ -662,6 +666,10 @@ impl Players {
         self.cursors = (0..players).map(|_| [cursor(&self.table), cursor(&self.table)]).collect();
         self.model.twins = (0..players).map(|_| Twin::default()).collect();
         assert_eq!(self.table.rows(), self.model.state.len() as i64, "whatever way it ended");
+        // Of itself it ends with what is known of the indexes saved.
+        let number = self.home.store.committed();
+        assert!(number - self.model.number <= u64::from(!crash));
+        self.model.number = number;
         self.note("again");
         self.check();
     }
@@ -782,7 +790,7 @@ fn a_copy_is_committed_as_it_goes() {
     assert_eq!(before.get(1, &new, &key(&new, 1), &Want::PLAIN, &mut out), Ok(true));
     drop((before, trans));
     // One that fails is dropped by the server: nothing says that it is whole.
-    home.store.create("new", &WIDTHS, 1, true).unwrap();
+    home.store.create("new", &ENDS, 1, true).unwrap();
     let new = home.store.table("new").unwrap();
     let mut trans = trans_of(&home);
     trans.begin_copy(&new, true);

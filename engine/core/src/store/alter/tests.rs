@@ -52,9 +52,11 @@ fn compare(home: &Home, table: &Table, length: usize, made: &[(usize, &[Part])])
         let more: Vec<_> = there.difference(&expected).take(4).collect();
         let less: Vec<_> = expected.difference(&there).take(4).collect();
         assert!(more.is_empty() && less.is_empty(), "index {i}: more {more:?}, less {less:?}");
-        let counted = table.counted()[*i];
-        if counted.rows > 0 {
-            assert!(counted.keys <= counted.rows, "index {i}: {counted:?}");
+        // What was put while it was filled is counted soon.
+        let (began, real) = (Instant::now(), rows.len() as u64);
+        while index.stats.rows().abs_diff(real) > 16 + real / 10 {
+            assert!(began.elapsed() < LONG, "index {i}: {} of {real}", index.stats.rows());
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     rows.len()
@@ -586,9 +588,6 @@ fn what_makes_no_table_is_refused() {
     assert_eq!(compare(&home, &now, IMAGE, &[(1, &[K])]), 11);
     let mut alter = begin(Vec::new());
     failed(alter.enter("t", &[Source::Old(0)], None), "another by now");
-    // A count of the table as it was is nobody's.
-    assert_eq!(home.store.count(&table, never), Ok(true));
-    assert_eq!(home.store.table("t").unwrap().counted().len(), 2);
 }
 
 /// A commit that was answered and that a failing sync has lost is made once more,

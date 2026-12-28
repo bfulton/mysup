@@ -7,6 +7,7 @@
 //! One thread uses a transaction at a time. The one thing others may do to it
 //! is wake it from a wait, and that they do by its `Owner`.
 
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,12 +15,12 @@ use supdb::Reader;
 
 use crate::buffer::{Change, Savepoint, NUMBER};
 use crate::dict::Table;
-use crate::key::Key;
+use crate::key::{past, Key};
 use crate::layout::{Layout, OWN};
 use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
 use crate::prepared::{Alone, Record};
 use crate::run::{says, weigh, Grown};
-use crate::store::{text, Handle, Look, Place, Store, Work};
+use crate::store::{estimate, own, text, Handle, Look, Place, Store, Work};
 
 /// How long a view is held, once a plain read has taken one. While it is held,
 /// a row that somebody changed since is not to be locked: that is a conflict.
@@ -416,7 +417,7 @@ impl Trans {
                 self.store.decide(&self.place, record, work, commit, sync || own);
             }
             self.client.wait_begins(For::Commit);
-            let answer = self.store.finish(&self.place);
+            let answer = self.store.decided(&self.place, commit);
             self.client.wait_ends(For::Commit);
             self.work = answer.work.unwrap_or_default();
             #[cfg(test)]
@@ -1113,17 +1114,37 @@ impl Trans {
         }
     }
 
-    /// Rows in a run, for an estimate: as the view has it where there is one,
-    /// and it takes none. Nothing is sorted: a row that enters a run was not in
-    /// it, and one that leaves it was.
-    pub fn count_run(&mut self, run: &[u8], width: usize) -> Result<u64, Stop> {
+    /// About how many rows have keys of an index from `from` on, and below `to` where
+    /// it is given: one at least. As the view has them where there is one, and it takes
+    /// none.
+    pub fn estimate(
+        &mut self,
+        table: &Table,
+        at: usize,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> Result<u64, Stop> {
+        let index = &table.indexes[at];
+        let (n, width) = (index.prefix.len(), usize::from(table.primary().width));
+        let end = past(&index.prefix);
+        let to = to.or(end.as_deref()).ok_or("an index past the last").map_err(str::to_string)?;
+        // What begins with the index's number, and not the end of the index.
+        let within = to.strip_prefix(&index.prefix[..]);
         let reader = match self.seen {
             Some(_) => self.view()?,
             None => self.newest()?,
         };
-        let mut rows = 0;
-        reader.read_all(run, |record| rows += weigh(record, width)).map_err(text)?;
-        Ok(rows.max(0) as u64)
+        let look = |most| {
+            let mut rows = 0;
+            let keys = reader.scan_range(from, to, most, |_, record| {
+                rows += if at == 0 { 1 } else { weigh(record, width) };
+            });
+            Ok::<_, Stop>((keys.map_err(text)?, rows.max(0) as u64))
+        };
+        let rows = table.rows().max(0) as u64;
+        let found = estimate((at, index), &from[n..], within, rows, look)?;
+        let own = own(&self.work.buffer, from, Bound::Excluded(to));
+        Ok(found.saturating_add_signed(own).max(1))
     }
 
     /// Rows of a table as this transaction would count them.

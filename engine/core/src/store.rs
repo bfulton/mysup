@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use supdb::{Db, ErrorKind, Isolation, Options, Reader, SyncPolicy, Upkeep};
 
 use crate::buffer::{Batch, Buffer};
-use crate::dict::{self, Counted, Index, Table};
+use crate::dict::{self, Index, Table};
 use crate::key::{past, Key};
 use crate::locks::{Client, Locks, Mode, Owner, Patience};
 use crate::prepared::{self, Alone, Record, Registry, Slots};
@@ -40,10 +40,14 @@ use crate::run::Run;
 mod alter;
 #[path = "store/commit.rs"]
 mod commit;
+#[path = "store/counts.rs"]
+mod counts;
 
 pub use alter::{Alter, Part, Source};
 pub use commit::Answer;
 use commit::{Job, Step, Write, Writer};
+use counts::count_all;
+pub use counts::{estimate, own};
 
 /// What went wrong, in words.
 pub type Res<T> = Result<T, String>;
@@ -284,7 +288,7 @@ pub struct Store {
     /// can wait long, behind an OPTIMIZE, and tables are opened meanwhile.
     defining: Mutex<()>,
     purge: Arc<Purge>,
-    purger: Mutex<Option<JoinHandle<()>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
     /// Commits made, and transactions in them.
     pub groups: AtomicU64,
     pub grouped: AtomicU64,
@@ -404,9 +408,12 @@ impl Store {
             if !tally.is_some_and(|t| table.load_tally(&t)) {
                 return Err(damaged(&name));
             }
-            if let Some(counted) = one(&db, &dict::counts_key(table.primary().id))? {
-                // For the optimizer: without them it goes on.
-                table.load_counted(&counted);
+            for index in &table.indexes {
+                // For the optimizer. Where there is nothing, or nothing that can be
+                // read, it is counted.
+                if let Some(saved) = one(&db, &dict::counts_key(index.id))? {
+                    let _ = index.stats.load(&saved, &index.ends);
+                }
             }
             tables.insert(name, Arc::new(table));
         }
@@ -439,7 +446,7 @@ impl Store {
                 state: Mutex::new(Dropped { ids: dropped, stop: false }),
                 wake: Condvar::new(),
             }),
-            purger: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
             groups: AtomicU64::new(0),
             grouped: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
@@ -448,18 +455,20 @@ impl Store {
         for one in found {
             store.found(one)?;
         }
-        let (weak, purge) = (Arc::downgrade(&store), store.purge.clone());
-        let thread = std::thread::Builder::new()
-            .name("mysup-purge".to_string())
-            .spawn(move || purge_all(&weak, &purge))
-            .map_err(text)?;
-        *store.purger.lock().unwrap() = Some(thread);
+        for (name, run) in
+            [("mysup-purge", purge_all as fn(&Weak<Store>, &Purge)), ("mysup-count", count_all)]
+        {
+            let (weak, purge) = (Arc::downgrade(&store), store.purge.clone());
+            let thread = std::thread::Builder::new().name(name.to_string());
+            let thread = thread.spawn(move || run(&weak, &purge)).map_err(text)?;
+            store.threads.lock().unwrap().push(thread);
+        }
         Ok(store)
     }
 
     /// Everything on the device and at rest. No call after this one may write.
     pub fn close(&self) -> Res<()> {
-        self.stop_purge();
+        self.stop_threads();
         // Values given and not used since the last commit of their table.
         let last: Vec<Write> = {
             let names = self.names();
@@ -470,15 +479,19 @@ impl Store {
             names.tables.values().filter_map(tally).collect()
         };
         let written = if last.is_empty() { Ok(()) } else { self.write(last).map(|_| ()) };
+        if written.is_ok() {
+            // Without it they are as they were a minute ago.
+            let _ = self.save_counts(true);
+        }
         // What was answered and not synced, while it can be made again where that
         // fails: the server has closed its log and will not say it once more.
         let reached = self.reach(true);
         written.and(reached).and(self.call(Job::Close).number.map(|_| ()))
     }
 
-    fn stop_purge(&self) {
+    fn stop_threads(&self) {
         self.purge.stop();
-        if let Some(thread) = self.purger.lock().unwrap().take() {
+        for thread in self.threads.lock().unwrap().drain(..) {
             let _ = thread.join();
         }
     }
@@ -486,7 +499,7 @@ impl Store {
     /// As if the process had died: nothing more is written.
     #[doc(hidden)]
     pub fn crash(&self) {
-        self.stop_purge();
+        self.stop_threads();
         if let Some(db) = self.writer.lock().unwrap().db.take() {
             db.crash();
         }
@@ -550,7 +563,11 @@ impl Store {
     /// Commit a transaction's work. When this answers it is on the device, or
     /// nothing of it is there.
     pub fn commit(&self, place: &Place, work: Box<Work>) -> Answer {
-        self.run(place, Job::Commit(work))
+        let answer = self.run(place, Job::Commit(work));
+        if let (Ok(_), Some(work)) = (&answer.number, &answer.work) {
+            work.tell();
+        }
+        answer
     }
 
     /// Write a transaction down, to be decided later whatever happens until then.
@@ -573,7 +590,7 @@ impl Store {
     }
 
     /// Give the word on a prepared transaction: a place in the line, behind
-    /// everybody who has one. Nothing is waited for. `finish` has to be called
+    /// everybody who has one. Nothing is waited for. `decided` has to be called
     /// with the same place, by any thread and at any time.
     pub fn decide(&self, place: &Place, record: Record, work: Box<Work>, commit: bool, sync: bool) {
         let job = Job::Decide { record, work, commit, sync };
@@ -594,7 +611,7 @@ impl Store {
         let Alone { record, work, owner, locked } = alone;
         let place = Place::default();
         self.decide(&place, record, work, commit, true);
-        let answer = self.finish(&place);
+        let answer = self.decided(&place, commit);
         if let Err(why) = answer.number {
             let work = answer.work.unwrap_or_default();
             let alone = Alone { record, work, owner, locked };
@@ -660,8 +677,17 @@ impl Store {
         self.finish(place)
     }
 
+    /// The answer to `decide`, whose word was to `commit` or not.
+    pub fn decided(&self, place: &Place, commit: bool) -> Answer {
+        let answer = self.finish(place);
+        if let (true, Ok(_), Some(work)) = (commit, &answer.number, &answer.work) {
+            work.tell();
+        }
+        answer
+    }
+
     /// Wait until the job that has this place is done, or do it.
-    pub fn finish(&self, place: &Place) -> Answer {
+    fn finish(&self, place: &Place) -> Answer {
         self.queue.finish(place, |jobs, answers| {
             // Those who queue behind would wait for ever for a leader that
             // is gone, and nobody knows what it left in the store.
@@ -682,13 +708,13 @@ impl Store {
         self.names().tables.get(name).cloned()
     }
 
-    /// Make a table with an index for each of `widths`, the primary key's
-    /// first, and `auto` for its first AUTO_INCREMENT value. Over a table of
-    /// that name only to `replace` it, empty.
+    /// Make a table with an index for each of `ends`, which say where each of its
+    /// columns ends in a key: the primary key's first. `auto` is its first
+    /// AUTO_INCREMENT value. Over a table of that name only to `replace` it, empty.
     pub fn create(
         &self,
         name: &str,
-        widths: &[u16],
+        ends: &[&[u16]],
         auto: u64,
         replace: bool,
     ) -> Result<(), Refusal> {
@@ -703,8 +729,8 @@ impl Store {
         if let Some(old) = &old {
             self.may_go(old)?;
         }
-        let next = first + widths.len() as u32;
-        let indexes = (first..next).zip(widths).map(|(id, w)| Index::new(id, *w)).collect();
+        let next = first + ends.len() as u32;
+        let indexes = (first..next).zip(ends).map(|(id, ends)| Index::new(id, ends)).collect();
         let table = Table::new(indexes, auto);
         let tally = [0u64, table.next()].map(u64::to_le_bytes).concat();
         let mut writes = vec![
@@ -810,62 +836,6 @@ impl Store {
         self.purge.state().ids.len()
     }
 
-    /// Count a table's indexes: their keys, and the rows under them. An
-    /// estimate, a page at a time and each page of the newest state: a view
-    /// held through it would keep what everybody else replaces.
-    /// `stop` is asked now and then: false where it said so.
-    pub fn count(&self, table: &Arc<Table>, stop: impl Fn() -> bool) -> Res<bool> {
-        const PAGE: usize = 1 << 12;
-        let handle = Handle::default();
-        let width = usize::from(table.primary().width);
-        let mut run = Run::default();
-        let mut counted = Vec::with_capacity(table.indexes.len());
-        for (i, index) in table.indexes.iter().enumerate() {
-            let mut c = Counted::default();
-            let mut from = index.prefix.clone();
-            let to = past(&index.prefix).ok_or("an index past the last")?;
-            loop {
-                if stop() {
-                    return Ok(false);
-                }
-                let mut last: Vec<u8> = Vec::new();
-                let mut names = 0;
-                run.begin(width);
-                let keys = self
-                    .handle(&handle)?
-                    .scan_range(&from, &to, PAGE, |k, v| {
-                        if last != k {
-                            last.clear();
-                            last.extend_from_slice(k);
-                            names += run.finish().len();
-                            run.begin(width);
-                        }
-                        if i > 0 {
-                            run.push(v);
-                        }
-                    })
-                    .map_err(text)?;
-                names += run.finish().len();
-                c.keys += keys as u64;
-                c.rows += if i == 0 { keys } else { names / width } as u64;
-                if keys < PAGE {
-                    break;
-                }
-                last.push(0);
-                from = last;
-            }
-            counted.push(c);
-        }
-        let value = dict::encode_counted(&counted);
-        // What was altered or dropped meanwhile has other indexes, or none.
-        let _defining = self.defining.lock().unwrap();
-        if self.names().tables.values().any(|now| Arc::ptr_eq(now, table)) {
-            self.write(vec![Write::Put(dict::counts_key(table.primary().id), value)])?;
-            table.set_counted(counted);
-        }
-        Ok(true)
-    }
-
     /// Delete some of what is left of a dropped index, from `from` on: how many
     /// keys, and whether they were the last.
     fn purge_some(
@@ -875,7 +845,7 @@ impl Store {
         from: &mut Vec<u8>,
         ask: &mut usize,
     ) -> Res<(usize, bool)> {
-        let to = past(&Index::new(id, 0).prefix).ok_or("an index past the last")?;
+        let to = past(&Index::new(id, &[]).prefix).ok_or("an index past the last")?;
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(*ask + 1);
         let found = self
             .handle(handle)?
@@ -913,8 +883,8 @@ impl Drop for Store {
 fn drop_writes(table: &Table, writes: &mut Vec<Write>) {
     let id = table.primary().id;
     writes.push(Write::Delete(dict::tally_key(id)));
-    writes.push(Write::Delete(dict::counts_key(id)));
     for index in &table.indexes {
+        writes.push(Write::Delete(dict::counts_key(index.id)));
         writes.push(Write::Put(dict::dropped_key(index.id), vec![1]));
     }
 }
@@ -952,17 +922,22 @@ impl Purge {
         }
     }
 
-    /// Wait, unless told to stop.
-    fn pause(&self, long: Duration) {
+    /// Wait. False where it is told to stop.
+    fn pause(&self, long: Duration) -> bool {
         let until = Instant::now() + long;
         let mut state = self.state();
         while !state.stop {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return;
+                return true;
             }
             state = self.wake.wait_timeout(state, left).unwrap().0;
         }
+        false
+    }
+
+    fn stops(&self) -> bool {
+        self.state().stop
     }
 }
 
@@ -1003,7 +978,7 @@ fn purge_all(store: &Weak<Store>, purge: &Purge) {
 
 /// Purge an index, unless told to stop. How many keys were deleted.
 fn purge_index(store: &Weak<Store>, purge: &Purge, id: u32) -> usize {
-    let mut from = Index::new(id, 0).prefix;
+    let mut from = Index::new(id, &[]).prefix;
     let mut ask = PURGE_BESIDE;
     let handle = Handle::default();
     let mut all = 0;

@@ -36,8 +36,8 @@ pub fn strays(home: &Home) -> Vec<Vec<u8>> {
         .tables
         .iter()
         .flat_map(|(name, t)| {
-            let id = t.primary().id;
-            [dict::table_key(name), dict::tally_key(id), dict::counts_key(id)]
+            let own = [dict::table_key(name), dict::tally_key(t.primary().id)];
+            own.into_iter().chain(t.ids().map(dict::counts_key))
         })
         .chain([dict::VERSION, dict::NEXT_ID, dict::LAST].map(|k| k.to_vec()))
         .collect();
@@ -53,7 +53,7 @@ fn a_table_is_made_renamed_and_dropped() {
     let mut home = Home::new("tables");
     let t = home.small("db/t");
     fill(&home, &t, 0..50);
-    assert_eq!(home.store.create("db/t", &WIDTHS, 1, false), Err(Refusal::Exists));
+    assert_eq!(home.store.create("db/t", &ENDS, 1, false), Err(Refusal::Exists));
     assert_eq!(home.store.rename("db/t", "db/t"), Err(Refusal::Exists));
     assert_eq!(home.store.rename("db/u", "db/v"), Err(Refusal::Absent));
     assert_eq!(home.store.drop_table("db/u"), Err(Refusal::Absent));
@@ -300,7 +300,7 @@ fn a_table_replaced_is_another_and_empty() {
     let mut before = home.trans();
     before.begin(Isolation::Repeatable, false, usize::MAX);
     before.take_view().unwrap();
-    home.store.create("t", &WIDTHS, 1, true).unwrap();
+    home.store.create("t", &ENDS, 1, true).unwrap();
     let new = home.store.table("t").unwrap();
     assert!(new.primary().id > old.primary().id);
     assert_eq!((new.rows(), home.rows(&new).len()), (0, 0));
@@ -344,38 +344,6 @@ fn counts_and_values_come_back_whatever_way_the_store_ended() {
         home.again(crash);
         let next = home.store.table("t").unwrap().next();
         assert_eq!(next, if again { value } else { value + 1 });
-    }
-}
-
-#[test]
-fn an_index_is_counted_by_its_keys_and_its_rows() {
-    let mut home = Home::new("count");
-    let t = home.small("t");
-    fill(&home, &t, 0..9_000);
-    // Rows that left their runs, and runs that lost all of theirs.
-    let mut trans = home.trans();
-    trans.begin(Isolation::Repeatable, false, usize::MAX);
-    let mut out = [0; IMAGE];
-    let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
-    for id in (0..9_000).filter(|id| id % 10 == 3 || id % 10 == 5) {
-        assert!(trans.get(1, &t, &key(&t, id), &want, &mut out).unwrap());
-        let row = Small::read(&out);
-        if id % 10 == 3 {
-            row.delete(&mut trans, &t).unwrap();
-        } else {
-            row.update(&Small { k: 700 + (id % 4) as u16, ..row }, &mut trans, &t, LONG).unwrap();
-        }
-    }
-    trans.commit().unwrap();
-    assert_eq!(home.store.count(&t, || true), Ok(false), "told to stop");
-    assert_eq!(t.counted(), [Counted::default(); 3]);
-    assert_eq!(home.store.count(&t, || false), Ok(true));
-    let expected = [(8_100, 8_100), (8_100, 10), (8_100, 2)];
-    let expected = expected.map(|(rows, keys)| Counted { rows, keys });
-    assert_eq!(t.counted(), expected);
-    for crash in [true, false] {
-        home.again(crash);
-        assert_eq!(home.store.table("t").unwrap().counted(), expected);
     }
 }
 
@@ -436,7 +404,7 @@ fn a_closed_store_says_so() {
     assert_eq!(trans.commit(), Err(Stop::Failed(CLOSED.to_string())));
     assert_eq!((trans.locks(), home.store.locks.held()), (0, 0));
     let refused = |r: Result<(), Refusal>| assert_eq!(r, Err(Refusal::Failed(CLOSED.to_string())));
-    refused(home.store.create("u", &WIDTHS, 1, false));
+    refused(home.store.create("u", &ENDS, 1, false));
     refused(home.store.rename("t", "u"));
     refused(home.store.drop_table("t"));
     assert!(home.store.table("t").is_some() && home.store.table("u").is_none());
@@ -515,7 +483,7 @@ fn tables_are_opened_while_another_is_made() {
     home.small("t");
     let busy = home.store.writer.lock().unwrap();
     std::thread::scope(|s| {
-        s.spawn(|| home.store.create("u", &WIDTHS, 1, false).unwrap());
+        s.spawn(|| home.store.create("u", &ENDS, 1, false).unwrap());
         while home.store.defining.try_lock().is_ok() {
             std::thread::yield_now();
         }

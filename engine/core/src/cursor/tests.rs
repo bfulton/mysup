@@ -175,7 +175,7 @@ fn a_known_range_is_one_page() {
 fn the_last_entry_is_the_indexs_own() {
     let home = Home::new("last");
     let low = filled(&home, 5, |id| Small { id, k: u16::MAX, g: u8::MAX, pay: 0 });
-    home.store.create("u", &WIDTHS, 1, false).unwrap();
+    home.store.create("u", &ENDS, 1, false).unwrap();
     let high = home.store.table("u").unwrap();
     let mut trans = begun(&home);
     let mut out = [0; IMAGE];

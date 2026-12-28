@@ -49,6 +49,9 @@ const uint KEY_LENGTH_TAKEN= KEY_PARTS_TAKEN * 8;
 const size_t PREFIX_ROOM= 5;
 const size_t KEY_ROOM= PREFIX_ROOM + KEY_LENGTH_TAKEN;
 
+/* What the store reads of a file at least. */
+const uint BLOCK= 4096;
+
 /* Errors of MySup's own, whose words come from get_error_message(). */
 const int MYSUP_HA_ERR_FULL= HA_ERR_LAST + 1;
 const int MYSUP_HA_ERR_CORE= HA_ERR_LAST + 2;
@@ -897,6 +900,8 @@ class ha_mysup final : public handler
   mysup_want m_want= {MYSUP_PLAIN, 0, 0};
   uint m_pk= MAX_KEY;
   uint m_dup_key= MAX_KEY;
+  /* Of what `fill_rows_per_key` has told. */
+  uint64_t m_stats_version= 0;
   struct
   {
     uchar bytes[PREFIX_ROOM];
@@ -986,6 +991,30 @@ class ha_mysup final : public handler
   void first_place(uint index, Place *to) const
   {
     to->length= put_prefix(index, to->bytes) - to->bytes;
+  }
+
+  /* The places where a range begins and before which it ends: that only if it
+     is `bounded`, and else it goes to the end of the index. False where
+     nothing can be in it. */
+  bool range_of(uint index, const key_range *start, const key_range *end,
+                Place *from, Place *to, bool *bounded) const
+  {
+    const uint prefix= m_prefix[index].length;
+    *bounded= false;
+    if (uint parts= columns(index, start))
+    {
+      place_of(index, start->key, parts, from);
+      if (start->flag == HA_READ_AFTER_KEY && !from->step_past(prefix))
+        return false;
+    }
+    else
+      first_place(index, from);
+    if (uint parts= columns(index, end))
+    {
+      place_of(index, end->key, parts, to);
+      *bounded= end->flag != HA_READ_AFTER_KEY || to->step_past(prefix);
+    }
+    return true;
   }
 
   /* What the core said, as an error of the server's. */
@@ -1178,13 +1207,16 @@ public:
         if (k->type == Key::FOREIGN_KEY)
           return unsupported("no foreign keys");
     }
-    uint16 widths[KEYS_TAKEN];
+    uint8 columns[KEYS_TAKEN];
+    uint16 ends[KEYS_TAKEN][KEY_PARTS_TAKEN], all[KEYS_TAKEN * KEY_PARTS_TAKEN];
     uint n= 1;
     for (uint i= 0; i < form->s->keys; i++)
     {
       const KEY &k= form->key_info[i];
       if (i != form->s->primary_key && (k.flags & HA_NOSAME))
         return unsupported("a unique key that is not the primary key");
+      const uint to= i == form->s->primary_key ? 0 : n++;
+      uint end= 0;
       for (uint j= 0; j < k.user_defined_key_parts; j++)
       {
         if (!orderable(k.key_part[j]))
@@ -1192,15 +1224,19 @@ public:
                              "declared NOT NULL");
         if (k.key_part[j].key_part_flag & HA_REVERSE_SORT)
           return unsupported("a key in descending order");
+        ends[to][j]= (uint16) (end+= k.key_part[j].length);
       }
-      widths[i == form->s->primary_key ? 0 : n++]= (uint16) k.key_length;
+      columns[to]= (uint8) k.user_defined_key_parts;
     }
+    uint16 *next= all;
+    for (uint i= 0; i < n; i++)
+      next= std::copy_n(ends[i], columns[i], next);
     /* TRUNCATE makes the table again over the one that is there. */
     const bool again= thd_sql_command(ha_thd()) == SQLCOM_TRUNCATE;
     if (again)
       if (int error= wait_for_prepared(ha_thd(), name))
         return error;
-    switch (mysup_table_create(store, name, strlen(name), widths, n,
+    switch (mysup_table_create(store, name, strlen(name), columns, all, n,
                                info->auto_increment_value, again)) {
     case MYSUP_OK:
       return 0;
@@ -1537,12 +1573,34 @@ public:
 
   /* -- what the optimizer asks ---------------------------------------- */
 
-  /* Rows a key of an index holds on average: 1 where it is not known. */
-  double rows_per_key(uint index) const
+  /* Tell the optimizer how many rows have the same values in the first
+     columns of each index. The primary key's columns come behind those of any
+     other index, and with all of them it is one row. The numbers are the
+     server's for all who have the table open, as InnoDB's are. */
+  void fill_rows_per_key()
   {
-    uint64_t rows= 0, keys= 0;
-    mysup_counted(m_table, core_index(index), &rows, &keys);
-    return keys ? (double) rows / (double) keys : 1.0;
+    const uint64_t now= mysup_stats_version(m_table);
+    if (now == m_stats_version)
+      return;
+    m_stats_version= now;
+    for (uint i= 0; i < table->s->keys; i++)
+    {
+      KEY &k= table->key_info[i];
+      const uint parts= k.user_defined_key_parts;
+      double runs[KEY_PARTS_TAKEN];
+      const size_t known= mysup_runs(m_table, core_index(i), runs, parts);
+      for (uint j= 0; j < k.ext_key_parts; j++)
+      {
+        double rows= 1;
+        if (j < parts && known == parts)
+          rows= runs[j];
+        else if (j < parts - 1)
+          rows= 0;              /* not known */
+        else if (j + 1 < k.ext_key_parts || j < parts)
+          rows= known ? runs[known - 1] : 1;
+        k.rec_per_key[j]= (ulong) (rows + 0.5);
+      }
+    }
   }
 
   int info(uint flag) override
@@ -1552,8 +1610,11 @@ public:
       const ha_rows rows= mysup_rows(m_table, m_trx);
       stats.records= rows;
       stats.deleted= 0;
-      stats.mean_rec_length= table->s->reclength;
-      stats.data_file_length= rows * (table->s->reclength + ref_length);
+      stats.block_size= BLOCK;
+      const double bytes= mysup_row_bytes(m_table);
+      stats.mean_rec_length=
+          bytes > 0 ? (ulong) (bytes + 0.5) : table->s->reclength + ref_length;
+      stats.data_file_length= rows * stats.mean_rec_length;
       ulonglong entry= 0;
       for (uint i= 0; i < table->s->keys; i++)
         if (i != m_pk)
@@ -1564,18 +1625,8 @@ public:
       if (!rows && !(flag & (HA_STATUS_TIME | HA_STATUS_OPEN)))
         stats.records= 1;
     }
-    if (flag & HA_STATUS_CONST)
-    {
-      for (uint i= 0; i < table->s->keys; i++)
-      {
-        KEY &k= table->key_info[i];
-        double per_key= i == m_pk ? 1.0 : rows_per_key(i);
-        for (uint j= 0; j < k.user_defined_key_parts; j++)
-          k.rec_per_key[j]= 0;
-        k.rec_per_key[k.user_defined_key_parts - 1]=
-            (ulong) (per_key < 1.0 ? 1.0 : per_key + 0.5);
-      }
-    }
+    if (flag & (HA_STATUS_VARIABLE | HA_STATUS_CONST))
+      fill_rows_per_key();
     if ((flag & HA_STATUS_AUTO) && table->found_next_number_field)
       stats.auto_increment_value= mysup_auto_next(m_table);
     if (flag & HA_STATUS_ERRKEY)
@@ -1583,36 +1634,20 @@ public:
     return 0;
   }
 
-  /* How many rows lie between two keys. One key of an index is counted,
-     which costs a lookup and reads no row. A range of an integer is
-     bounded by its width. Anything else is a guess. */
+  /* About how many rows lie between two keys. */
   ha_rows records_in_range(uint index, const key_range *low,
                            const key_range *high, page_range *) override
   {
-    const KEY &k= key(index);
-    const ha_rows all= stats.records ? stats.records : 1;
-    if (low && high && low->length == k.key_length &&
-        high->length == k.key_length && low->flag == HA_READ_KEY_EXACT &&
-        high->flag == HA_READ_AFTER_KEY &&
-        !memcmp(low->key, high->key, k.key_length))
-    {
-      if (index == m_pk)
-        return 1;
-      Place at;
-      place_of(index, low->key, k.user_defined_key_parts, &at);
-      uint64_t n= 0;
-      if (mysup_count_key(m_table, m_trx, at.bytes, at.length, &n) != MYSUP_OK)
-        return HA_POS_ERROR;
-      return n ? (ha_rows) n : 1;
-    }
-    if (ulonglong keys= keys_between(k, low, high))
-    {
-      double rows= (double) keys * (index == m_pk ? 1.0 : rows_per_key(index));
-      if (rows > (double) all)
-        return all;
-      return rows < 1.0 ? 1 : (ha_rows) (rows + 0.5);
-    }
-    return all / 10 ? all / 10 : 1;
+    Place from, to;
+    bool bounded;
+    if (!range_of(index, low, high, &from, &to, &bounded))
+      return 1;
+    uint64_t rows= 0;
+    if (mysup_estimate(m_table, m_trx, core_index(index), from.bytes,
+                       from.length, bounded ? to.bytes : nullptr, to.length,
+                       &rows) != MYSUP_OK)
+      return HA_POS_ERROR;
+    return std::min<ha_rows>(rows, std::max<ha_rows>(stats.records, 1));
   }
 
   /* -- reading by an index -------------------------------------------- */
@@ -1740,21 +1775,12 @@ public:
     m_index= active_index;
     m_place= IN_SCAN;
     const KEY &k= key(m_index);
-    const uint prefix= m_prefix[m_index].length;
     Place from, to;
-    if (uint parts= columns(m_index, start))
+    bool bounded;
+    if (!range_of(m_index, start, end, &from, &to, &bounded))
     {
-      place_of(m_index, start->key, parts, &from);
-      if (start->flag == HA_READ_AFTER_KEY && !from.step_past(prefix))
-        return HA_ERR_END_OF_FILE;
-    }
-    else
-      first_place(m_index, &from);
-    bool bounded= false;
-    if (uint parts= columns(m_index, end))
-    {
-      place_of(m_index, end->key, parts, &to);
-      bounded= end->flag != HA_READ_AFTER_KEY || to.step_past(prefix);
+      table->status= STATUS_NOT_FOUND;
+      return HA_ERR_END_OF_FILE;
     }
     seek(from, bounded ? &to : nullptr, keys_between(k, start, end));
     return next_in_range(&SSV::ha_read_key_count);
@@ -1769,11 +1795,22 @@ public:
   /* The server calls the two above by no wrapper, as it does everything
      else that reads a row: so this does what the wrapper would. A statement
      that changes several tables marks the row it has changed in `status`, and
-     passes by every later row that is not marked anew. */
+     passes by every later row that is not marked anew. ANALYZE FORMAT=JSON
+     has its times from here, and the statistics of tables and indexes theirs.
+     What the performance schema wants only the wrapper can tell it. */
   int next_in_range(ulong SSV::*counter)
   {
-    increment_statistics(counter);
+    if (m_psi)
+      return ha_index_next(table->record[0]);
+    Exec_time_tracker *const tracker= get_time_tracker();
+    if (tracker)
+      tracker->start_tracking(table->in_use);
     const int r= next_entry(table->record[0]);
+    if (tracker)
+      tracker->stop_tracking(table->in_use);
+    increment_statistics(counter);
+    if (!r)
+      update_index_statistics();
     table->status= r ? STATUS_NOT_FOUND : 0;
     return r;
   }
@@ -2097,6 +2134,18 @@ int stop(handlerton *, enum ha_panic_function what)
   return 1;
 }
 
+/* What reads take from memory, in milliseconds. The server has such numbers
+   of InnoDB from a computer of its makers': these are those, times what MySup
+   takes of InnoDB's time for the same read on one computer (docs/m4.md). */
+void costs(OPTIMIZER_COSTS *costs)
+{
+  costs->row_next_find_cost= 0.000019;
+  costs->row_lookup_cost= 0.00017;
+  costs->key_next_find_cost= 0.000083;
+  costs->key_lookup_cost= 0.00042;
+  costs->row_copy_cost= 0.000061;
+}
+
 const char STORE_DIR[]= "#mysup";
 
 int mysup_init(void *p)
@@ -2182,6 +2231,7 @@ int mysup_init(void *p)
   hton->drop_database= drop_database;
   hton->signal_ddl_recovery_done= ddl_recovery_done;
   hton->panic= stop;
+  hton->update_optimizer_costs= costs;
   return 0;
 }
 

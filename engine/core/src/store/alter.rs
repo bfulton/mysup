@@ -33,6 +33,7 @@ use crate::buffer::{Change, NUMBER};
 use crate::layout::{Layout, Recast, OWN};
 use crate::run::{HAD, HAS, ROWS};
 use crate::sorter::Sorter;
+use crate::stats::Due;
 use crate::trans::{number_of, Stop, SHORT};
 
 /// Keys put in one commit: beside others, and alone.
@@ -83,8 +84,8 @@ pub(super) struct Build {
     fresh: Vec<Fresh>,
     /// Why nothing will come of it.
     spoiled: OnceLock<String>,
-    /// What was put into each, when all is.
-    counted: OnceLock<Vec<Counted>>,
+    /// All rows are in each.
+    filled: OnceLock<()>,
     /// Runs that had been fed before they were put.
     #[cfg(test)]
     merged: AtomicU64,
@@ -379,8 +380,12 @@ impl Store {
         let fresh: Vec<Fresh> = (first..next)
             .zip(fresh)
             .map(|(id, parts)| {
-                let width = parts.iter().map(|p| u16::from(p.width)).sum();
-                Fresh { index: Index::new(id, width), parts }
+                let end = |to: &mut u16, part: &Part| {
+                    *to += u16::from(part.width);
+                    Some(*to)
+                };
+                let ends: Vec<u16> = parts.iter().scan(0, end).collect();
+                Fresh { index: Index::new(id, &ends), parts }
             })
             .collect();
         let mut writes = vec![Write::Put(dict::NEXT_ID.to_vec(), next.to_le_bytes().to_vec())];
@@ -391,7 +396,7 @@ impl Store {
             layout,
             fresh,
             spoiled: OnceLock::new(),
-            counted: OnceLock::new(),
+            filled: OnceLock::new(),
             #[cfg(test)]
             merged: AtomicU64::new(0),
         });
@@ -413,6 +418,7 @@ impl Store {
         let sorter =
             |f: &Fresh| Sorter::new(usize::from(f.index.width) + name, SORTED / fresh.len(), dir);
         let mut sorters: Vec<Sorter> = fresh.iter().map(sorter).collect();
+        let mut rows = 0;
         let handle = Handle::default();
         let mut row = vec![0; *length];
         let mut from = primary.prefix.clone();
@@ -427,6 +433,7 @@ impl Store {
             let mut take = |key: &[u8], value: &[u8]| -> Res<()> {
                 last.clear();
                 last.extend_from_slice(key);
+                rows += 1;
                 build.give_stored(value, &mut row)?;
                 for (one, sorter) in fresh.iter().zip(&mut sorters) {
                     let put = |to: &mut Vec<u8>| {
@@ -453,12 +460,13 @@ impl Store {
             from = last;
         }
         drop(handle);
-        let mut counted = Vec::with_capacity(fresh.len());
         let most = Cell::new(KEYS_BESIDE);
         for (one, sorter) in fresh.iter().zip(sorters) {
             let mut sorted = sorter.sorted().map_err(text)?;
             let mut record = vec![0; usize::from(one.index.width) + name];
-            let mut c = Counted::default();
+            let all = Due::all(rows);
+            let mut count = all.count(&one.index.ends);
+            let mut here = 0;
             let mut runs = Records::default();
             let mut open: Vec<u8> = Vec::new();
             let send = |runs: &mut Records| -> Res<bool> {
@@ -472,25 +480,31 @@ impl Store {
             };
             while sorted.next(&mut record).map_err(text)? {
                 let (columns, row) = record.split_at(one.index.width.into());
-                if c.rows == 0 || open != columns {
+                if here == 0 || open != columns {
                     let full = runs.ends.len() >= most.get() || runs.size() >= BYTES;
                     if full && send(&mut runs)? {
                         return Ok(false);
                     }
+                    if here > 0 {
+                        count.key(&open, here);
+                    }
+                    here = 0;
                     open.clear();
                     open.extend_from_slice(columns);
                     runs.push(&one.index.prefix, columns, |record| record.push(ROWS));
-                    c.keys += 1;
                 }
                 runs.more(row);
-                c.rows += 1;
+                here += 1;
+            }
+            if here > 0 {
+                count.key(&open, here);
             }
             if !runs.ends.is_empty() && send(&mut runs)? {
                 return Ok(false);
             }
-            counted.push(c);
+            one.index.stats.counted(all, count, true);
         }
-        let _ = build.counted.set(counted);
+        let _ = build.filled.set(());
         Ok(true)
     }
 
@@ -512,22 +526,17 @@ impl Store {
         // Of what it is to do nothing would come to a new index, and to an old one
         // when its keys are gone.
         self.may_go(table)?;
-        let made = match build {
-            Some(build) => build.counted.get().ok_or_else(|| failed("an index is not filled"))?,
-            None => &Vec::new(),
-        };
-        let before = table.counted();
-        let (mut all, mut counted) = (Vec::new(), Vec::new());
+        if build.is_some_and(|build| build.filled.get().is_none()) {
+            return Err(failed("an index is not filled"));
+        }
+        let mut all: Vec<Index> = Vec::new();
         for source in indexes {
-            let (index, c) = match *source {
-                Source::Old(i) => (table.indexes.get(i), before.get(i)),
-                Source::New(i) => {
-                    (build.and_then(|b| b.fresh.get(i)).map(|f| &f.index), made.get(i))
-                }
+            let index = match *source {
+                Source::Old(i) => table.indexes.get(i),
+                Source::New(i) => build.and_then(|b| b.fresh.get(i)).map(|f| &f.index),
             };
             let index = index.filter(|index| !all.contains(*index));
             all.push(index.ok_or_else(|| failed("an index that is not there, or twice"))?.clone());
-            counted.push(c.copied().unwrap_or_default());
         }
         let fresh = build.map_or(&[][..], |b| &b.fresh);
         if all.first() != Some(table.primary()) || !fresh.iter().all(|f| all.contains(&f.index)) {
@@ -536,15 +545,19 @@ impl Store {
         let gone: Vec<u32> =
             table.indexes.iter().filter(|i| !all.contains(i)).map(|i| i.id).collect();
         let id = table.primary().id;
-        let mut altered = table.altered(all, counted, recast_all(table, recast)?);
+        let mut altered = table.altered(all, recast_all(table, recast)?);
         // The rows to be recast end with this very commit.
         let put = if recast.is_some() { Write::PutNumbered } else { Write::Put };
-        let mut writes = vec![
-            put(dict::table_key(name), altered.encode()),
-            Write::Put(dict::counts_key(id), dict::encode_counted(&altered.counted())),
-        ];
-        writes.extend(gone.iter().map(|id| Write::Put(dict::dropped_key(*id), vec![1])));
-        writes.extend(fresh.iter().map(|f| Write::Delete(dict::dropped_key(f.index.id))));
+        let mut writes = vec![put(dict::table_key(name), altered.encode())];
+        for id in &gone {
+            writes.push(Write::Put(dict::dropped_key(*id), vec![1]));
+            writes.push(Write::Delete(dict::counts_key(*id)));
+        }
+        for Fresh { index, .. } in fresh {
+            writes.push(Write::Delete(dict::dropped_key(index.id)));
+            let saved = index.stats.save(true);
+            writes.extend(saved.map(|s| Write::Put(dict::counts_key(index.id), s)));
+        }
         if let Some(next) = next {
             writes.push(Write::Put(dict::tally_key(id), altered.tally_from(next)));
         }
@@ -562,6 +575,10 @@ impl Store {
         }
         if let Some(next) = next {
             altered.go_on_from(next);
+        }
+        for Fresh { index, .. } in fresh {
+            // Nobody has told it what was put while it was filled.
+            index.stats.check(&index.ends, altered.rows().max(0) as u64);
         }
         self.names().tables.insert(name.to_string(), Arc::new(altered));
         self.purge.add(gone);

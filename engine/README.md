@@ -23,8 +23,9 @@ What it does not do yet:
 - **SERIALIZABLE**, which is refused.
 - **Read backward.** A descending order is read forward and sorted by the
   server. `MAX()` of an index finds the last key by halving the range.
-- **Add an index in place.** `CREATE INDEX` is the server's copy of the
-  whole table into a new one, and nobody writes to the table meanwhile.
+- **Copy a table while others write to it.** Indexes come and go, and columns come,
+  go and get wider without a copy. What needs one, another primary key for instance,
+  holds up those who write.
 - **Take any key.** A key is made of integer columns declared `NOT NULL`,
   eight bytes at most, and the primary key is the only unique one. A table
   needs a primary key. There are no foreign keys.
@@ -110,6 +111,8 @@ python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statem
 python3 engine/tests/crowd.py /opt/servers/mariadb-12.3.4    # many sessions at once
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
 python3 engine/tests/phases.py /opt/servers/mariadb-12.3.4 engine/build xa   # and crash, and replica
+python3 engine/tests/alter.py /opt/servers/mariadb-12.3.4    # tables altered under load
+python3 engine/tests/plans.py /opt/servers/mariadb-12.3.4    # the optimizer's plans
 python3 engine/tests/full.py /opt/servers/mariadb-12.3.4     # its disk full
 python3 engine/tests/limited.py /opt/servers/mariadb-12.3.4  # little memory
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
@@ -164,6 +167,16 @@ and with none but both engines: afterwards the log and the tables must agree.
 `xa` tells sessions the same about XA transactions of both engines, over disconnects and
 kills. `replica` kills a primary under load and two replicas that apply in parallel,
 and in the end all three must hold the same rows.
+
+`tests/alter.py` alters tables. `twins` does it in random ways to one table in both
+engines, writes to them between, and compares. `load` alters a table while others move
+amounts from row to row, and none may be lost. `killed` kills the server in the middle.
+`points DEBUG_SERVER DEBUG_PLUGIN` stops a debug server dead at each step of an ALTER
+that it has a name for, with and without a binary log.
+
+`tests/plans.py` fills a shop's tables in both engines and asks random queries of one
+to three of them. Where the server reads MySup's tables in another way than InnoDB's, it
+has them read in both ways and takes the time.
 
 `tests/full.py` gives the store a small filesystem, fills it to the last byte three
 times and makes room again, under three writers and two sessions that copy, rename

@@ -29,7 +29,7 @@ fn pair(store: &Store) -> [Arc<Table>; 2] {
 /// The tables that are always there.
 pub fn make(store: &Arc<Store>) {
     for name in ["A", "B", "C"] {
-        store.create(name, &WIDTHS, 1, false).unwrap();
+        store.create(name, &ENDS, 1, false).unwrap();
     }
     let mut trans = begin(store, Isolation::Repeatable);
     for table in pair(store) {
@@ -413,7 +413,7 @@ fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
             (0, _) if is_new => {
                 next.insert(fresh.clone(), 0);
                 begins(&next);
-                ddl(store.create(&fresh, &WIDTHS, 1, false))
+                ddl(store.create(&fresh, &ENDS, 1, false))
             }
             (1, Some(old)) => {
                 next.remove(&old);
@@ -429,7 +429,7 @@ fn definer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
             (3, Some(old)) => {
                 next.insert(old.clone(), 0);
                 begins(&next);
-                ddl(store.create(&old, &WIDTHS, 1, true))
+                ddl(store.create(&old, &ENDS, 1, true))
             }
             (4, Some(old)) if now[&old] == 0 => {
                 let n = 1 + dice.roll(1500) as u32;

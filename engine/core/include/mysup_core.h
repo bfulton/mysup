@@ -48,7 +48,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 8u
+#define MYSUP_ABI_VERSION 9u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -122,13 +122,15 @@ int mysup_settle(const mysup_store *store);
    Each of these calls is one commit, on the device when it answers. */
 typedef struct mysup_table mysup_table;
 
-/* An index for each of `widths`, the bytes its columns take, the primary
-   key's first. `next` is the first AUTO_INCREMENT value, 0 or 1 where nothing
-   else was asked for. MYSUP_EXISTS, unless `replace`: then the table of that
-   name goes, and this one, empty, takes its place in the same commit. */
+/* The primary key and the other indexes, in this order: how many columns each
+   has, and, of one index behind the other, where each column ends in a key.
+   `next` is the first AUTO_INCREMENT value, 0 or 1 where nothing else was asked
+   for. MYSUP_EXISTS, unless `replace`: then the table of that name goes, and
+   this one, empty, takes its place in the same commit. */
 int mysup_table_create(const mysup_store *store, const char *name,
-                       size_t name_len, const uint16_t *widths,
-                       size_t n_indexes, uint64_t next, int replace);
+                       size_t name_len, const uint8_t *columns,
+                       const uint16_t *ends, size_t n_indexes, uint64_t next,
+                       int replace);
 /* The space comes back later, from a thread of the core's own. */
 int mysup_table_drop(const mysup_store *store, const char *name,
                      size_t name_len);
@@ -424,13 +426,21 @@ uint64_t mysup_auto_next(const mysup_table *table);
 
 /* Rows committed, and with a transaction its own on top. */
 uint64_t mysup_rows(const mysup_table *table, const mysup_trx *trx);
-/* What mysup_analyze last counted of an index: zeros before the first. */
-void mysup_counted(const mysup_table *table, size_t index, uint64_t *rows,
-                   uint64_t *keys);
-/* Rows under one key of a secondary index, for an estimate. Takes no view. */
-int mysup_count_key(const mysup_table *table, const mysup_trx *trx,
-                    const uint8_t *run, size_t run_len, uint64_t *rows);
-/* Count the rows and the keys of every index. */
+/* Bytes of a row with its key on average: zero where it is not known. */
+double mysup_row_bytes(const mysup_table *table);
+/* Another number whenever what mysup_runs answers has changed. */
+uint64_t mysup_stats_version(const mysup_table *table);
+/* Rows that have the same values in the first column of an index, on average,
+   in the first two, and so on: for as many as are known, `n` at most. Answers
+   how many: 0 where nothing is known. */
+size_t mysup_runs(const mysup_table *table, size_t index, double *runs,
+                  size_t n);
+/* About how many rows have keys from `from` on and below `to`, or to the end of
+   the index where that is null: one at least. Takes no view. */
+int mysup_estimate(const mysup_table *table, const mysup_trx *trx, size_t index,
+                   const uint8_t *from, size_t from_len, const uint8_t *to,
+                   size_t to_len, uint64_t *rows);
+/* Count the keys of every index, and the rows under them. */
 int mysup_analyze(const mysup_table *table, const mysup_trx *trx);
 /* Compare every row with every index, in the transaction's view. `keys_of`
    writes a row's primary key and its keys in the secondary indexes, the latter

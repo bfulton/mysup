@@ -73,6 +73,8 @@ mod reserve;
 mod run;
 #[path = "../../src/sorter.rs"]
 mod sorter;
+#[path = "../../src/stats.rs"]
+mod stats;
 #[path = "../../src/store.rs"]
 mod store;
 #[path = "../../src/testing.rs"]
@@ -88,7 +90,7 @@ use std::time::{Duration, Instant};
 
 use journal::Journal;
 use store::{Host, Level, Store};
-use testing::{Dice, WIDTHS};
+use testing::{Dice, ENDS};
 
 /// What the store says to the server.
 struct Server;
@@ -170,7 +172,7 @@ fn birth(root: &Path, seed: u64) {
         let session = cutfs::watch(&[&dir]);
         session.cut_at(step);
         let store = open(&dir.join("store"), &options, "new");
-        store.create("A", &WIDTHS, 1, false).unwrap();
+        store.create("A", &ENDS, 1, false).unwrap();
         store.crash();
         drop(store);
         if !session.taken() {
@@ -182,7 +184,7 @@ fn birth(root: &Path, seed: u64) {
         drop(session);
         let store = open(&dir.join("store"), &options, &what);
         if store.table("A").is_none() {
-            store.create("A", &WIDTHS, 1, false).unwrap_or_else(|why| wrong!("{what}: {why:?}"));
+            store.create("A", &ENDS, 1, false).unwrap_or_else(|why| wrong!("{what}: {why:?}"));
         }
         store.close().unwrap_or_else(|why| wrong!("{what}: {why}"));
         std::fs::remove_dir_all(&dir).unwrap();

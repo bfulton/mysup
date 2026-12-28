@@ -2,7 +2,8 @@
 //! own.
 
 use super::*;
-use crate::testing::{Small, IMAGE, WIDTHS};
+use crate::key::past;
+use crate::testing::{Small, IMAGE};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
@@ -60,6 +61,10 @@ struct Server {
     store: *mut Opened,
 }
 
+/// The columns of a table of small rows: one in each key.
+const ONES: [u8; 3] = [1; 3];
+const WIDTHS: [u16; 3] = [4, 2, 1];
+
 impl Server {
     fn new(name: &str) -> Server {
         let dir = std::env::temp_dir().join(format!("mysup-line-{name}-{}", std::process::id()));
@@ -77,7 +82,10 @@ impl Server {
     fn table(&self, name: &str) -> *const Table {
         let ((p, n), mut table) = (at(name), null());
         unsafe {
-            assert_eq!(mysup_table_create(self.store, p, n, WIDTHS.as_ptr(), 3, 1, 0), OK);
+            assert_eq!(
+                mysup_table_create(self.store, p, n, ONES.as_ptr(), WIDTHS.as_ptr(), 3, 1, 0),
+                OK
+            );
             assert_eq!(mysup_table_open(self.store, p, n, &mut table), OK);
         }
         table
@@ -211,12 +219,20 @@ fn a_statement_goes_through_the_line() {
             &mut entry,
         );
         assert_eq!((last, Small::read(&row)), (FOUND, B));
-        let (mut rows, mut keys) = (0, 0);
+        let mut rows = 0;
         let run = A.run(of, 1);
-        assert_eq!(mysup_count_key(table, trx, run.as_ptr(), run.len(), &mut rows), OK);
+        let to = past(&run).unwrap();
+        let (from, n, end) = (run.as_ptr(), run.len(), to.as_ptr());
+        assert_eq!(mysup_estimate(table, trx, 1, from, n, end, to.len(), &mut rows), OK);
+        assert_eq!(rows, 2);
+        rows = 0;
+        assert_eq!(mysup_estimate(table, trx, 1, from, n, null(), 0, &mut rows), OK);
         assert_eq!((rows, mysup_analyze(table, trx)), (2, OK));
-        mysup_counted(table, 1, &mut rows, &mut keys);
-        assert_eq!((rows, keys), (2, 1));
+        assert_ne!(mysup_stats_version(table), 0);
+        let mut runs = [0.0; 2];
+        assert_eq!(mysup_runs(table, 1, runs.as_mut_ptr(), 2), 1);
+        assert_eq!((runs, mysup_runs(table, 0, runs.as_mut_ptr(), 0)), ([2.0, 0.0], 0));
+        assert_eq!(mysup_runs(table, 3, runs.as_mut_ptr(), 2), 0);
 
         // A row that is changed as it was read is deleted, and the counter
         // goes on.
@@ -252,8 +268,11 @@ fn tables_go_by_their_names() {
             mysup_table_close(server.table(name));
         }
         let ((t, n), (u, m), (v, l)) = (at("./a/t"), at("./a/u"), at("./b/v"));
-        assert_eq!(mysup_table_create(store, t, n, WIDTHS.as_ptr(), 3, 0, 0), EXISTS);
-        assert_eq!(mysup_table_create(store, t, n, WIDTHS.as_ptr(), 3, 0, 1), OK);
+        assert_eq!(
+            mysup_table_create(store, t, n, ONES.as_ptr(), WIDTHS.as_ptr(), 3, 0, 0),
+            EXISTS
+        );
+        assert_eq!(mysup_table_create(store, t, n, ONES.as_ptr(), WIDTHS.as_ptr(), 3, 0, 1), OK);
         assert_eq!(mysup_table_rename(store, t, n, u, m), EXISTS);
         assert_eq!(mysup_table_rename(store, v, l, u, m), ABSENT);
         assert_eq!(mysup_table_rename(store, t, n, v, l), OK);

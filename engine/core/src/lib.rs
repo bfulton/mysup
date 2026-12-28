@@ -28,6 +28,7 @@ mod queue;
 mod reserve;
 mod run;
 mod sorter;
+mod stats;
 mod store;
 #[cfg(test)]
 mod testing;
@@ -67,7 +68,7 @@ const NEW_TABLE: c_int = -7;
 const FULL: c_int = -8;
 const DAMAGED: c_int = -9;
 
-const ABI_VERSION: u32 = 8;
+const ABI_VERSION: u32 = 9;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "26a5185c7436d9c8e6a8ce87b8480b62a7c66a62\0";
 
@@ -143,8 +144,8 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 }
 
 /// # Safety
-/// `ptr` must be valid for `len` bytes, or null: then there is no room.
-unsafe fn room<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+/// `ptr` must be valid for `len` of them, or null: then there is no room.
+unsafe fn room<'a, T>(ptr: *mut T, len: usize) -> Option<&'a mut [T]> {
     (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
@@ -553,14 +554,15 @@ pub unsafe extern "C" fn mysup_stats(opened: *const Opened, out: *mut u64, n: us
 // -- tables --
 
 /// # Safety
-/// `opened` must be open, `name` valid for `name_len` bytes and `widths` for `n`
-/// numbers.
+/// `opened` must be open, `name` valid for `name_len` bytes, `columns` for `n` numbers
+/// and `ends` for as many as those say together.
 #[no_mangle]
 pub unsafe extern "C" fn mysup_table_create(
     opened: *const Opened,
     name: *const c_char,
     name_len: usize,
-    widths: *const u16,
+    columns: *const u8,
+    ends: *const u16,
     n: usize,
     next: u64,
     replace: c_int,
@@ -569,8 +571,12 @@ pub unsafe extern "C" fn mysup_table_create(
     guard_store(store, || {
         let create = || {
             let name = unsafe { name_of(name, name_len) }?;
-            let widths = unsafe { std::slice::from_raw_parts(widths, n) };
-            store.create(name, widths, next, replace != 0)
+            let columns = unsafe { std::slice::from_raw_parts(columns, n) };
+            let all = columns.iter().map(|n| usize::from(*n)).sum();
+            let mut left = unsafe { std::slice::from_raw_parts(ends, all) };
+            let mut one = |n: &u8| left.split_off(..usize::from(*n)).unwrap();
+            let ends: Vec<&[u16]> = columns.iter().map(&mut one).collect();
+            store.create(name, &ends, next, replace != 0)
         };
         create().map_or_else(refused, |()| OK)
     })
@@ -1382,33 +1388,59 @@ pub unsafe extern "C" fn mysup_rows(table: *const Table, trx: *const Trx) -> u64
     unsafe { (*(*trx).trans.get()).rows(table) }
 }
 
+/// Bytes of a row with its key on average: zero where it is not known.
+///
 /// # Safety
-/// `table` must be open, and the others valid.
+/// `table` must be valid.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_counted(
-    table: *const Table,
-    index: usize,
-    rows: *mut u64,
-    keys: *mut u64,
-) {
-    let counted = unsafe { &*table }.counted().get(index).copied().unwrap_or_default();
-    unsafe { (*rows, *keys) = (counted.rows, counted.keys) };
+pub unsafe extern "C" fn mysup_row_bytes(table: *const Table) -> f64 {
+    unsafe { &*table }.row_bytes()
+}
+
+/// Another number whenever what `mysup_runs` answers has changed.
+///
+/// # Safety
+/// `table` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_stats_version(table: *const Table) -> u64 {
+    unsafe { &*table }.indexes.iter().map(|index| index.stats.version()).sum()
 }
 
 /// # Safety
-/// As `mysup_get`.
+/// `table` must be valid, and `runs` for `n` numbers.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_count_key(
+pub unsafe extern "C" fn mysup_runs(
+    table: *const Table,
+    index: usize,
+    runs: *mut f64,
+    n: usize,
+) -> usize {
+    let known = unsafe { &*table }.indexes.get(index).map(|i| i.stats.runs(index == 0));
+    let known = known.unwrap_or_default();
+    let to = unsafe { room(runs, n) }.unwrap_or_default();
+    let n = n.min(known.len());
+    to[..n].copy_from_slice(&known[..n]);
+    n
+}
+
+/// # Safety
+/// As `mysup_get`, `from` valid for `from_len` bytes, and `to` null or valid for
+/// `to_len`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_estimate(
     table: *const Table,
     trx: *const Trx,
-    run: *const u8,
-    run_len: usize,
+    index: usize,
+    from: *const u8,
+    from_len: usize,
+    to: *const u8,
+    to_len: usize,
     rows: *mut u64,
 ) -> c_int {
     unsafe {
         (*trx).with(|trans| {
-            let width = usize::from((*table).primary().width);
-            *rows = trans.count_run(bytes(run, run_len), width)?;
+            let to = (!to.is_null()).then(|| bytes(to, to_len));
+            *rows = trans.estimate(&*table, index, bytes(from, from_len), to)?;
             Ok(OK)
         })
     }

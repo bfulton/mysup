@@ -30,9 +30,10 @@ Over ten minutes of writes on end, with a table larger than memory and four
 clients, MySup does 2.7 times InnoDB's mixed writes and 2.3 times its updates
 of a plain column.
 
-Not there yet, and M4: prepared transactions, the binary log, online schema
-changes, and statistics kept for the optimizer. [`ROADMAP.md`](ROADMAP.md) has
-what is left, with three improvements to supdb.
+Built since, and not measured whole yet: prepared transactions and the binary log,
+schema changes with writes going on, and statistics kept for the optimizer
+([`docs/m4.md`](docs/m4.md)). [`ROADMAP.md`](ROADMAP.md) has what is left, with three
+improvements to supdb.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.

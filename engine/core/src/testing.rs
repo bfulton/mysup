@@ -110,7 +110,7 @@ impl Home {
 
     /// A table of `Small` rows.
     pub fn small(&self, name: &str) -> Arc<Table> {
-        self.store.create(name, &WIDTHS, 1, false).unwrap();
+        self.store.create(name, &ENDS, 1, false).unwrap();
         self.store.table(name).unwrap()
     }
 
@@ -192,9 +192,9 @@ impl Drop for Home {
     }
 }
 
-/// The columns' widths in the primary key and the two indexes of a table of
-/// small rows.
-pub const WIDTHS: [u16; 3] = [4, 2, 1];
+/// Where the columns end in the keys of a table of small rows: the primary key and
+/// two indexes, of one column each.
+pub const ENDS: [&[u16]; 3] = [&[4], &[2], &[1]];
 pub const IMAGE: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
