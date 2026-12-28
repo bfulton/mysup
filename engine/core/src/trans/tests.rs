@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::cursor::Cursor;
 use crate::testing::*;

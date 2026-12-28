@@ -1,0 +1,640 @@
+//! The commits. Whoever leads the queue makes them here, a group at a time.
+//!
+//! supdb is told when to sync, and most of a group's jobs wait for that. One does
+//! not: the word to commit a transaction that was prepared, where the server has
+//! it in a log of its own that is on the device. It is answered as soon as others
+//! can see what it did. If the store then fails before the next sync, the
+//! transaction's record is there again, and whoever opens the store anew makes the
+//! commit once more before anybody reads.
+//!
+//! What is written can be read before it is synced. If the sync fails and the
+//! commit cannot be made in another way, somebody may have read what never was. So
+//! from then on every transaction that began before is refused, unless it was
+//! prepared.
+
+use super::*;
+
+pub(super) enum Write {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+pub(super) enum Job {
+    Commit(Box<Work>),
+    /// Written down, to be committed when somebody says so.
+    Prepare {
+        slot: u32,
+        sequence: u64,
+        name: Vec<u8>,
+        own: bool,
+        /// What its commit will take of the disk.
+        room: u64,
+        work: Box<Work>,
+    },
+    /// The word on one that was prepared: to commit it, or to forget it. `sync`
+    /// where nobody but the store will know of it.
+    Decide {
+        record: Record,
+        work: Box<Work>,
+        commit: bool,
+        sync: bool,
+    },
+    Write(Vec<Write>),
+    /// The same of what must not fail for want of room. By itself, so that no
+    /// other job takes the room it is given.
+    Must(Vec<Write>),
+    /// Nothing but a place in the line: when it is answered, all before it is
+    /// done, and on the device if it is to `sync`.
+    Reach {
+        sync: bool,
+    },
+    /// What is in supdb's memory written out, to be merged in the background.
+    Flush,
+    /// Everything written out and merged.
+    Settle,
+    Close,
+}
+
+impl Job {
+    pub fn size(&self) -> usize {
+        match self {
+            Job::Commit(work) | Job::Prepare { work, .. } | Job::Decide { work, .. } => {
+                work.buffer.size()
+            }
+            Job::Write(writes) => writes.len() * 64,
+            Job::Reach { .. } => 0,
+            // Not in one group with commits, which would wait for it.
+            Job::Must(_) | Job::Flush | Job::Settle | Job::Close => usize::MAX,
+        }
+    }
+
+    /// Whether others see a difference when it is done.
+    fn shows(&self) -> bool {
+        match self {
+            Job::Commit(_) | Job::Write(_) | Job::Must(_) => true,
+            Job::Decide { commit, .. } => *commit,
+            _ => false,
+        }
+    }
+
+    fn writes(&self) -> bool {
+        self.shows() || matches!(self, Job::Prepare { .. } | Job::Decide { .. })
+    }
+
+    /// Whether its answer says that it is on the device.
+    fn syncs(&self) -> bool {
+        match self {
+            Job::Decide { sync, .. } | Job::Reach { sync } => *sync,
+            _ => true,
+        }
+    }
+
+    /// Whether somebody was told that it would be done.
+    fn decides(&self) -> bool {
+        matches!(self, Job::Decide { .. })
+    }
+
+    /// What was lost for good when its transaction began.
+    fn began(&self) -> Option<u64> {
+        match self {
+            Job::Commit(work) | Job::Prepare { work, .. } => Some(work.began),
+            _ => None,
+        }
+    }
+
+    fn into_work(self) -> Option<Box<Work>> {
+        match self {
+            Job::Commit(work) | Job::Prepare { work, .. } | Job::Decide { work, .. } => Some(work),
+            _ => None,
+        }
+    }
+}
+
+pub struct Answer {
+    /// The commit's number.
+    pub number: Res<u64>,
+    /// A transaction's work, for its room.
+    pub work: Option<Box<Work>>,
+    /// Of one that was prepared: in how many parts it lies there.
+    pub(super) parts: u32,
+    /// Jobs that were in the group.
+    pub(super) group: usize,
+}
+
+/// A word that was answered and may be lost if the store fails.
+struct Owed {
+    record: Record,
+    commit: bool,
+}
+
+pub(super) struct Writer {
+    /// None once closed.
+    pub db: Option<Db>,
+    /// The number of the last group.
+    pub group: u64,
+    owed: Vec<Owed>,
+    run: Run,
+    record: Vec<u8>,
+    /// When a failure was logged last.
+    said: Option<Instant>,
+    pub reserve: Reserve,
+}
+
+impl Writer {
+    pub fn new(db: Db, group: u64, reserve: Reserve) -> Writer {
+        Writer {
+            db: Some(db),
+            group,
+            owed: Vec::new(),
+            run: Run::default(),
+            record: Vec::new(),
+            said: None,
+            reserve,
+        }
+    }
+
+    /// Every word that was answered is on the device.
+    fn paid(&mut self) {
+        for owed in self.owed.drain(..) {
+            self.reserve.keep(owed.record.room);
+        }
+    }
+}
+
+/// What a group does to the counts of one table.
+struct Tally {
+    table: Arc<Table>,
+    by: i64,
+    value: Vec<u8>,
+    next: u64,
+}
+
+/// The rows more that a group's jobs leave in each table.
+fn moved<'a>(jobs: impl Iterator<Item = &'a Job>) -> Vec<(Arc<Table>, i64)> {
+    let mut all: Vec<(Arc<Table>, i64)> = Vec::new();
+    for job in jobs {
+        let (work, commits) = match job {
+            Job::Commit(work) => (work, true),
+            // Its rows are not there yet, but the AUTO_INCREMENT values in them
+            // are given.
+            Job::Prepare { work, .. } => (work, false),
+            Job::Decide { work, commit, .. } => (work, *commit),
+            _ => continue,
+        };
+        for table in &work.tables {
+            let by = if commits { work.buffer.moved(table.primary().id) } else { 0 };
+            match all.iter_mut().find(|t| Arc::ptr_eq(&t.0, table)) {
+                Some(one) => one.1 += by,
+                None => all.push((table.clone(), by)),
+            }
+        }
+    }
+    all
+}
+
+/// The counts to write with a group's rows.
+fn tallies<'a>(jobs: impl Iterator<Item = &'a Job>) -> Vec<Tally> {
+    let tally = |(table, by): (Arc<Table>, i64)| {
+        let (value, next) = table.tally(by)?;
+        Some(Tally { table, by, value, next })
+    };
+    moved(jobs).into_iter().filter_map(tally).collect()
+}
+
+fn stage(db: &mut Db, writes: &[Write]) {
+    for write in writes {
+        match write {
+            Write::Put(key, value) => db.put(key, value),
+            Write::Delete(key) => db.delete(key),
+        }
+    }
+}
+
+/// Write a run anew as one record, where that is worth it. A run that cannot
+/// be read stays as it is, for its readers to say so.
+pub(super) fn fold(
+    db: &mut Db,
+    run: &mut Run,
+    record: &mut Vec<u8>,
+    key: &[u8],
+    width: usize,
+) -> bool {
+    run.begin(width);
+    let mut good = true;
+    if db.read_all(key, |r| good &= run.push(r)).is_err() || !good || !run.wants_fold() {
+        return false;
+    }
+    run.finish();
+    if run.folded(record) {
+        db.put(key, record);
+    } else {
+        db.delete(key);
+    }
+    true
+}
+
+/// A group that is being done: each job until it has its answer.
+struct Group<'a> {
+    jobs: Vec<Option<Job>>,
+    parts: Vec<u32>,
+    answers: &'a mut Answers<Answer>,
+    /// Others could see what those that are left had done, and it is gone.
+    seen_and_lost: bool,
+}
+
+impl<'a> Group<'a> {
+    fn new(jobs: Vec<Job>, answers: &'a mut Answers<Answer>) -> Group<'a> {
+        let parts = vec![0; jobs.len()];
+        let jobs = jobs.into_iter().map(Some).collect();
+        Group { jobs, parts, answers, seen_and_lost: false }
+    }
+
+    fn left(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().flatten()
+    }
+
+    fn any(&self, which: fn(&Job) -> bool) -> bool {
+        self.left().any(which)
+    }
+
+    /// Answer each job as `which` says, if it does.
+    fn answer_each(&mut self, mut which: impl FnMut(&Job) -> Option<Res<u64>>) {
+        let group = self.jobs.len();
+        for (i, slot) in self.jobs.iter_mut().enumerate() {
+            let Some(number) = slot.as_ref().and_then(&mut which) else {
+                continue;
+            };
+            let work = slot.take().and_then(Job::into_work);
+            self.answers.give(i, Answer { number, work, parts: self.parts[i], group });
+        }
+    }
+
+    /// Answer those `which` says, and let `also` see them.
+    fn answer(
+        &mut self,
+        number: &Res<u64>,
+        which: impl Fn(&Job) -> bool,
+        mut also: impl FnMut(&Job),
+    ) {
+        let group = self.jobs.len();
+        for (i, job) in self.jobs.iter_mut().enumerate() {
+            if let Some(job) = job.take_if(|job| which(job)) {
+                also(&job);
+                let (number, parts) = (number.clone(), self.parts[i]);
+                self.answers.give(i, Answer { number, work: job.into_work(), parts, group });
+            }
+        }
+    }
+}
+
+const LOST: &str = "the store failed after this transaction had begun, and what it may have \
+                    read was lost";
+
+const ROOM: &str = "the disk has no room for the transaction's changes once more, and so its \
+                    commit cannot be promised";
+
+/// Why the store could not be opened again just now.
+struct Failed {
+    /// Whether it is worth another try.
+    passes: bool,
+    why: String,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed { passes: false, why }
+    }
+}
+
+impl Store {
+    /// Do a group's jobs. In one thread at a time.
+    pub(super) fn lead(&self, jobs: Vec<Job>, answers: &mut Answers<Answer>) {
+        let mut writer = self.writer.lock().unwrap();
+        let writer = &mut *writer;
+        let mut group = Group::new(jobs, answers);
+        if group.any(|job| matches!(job, Job::Flush | Job::Settle | Job::Close)) {
+            let done = self.rest(writer, group.jobs[0].as_ref().unwrap());
+            let done = done.map(|()| self.committed());
+            group.answer(&done, |_| true, |_| {});
+            return;
+        }
+        let refills = group.any(|job| matches!(job, Job::Write(_) | Job::Must(_)));
+        let gave = self.write_group(writer, group);
+        if refills || gave {
+            writer.reserve.fill();
+        }
+    }
+
+    /// Make a group's commit, and answer everybody. Whether room was taken from
+    /// the reserve for it.
+    fn write_group(&self, writer: &mut Writer, mut group: Group) -> bool {
+        let lost = self.lost.load(Ordering::Relaxed);
+        let before = |job: &Job| job.began().is_some_and(|began| began != lost);
+        group.answer(&Err(LOST.to_string()), before, |_| {});
+        group.answer_each(|job| match job {
+            Job::Prepare { room, .. } if !writer.reserve.promise(*room) => Some(Err(ROOM.into())),
+            _ => None,
+        });
+        let unpromised = |writer: &mut Writer, job: &Job| {
+            if let Job::Prepare { room, .. } = job {
+                writer.reserve.keep(*room);
+            }
+        };
+        let (mut tries, mut gave) = (0, false);
+        let mut until = None;
+        while group.left().next().is_some() {
+            if writer.db.is_none() {
+                group.answer(&Err(CLOSED.to_string()), |_| true, |_| {});
+                break;
+            }
+            let Err(e) = self.try_group(writer, &mut group) else {
+                continue;
+            };
+            tries += 1;
+            self.say(writer, &format!("a commit failed, try {tries} of {TRIES}: {e}"));
+            // Not for those who can be told that it failed.
+            let least = |job: &Job| job.decides() || matches!(job, Job::Must(_));
+            let room = |job: &Job| match job {
+                Job::Decide { record, commit: true, .. } => record.room,
+                _ => 0,
+            };
+            let needed = group.left().map(room).sum();
+            if group.left().all(least) && writer.reserve.give(&e, needed) {
+                gave = true;
+                continue;
+            }
+            if tries < TRIES {
+                continue;
+            }
+            if std::mem::take(&mut group.seen_and_lost) {
+                self.lost.fetch_add(1, Ordering::Relaxed);
+            }
+            let failed = Err(format!("the commit failed: {e}"));
+            group.answer(&failed, |job| !job.decides(), |job| unpromised(writer, job));
+            if !group.any(Job::decides) {
+                break;
+            }
+            // The server has their transactions in its log. If this cannot be done
+            // now, the next start is to do it.
+            let now = Instant::now();
+            if now >= *until.get_or_insert(now + OPENING) {
+                let what = format!("a transaction that has to be committed cannot be: {e}");
+                self.host.die(&what);
+                group.answer(&Err(what), |_| true, |_| {});
+                break;
+            }
+            std::thread::sleep(BREATH);
+        }
+        gave
+    }
+
+    /// One commit of supdb's for what is left of the group, and those answered
+    /// whom it is enough for. Where it fails, nothing of what is left is there.
+    fn try_group(&self, writer: &mut Writer, group: &mut Group) -> supdb::Result<()> {
+        let mut number = self.committed.load(Ordering::Relaxed);
+        let writes = group.any(Job::writes);
+        if writes {
+            number += u64::from(group.any(Job::shows));
+            let tallies = tallies(group.left());
+            let done = self.stage_group(writer, group, number, &tallies);
+            let mut synced = false;
+            if let Err(e) = done {
+                // Of any other kind it is known: nothing of the group is there.
+                if e.kind() != ErrorKind::Kept || self.reopen(writer) != Some(writer.group) {
+                    return Err(e);
+                }
+                synced = true;
+            }
+            race!();
+            // Before anybody lets a lock go.
+            self.committed.store(number, Ordering::Release);
+            race!();
+            self.groups.fetch_add(1, Ordering::Relaxed);
+            let shown = group.left().filter(|job| job.shows()).count();
+            self.grouped.fetch_add(shown as u64, Ordering::Relaxed);
+            for tally in tallies {
+                tally.table.tallied(tally.by, tally.next);
+            }
+            if synced {
+                self.answer_done(writer, group, number, |_| true);
+                return Ok(());
+            }
+        }
+        self.answer_done(writer, group, number, |job| !job.syncs());
+        race!();
+        if group.left().next().is_none() {
+            return Ok(());
+        }
+        let mut tries = 0;
+        while let Err(e) = writer.db.as_mut().unwrap().sync() {
+            // It may have been about something else. The group's commit is there
+            // and is not to be made again.
+            tries += 1;
+            if e.kind() != ErrorKind::Kept && tries < TRIES {
+                self.say(writer, &format!("a sync failed, try {tries} of {TRIES}: {e}"));
+                continue;
+            }
+            if self.reopen(writer) == Some(writer.group) {
+                break;
+            }
+            for (table, by) in moved(group.left()) {
+                table.untallied(by);
+            }
+            group.seen_and_lost |= writes;
+            return Err(e);
+        }
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        writer.paid();
+        self.answer_done(writer, group, number, |_| true);
+        Ok(())
+    }
+
+    /// Answer jobs that are done.
+    fn answer_done(
+        &self,
+        writer: &mut Writer,
+        group: &mut Group,
+        number: u64,
+        which: impl Fn(&Job) -> bool,
+    ) {
+        group.answer(&Ok(number), which, |job| {
+            if let Job::Decide { record, commit, sync, .. } = job {
+                if *sync {
+                    writer.reserve.keep(record.room);
+                } else {
+                    writer.owed.push(Owed { record: *record, commit: *commit });
+                }
+                self.slots.give_back(record.slot);
+            }
+        });
+    }
+
+    fn stage_group(
+        &self,
+        writer: &mut Writer,
+        group: &mut Group,
+        number: u64,
+        tallies: &[Tally],
+    ) -> supdb::Result<()> {
+        writer.group += 1;
+        let db = writer.db.as_mut().unwrap();
+        db.put(dict::LAST, &dict::encode_last(number, writer.group));
+        for tally in tallies {
+            db.put(&dict::tally_key(tally.table.primary().id), &tally.value);
+        }
+        for (job, parts) in group.jobs.iter_mut().zip(&mut group.parts) {
+            match job {
+                Some(Job::Commit(work)) => work.buffer.stage(number, db),
+                Some(Job::Prepare { slot, sequence, name, own, work, .. }) => {
+                    *parts = prepared::write(db, *slot, *sequence, name, *own, work);
+                }
+                Some(Job::Decide { record, work, commit, .. }) => {
+                    if *commit {
+                        work.buffer.stage(number, db);
+                    }
+                    record.delete(db);
+                }
+                Some(Job::Write(writes) | Job::Must(writes)) => stage(db, writes),
+                Some(Job::Reach { .. } | Job::Flush | Job::Settle | Job::Close) | None => {}
+            }
+        }
+        // After every change of the group: a fold is of the run as it is then.
+        let folds = group.left().flat_map(|job| match job {
+            Job::Commit(work) | Job::Decide { work, commit: true, .. } => &work.folds[..],
+            _ => &[],
+        });
+        let mut folds: Vec<&(Key, usize)> = folds.collect();
+        folds.sort_unstable();
+        folds.dedup();
+        for (run, width) in folds {
+            if fold(db, &mut writer.run, &mut writer.record, run, *width) {
+                self.folds.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        race!();
+        db.commit()
+    }
+
+    /// Open the store again under the running server. Answers the last group that
+    /// is there: whether one in doubt is, only this can tell. And that is on the
+    /// device then, with every word that was answered. So where this fails, nobody
+    /// may be told anything, and the server must not go on.
+    fn reopen(&self, writer: &mut Writer) -> Option<u64> {
+        // Until this is let go no handle gets a reader.
+        let mut readers = self.readers.lock().unwrap();
+        readers.take_back();
+        self.reopened.fetch_add(1, Ordering::Relaxed);
+        drop(writer.db.take());
+        // Whatever the store had of them may be lost.
+        for table in self.names().tables.values() {
+            table.forget_saved();
+        }
+        let until = Instant::now() + OPENING;
+        let opened = loop {
+            match self.open_again(writer) {
+                Err(Failed { passes: true, .. }) if Instant::now() < until => {}
+                other => break other,
+            }
+            std::thread::sleep(BREATH);
+        };
+        writer.reserve.fill();
+        match opened {
+            Ok((there, reader, db)) => {
+                readers.template = Some(reader);
+                writer.db = Some(db);
+                writer.paid();
+                Some(there)
+            }
+            Err(Failed { why, .. }) => {
+                self.host.die(&format!("the store failed and cannot be opened again: {why}"));
+                None
+            }
+        }
+    }
+
+    /// The store opened, every word that was answered in it, and all of that on
+    /// the device.
+    fn open_again(&self, writer: &mut Writer) -> Result<(u64, Reader, Db), Failed> {
+        let Writer { reserve, owed, .. } = writer;
+        let needed = owed.iter().filter(|o| o.commit).map(|o| o.record.room).sum();
+        let mut failed = |e: supdb::Error| {
+            reserve.give(&e, needed);
+            let passes = matches!(e.kind(), ErrorKind::Locked | ErrorKind::Io | ErrorKind::Kept);
+            Failed { passes, why: text(e) }
+        };
+        let mut db = Db::open(&self.dir, self.options.clone()).map_err(&mut failed)?;
+        let (_, there) = last_of(&db)?.ok_or("no commit number".to_string())?;
+        let number = self.committed.load(Ordering::Relaxed) + 1;
+        let (mut again, mut shows, mut tables) = (false, false, Vec::new());
+        for Owed { record, commit } in owed.iter() {
+            let parts: Vec<Vec<u8>> =
+                under(&db, &dict::slot_prefix(record.slot))?.into_iter().map(|p| p.1).collect();
+            // Of a later one, or none.
+            if parts.first().and_then(|p| prepared::sequence_of(p)) != Some(record.sequence) {
+                continue;
+            }
+            if *commit {
+                let read = prepared::read(record.slot, &parts);
+                let mut read = read.ok_or("a prepared transaction is damaged".to_string())?;
+                read.work.buffer.stage(number, &mut db);
+                tables.append(&mut read.tables);
+                shows = true;
+            }
+            record.delete(&mut db);
+            again = true;
+        }
+        if again {
+            for table in self.names().tables.values() {
+                let id = table.primary().id;
+                if let Some((value, _)) = table.tally(0).filter(|_| tables.contains(&id)) {
+                    db.put(&dict::tally_key(id), &value);
+                }
+            }
+            // The group's number stays, for whoever asks what is there.
+            db.put(dict::LAST, &dict::encode_last(number, there));
+            db.commit().map_err(&mut failed)?;
+        }
+        // What was read came from the kernel's memory perhaps, and not from the
+        // device.
+        db.sync().map_err(&mut failed)?;
+        let reader = db.reader().map_err(&mut failed)?;
+        if shows {
+            self.committed.store(number, Ordering::Release);
+        }
+        Ok((there, reader, db))
+    }
+
+    /// Log a failure, unless one was logged just now.
+    fn say(&self, writer: &mut Writer, message: &str) {
+        if writer.said.is_none_or(|said| said.elapsed() >= SAY_EVERY) {
+            writer.said = Some(Instant::now());
+            self.host.log(Level::Warning, message);
+        }
+    }
+
+    fn rest(&self, writer: &mut Writer, job: &Job) -> Res<()> {
+        let db = writer.db.as_mut().ok_or(CLOSED)?;
+        if let Job::Close = job {
+            return writer.db.take().unwrap().close().map_err(text);
+        }
+        let mut settle = || {
+            db.flush()?;
+            if let Job::Flush = job {
+                return Ok(());
+            }
+            db.settle()?;
+            // Under `zpages=always` the compact form is built here; under the
+            // other two this does nothing.
+            db.zpages_settle()
+        };
+        let Err(e) = settle() else {
+            // On the device, with everything else.
+            writer.paid();
+            return Ok(());
+        };
+        if e.kind() == ErrorKind::Kept {
+            self.reopen(writer);
+        }
+        Err(text(e))
+    }
+}

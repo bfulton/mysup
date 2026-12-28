@@ -7,7 +7,6 @@
 //! One thread uses a transaction at a time. The one thing others may do to it
 //! is wake it from a wait, and that they do by its `Owner`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use crate::buffer::{Change, Savepoint, NUMBER};
 use crate::dict::Table;
 use crate::key::Key;
 use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
+use crate::prepared::{Alone, Record};
 use crate::run::{says, weigh, Grown};
 use crate::store::{text, Handle, Look, Place, Store, Work};
 
@@ -96,6 +96,17 @@ struct Copying {
     rows: usize,
 }
 
+/// It is prepared: it waits to be told whether to commit.
+struct Promise {
+    /// What it is written down as. None where it has changed nothing.
+    record: Option<Record>,
+    name: Vec<u8>,
+    /// It is the client's own two-phase commit, and can outlive the session.
+    own: bool,
+    /// The word to commit is in the line already.
+    given: bool,
+}
+
 pub struct Trans {
     pub store: Arc<Store>,
     client: Box<dyn Client>,
@@ -120,6 +131,7 @@ pub struct Trans {
     /// but after other cursors have read on.
     loose: Vec<(u64, usize)>,
     copying: Option<Copying>,
+    promise: Option<Promise>,
     /// Runs that grew, to be looked at before the commit.
     grown: Vec<(Key, usize)>,
     dice: u32,
@@ -229,12 +241,12 @@ fn checked(table: &Table, key: &[u8], which: u64, runs: &[u8], each: usize) -> R
 
 impl Trans {
     pub fn new(store: Arc<Store>, client: Box<dyn Client>) -> Trans {
-        static OWNERS: AtomicU64 = AtomicU64::new(1);
-        let id = OWNERS.fetch_add(1, Ordering::Relaxed);
+        let owner = Arc::new(Owner::another());
+        let id = owner.id();
         Trans {
             store,
             client,
-            owner: Arc::new(Owner::new(id)),
+            owner,
             place: Place::default(),
             work: Box::default(),
             now: Handle::default(),
@@ -247,6 +259,7 @@ impl Trans {
             locked_heap: 0,
             loose: Vec::new(),
             copying: None,
+            promise: None,
             grown: Vec::new(),
             dice: id as u32 | 1,
             most: usize::MAX,
@@ -262,10 +275,16 @@ impl Trans {
     /// A statement begins, and with it a transaction if none is open. `alone`
     /// says that the statement is all of it.
     pub fn begin(&mut self, isolation: Isolation, alone: bool, most: usize) {
+        if self.committing() {
+            // The server had a failure of its own after it had given the word, and
+            // did not come back for the answer.
+            let _ = self.decided(true, false);
+        }
         if !self.active {
             self.active = true;
             self.isolation = isolation;
             self.work.buffer.begin(alone);
+            self.work.began = self.store.lost();
         }
         self.most = most;
     }
@@ -307,8 +326,13 @@ impl Trans {
     }
 
     /// End the transaction: everything it changed on the device and to be
-    /// seen, or, where that fails, nothing.
-    pub fn commit(&mut self) -> Result<(), Stop> {
+    /// seen, or, where that fails, nothing. Of a prepared one only to be seen, if
+    /// it is not to `sync`: the server has it in a log of its own then, and keeps
+    /// that until `Store::reach` has answered.
+    pub fn commit_and(&mut self, sync: bool) -> Result<(), Stop> {
+        if self.promise.is_some() {
+            return self.decided(true, sync);
+        }
         // The view first: the store keeps for it what others replace, and a
         // commit may take a while.
         self.end_view();
@@ -318,8 +342,114 @@ impl Trans {
         result
     }
 
+    pub fn commit(&mut self) -> Result<(), Stop> {
+        self.commit_and(false)
+    }
+
+    /// Undo the transaction. One that has had the word to commit is committed
+    /// all the same: the server has it in its log.
     pub fn rollback(&mut self) {
+        if self.promise.is_some() {
+            let commit = self.committing();
+            let _ = self.decided(commit, false);
+            return;
+        }
         self.end();
+    }
+
+    // -- in two phases -------------------------------------------------------
+
+    /// Promise that a commit will succeed, whatever happens until then. `name` is
+    /// what the store knows the transaction by after a crash, and, if it is the
+    /// client's `own`, after its session has ended.
+    pub fn prepare(&mut self, name: &[u8], own: bool) -> Result<(), Stop> {
+        self.alive()?;
+        if self.promise.is_some() {
+            return Err(Stop::Failed("the transaction is prepared already".to_string()));
+        }
+        self.end_view();
+        let mut record = None;
+        if own || self.has_changes() {
+            self.look_at_grown();
+            let work = std::mem::take(&mut self.work);
+            self.client.wait_begins(For::Commit);
+            let (done, work) = self.store.prepare(&self.place, name, own, work);
+            self.client.wait_ends(For::Commit);
+            self.work = work.unwrap_or_default();
+            record = Some(done.map_err(Stop::Failed)?);
+        }
+        if own {
+            let tables = self.work.tables.iter().map(|t| t.primary().id).collect();
+            self.store.prepared.hold(name, own, tables);
+        }
+        self.promise = Some(Promise { record, name: name.to_vec(), own, given: false });
+        Ok(())
+    }
+
+    /// Whether it has had the word to commit, and nobody has come for the answer.
+    fn committing(&self) -> bool {
+        self.promise.as_ref().is_some_and(|p| p.given)
+    }
+
+    /// The word to commit, in the order of the server's log: it takes its place in
+    /// the line, and nothing is waited for. From whatever thread writes that log,
+    /// while the session waits for it. Of a transaction that is not prepared it is
+    /// nothing.
+    pub fn commit_in_order(&mut self) {
+        if let Some(Promise { record: Some(record), given, .. }) = &mut self.promise {
+            if !std::mem::replace(given, true) {
+                let work = std::mem::take(&mut self.work);
+                self.store.decide(&self.place, *record, work, true, false);
+            }
+        }
+    }
+
+    /// The word on a prepared transaction, unless it was given, and its end.
+    fn decided(&mut self, commit: bool, sync: bool) -> Result<(), Stop> {
+        let Promise { record, name, own, given } = self.promise.take().unwrap();
+        let mut result = Ok(());
+        if let Some(record) = record {
+            if !given {
+                let work = std::mem::take(&mut self.work);
+                self.store.decide(&self.place, record, work, commit, sync || own);
+            }
+            self.client.wait_begins(For::Commit);
+            let answer = self.store.finish(&self.place);
+            self.client.wait_ends(For::Commit);
+            self.work = answer.work.unwrap_or_default();
+            #[cfg(test)]
+            if let Ok(number) = answer.number {
+                self.number = number;
+            }
+            result = answer.number.map(|_| ()).map_err(Stop::Failed);
+            if given && sync && result.is_ok() {
+                result = self.store.reach(true).map_err(Stop::Failed);
+            }
+        }
+        race!();
+        self.end();
+        if own {
+            self.store.prepared.forget(&name);
+        }
+        result
+    }
+
+    /// The session ends, or goes on without this transaction. If it is prepared,
+    /// and the client's own, it stays, with its locks, for whoever names it.
+    pub fn leave(&mut self) {
+        match self.promise.take_if(|p| p.own) {
+            Some(Promise { record: Some(record), name, own, .. }) => {
+                let work = std::mem::take(&mut self.work);
+                let tables = work.tables.iter().map(|t| t.primary().id).collect();
+                self.loose.clear();
+                self.locked_heap = 0;
+                let locked = std::mem::take(&mut self.locked);
+                let owner = std::mem::replace(&mut self.owner, Arc::new(Owner::another()));
+                self.store.prepared.leave(name, own, tables, Alone { record, work, owner, locked });
+                self.end();
+            }
+            _ => self.rollback(),
+        }
     }
 
     // -- a copy into a new table ------------------------------------------
@@ -427,6 +557,7 @@ impl Trans {
     /// A call of this transaction has died of a fault: what it has is not to be
     /// relied on.
     pub fn give_up(&mut self) {
+        assert!(self.promise.is_none(), "what was promised is not to be undone");
         self.undo_all();
     }
 
@@ -982,7 +1113,7 @@ impl Trans {
 
 impl Drop for Trans {
     fn drop(&mut self) {
-        self.end();
+        self.leave();
     }
 }
 
@@ -994,3 +1125,6 @@ mod crowd;
 
 #[cfg(test)]
 mod history;
+
+#[cfg(test)]
+mod phases;

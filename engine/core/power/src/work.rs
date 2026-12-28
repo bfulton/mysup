@@ -1,7 +1,7 @@
 //! The threads that work on the store.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -56,6 +56,7 @@ pub fn work(store: &Arc<Store>, j: &Journal, seed: u64, until: impl FnOnce()) {
         (0..2).for_each(|n| spawn(20 + n, viewer, 0));
         spawn(30, numberer, 0);
         spawn(31, definer, 0);
+        spawn(32, purger, 0);
         until();
         j.stop.store(true, SeqCst);
     });
@@ -67,6 +68,107 @@ fn locked(trans: &mut Trans, table: &Arc<Table>, id: u32) -> Result<Option<Small
     let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
     let found = trans.get(7, table, &key(table, id), &want, &mut out)?;
     Ok(found.then(|| Small::read(&out)))
+}
+
+fn a_name(j: &Journal) -> Vec<u8> {
+    static NAMES: AtomicU64 = AtomicU64::new(0);
+    j.count("prepared");
+    NAMES.fetch_add(1, SeqCst).to_be_bytes().to_vec()
+}
+
+/// Commit in one phase or in two, and in two as a server with a log of its own
+/// does, or as a client that goes away in between.
+fn commit(trans: &mut Trans, store: &Arc<Store>, j: &Journal, dice: &mut Dice) -> Answer {
+    let own = match dice.roll(8) {
+        0..=3 => return j.answer(trans.commit()),
+        4..=6 => false,
+        _ => true,
+    };
+    let name = a_name(j);
+    if let Err(why) = trans.prepare(&name, own) {
+        let answer = j.answer(Err(why));
+        trans.rollback();
+        return answer;
+    }
+    if dice.one_in(20) {
+        thread::sleep(Duration::from_millis(dice.roll(20)));
+    }
+    // From here on nothing may fail.
+    let must = |what: &str, why: &dyn std::fmt::Debug| -> ! {
+        wrong!("{what} of what was prepared: {why:?}");
+    };
+    let mut log = j.log.lock().unwrap();
+    let before = j.before();
+    log.insert(name.clone(), Logged { before, own });
+    if own {
+        drop(log);
+        let leaves = dice.one_in(2);
+        let done = if leaves {
+            *trans = Trans::new(store.clone(), Box::new(Calm));
+            match store.decide_alone(&name, true) {
+                Some(done) => done.map_err(Stop::Failed),
+                None => must("the name", &name),
+            }
+        } else {
+            trans.commit()
+        };
+        if let Err(why) = &done {
+            must("a commit by the client", why);
+        }
+        return j.answer(done);
+    }
+    trans.commit_in_order();
+    drop(log);
+    if dice.one_in(10) {
+        // Its session is slow to come for the answer.
+        thread::sleep(Duration::from_millis(dice.roll(10)));
+    }
+    if let Err(why) = trans.commit_and(dice.one_in(10)) {
+        must("a commit", &why);
+    }
+    j.count("commits");
+    // It is there from when it was in the log.
+    Answer::Done(before)
+}
+
+/// Undo it, prepared or not.
+fn give_up(trans: &mut Trans, store: &Arc<Store>, j: &Journal, dice: &mut Dice) {
+    if dice.one_in(2) {
+        let (name, own) = (a_name(j), dice.one_in(2));
+        match trans.prepare(&name, own) {
+            Err(why) => j.failed("a prepare", &why),
+            Ok(()) if own && dice.one_in(2) => {
+                *trans = Trans::new(store.clone(), Box::new(Calm));
+                if !matches!(store.decide_alone(&name, false), Some(Ok(()))) {
+                    wrong!("what was prepared cannot be undone");
+                }
+            }
+            Ok(()) => {}
+        }
+    }
+    trans.rollback();
+}
+
+/// Has the store say that it has everything, and forgets what the log had until
+/// then, as a server that begins a new file does.
+fn purger(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
+    while !j.over() {
+        thread::sleep(Duration::from_millis(dice.roll(40)));
+        let of_log = |l: &Logged| !l.own;
+        let names: Vec<Vec<u8>> = {
+            let log = j.log.lock().unwrap();
+            log.iter().filter(|(_, l)| of_log(l)).map(|(name, _)| name.clone()).collect()
+        };
+        match store.reach(true) {
+            Ok(()) if j.before() => {
+                let mut log = j.log.lock().unwrap();
+                names.iter().for_each(|name| drop(log.remove(name)));
+                j.count("purges_of_the_log");
+            }
+            Ok(()) => {}
+            Err(why) => j.failed("a sync", &why),
+        }
+    }
 }
 
 /// Changes rows that are its own, in both tables. Row `who` of both says which
@@ -145,12 +247,12 @@ fn writer(store: &Arc<Store>, j: &Journal, who: u32, mut dice: Dice) {
             continue;
         }
         if dice.one_in(15) {
-            trans.rollback();
+            give_up(&mut trans, store, j, &mut dice);
             continue;
         }
         let tries = &j.tries[who as usize];
         tries.lock().unwrap().push(Try { rows: changed.clone(), answer: Answer::None });
-        let answer = j.answer(trans.commit());
+        let answer = commit(&mut trans, store, j, &mut dice);
         tries.lock().unwrap().last_mut().unwrap().answer = answer;
         if let Answer::Done(_) = answer {
             for (place, row) in changed {
@@ -189,7 +291,7 @@ fn raiser(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
         }
         let raised = &j.raised[n];
         raised.tried.fetch_add(1, SeqCst);
-        if let Answer::Done(before) = j.answer(trans.commit()) {
+        if let Answer::Done(before) = commit(&mut trans, store, j, &mut dice) {
             raised.done.fetch_add(1, SeqCst);
             raised.sure.fetch_add(u64::from(before), SeqCst);
         }
@@ -277,13 +379,14 @@ fn numberer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
             Err(Stop::Duplicate) => wrong!("a number was given twice, of {ids:?}"),
             Err(why) => j.failed("an insert", &why),
             Ok(()) if !dice.one_in(10) => {
+                let mut commit = || commit(&mut trans, store, j, &mut dice);
                 let note = |answer| {
                     ids.iter().for_each(|id| {
                         j.numbers.lock().unwrap().insert(*id, answer);
                     })
                 };
                 note(Answer::None);
-                note(j.answer(trans.commit()));
+                note(commit());
                 continue;
             }
             Ok(()) => {}

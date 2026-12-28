@@ -1,6 +1,10 @@
 //! A queue whose jobs are done in groups. Whoever finds nobody at work leads:
 //! it takes what has queued up, does all of it at once, and answers everybody.
-//! Those who come meanwhile are the next group, and the first of them leads it.
+//! Those who come meanwhile are the next group, and one of them leads it.
+//!
+//! A job can be put into the queue by one call and waited for by another, later
+//! and from another thread. Until its owner waits it is done with the others all
+//! the same, but nobody counts on its owner to lead.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,34 +21,60 @@ pub struct Seat<R> {
 }
 
 enum State<R> {
-    Empty,
+    /// No job, or one whose owner has not come to wait yet.
+    Away,
     Waits,
-    /// It is first in the queue, and nobody is at work.
+    /// Nobody is at work, and this one is to be.
     Leads,
     Done(R),
 }
 
 impl<R> Default for Seat<R> {
     fn default() -> Seat<R> {
-        Seat { state: Mutex::new(State::Empty), wake: Condvar::new() }
+        Seat { state: Mutex::new(State::Away), wake: Condvar::new() }
     }
 }
 
 impl<R> Seat<R> {
-    fn set(&self, state: State<R>) {
-        *self.state.lock().unwrap() = state;
+    fn answer(&self, answer: R) {
+        *self.state.lock().unwrap() = State::Done(answer);
         self.wake.notify_one();
+    }
+
+    /// Have it lead, if it waits.
+    fn call(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let waits = matches!(*state, State::Waits);
+        if waits {
+            *state = State::Leads;
+            self.wake.notify_one();
+        }
+        waits
+    }
+
+    /// The answer, if it is there. If not, from here on somebody `waits` for it
+    /// or, for now, does not.
+    fn take(&self, waits: bool) -> Option<R> {
+        let mut state = self.state.lock().unwrap();
+        let next = if waits { State::Waits } else { State::Away };
+        match std::mem::replace(&mut *state, next) {
+            State::Done(answer) => {
+                *state = State::Away;
+                Some(answer)
+            }
+            _ => None,
+        }
     }
 
     /// Wait for an answer, or for none: then it is to lead.
     fn wait(&self) -> Option<R> {
         let mut state = self.state.lock().unwrap();
         loop {
-            match std::mem::replace(&mut *state, State::Empty) {
+            match std::mem::replace(&mut *state, State::Away) {
                 State::Done(answer) => return Some(answer),
                 State::Leads => return None,
                 State::Waits => *state = State::Waits,
-                State::Empty => unreachable!("a seat nobody waits in"),
+                State::Away => unreachable!("a seat nobody waits in"),
             }
             state = self.wake.wait(state).unwrap();
         }
@@ -67,51 +97,71 @@ impl<J, R> Default for Queue<J, R> {
     }
 }
 
+/// Where whoever does a group's work puts the answers, by the jobs' places in
+/// the group: each once, and any of them before the others are done.
+pub struct Answers<R> {
+    seats: Vec<Option<Arc<Seat<R>>>>,
+}
+
+impl<R> Answers<R> {
+    pub fn give(&mut self, i: usize, answer: R) {
+        self.seats[i].take().expect("a job is answered once").answer(answer);
+    }
+}
+
 impl<J, R> Queue<J, R> {
-    /// Have a job done, by this thread or another. `work` does a group's, in
-    /// the queue's order, and answers each of them in the same. It is not to
-    /// panic: those behind would wait for ever. A job as large as `usize` holds
-    /// is a group of its own.
+    /// Put a job behind those that are there. Somebody has to `finish` it, by
+    /// the same seat, and does not have to hurry. A job as large as `usize`
+    /// holds is a group of its own.
+    pub fn put(&self, seat: &Arc<Seat<R>>, job: J, size: usize) {
+        self.line.lock().unwrap().jobs.push_back((job, size, seat.clone()));
+    }
+
+    /// Have the job that was put with this seat done, by this thread or another,
+    /// and get its answer. `work` does a group's, in the queue's order. It is not
+    /// to panic: those behind would wait for ever.
+    pub fn finish(&self, seat: &Arc<Seat<R>>, work: impl Fn(Vec<J>, &mut Answers<R>)) -> R {
+        loop {
+            let mut line = self.line.lock().unwrap();
+            // Under the line's lock: whoever looks there for one who waits finds
+            // this one, and nobody is told to lead twice.
+            if let Some(answer) = seat.take(line.busy) {
+                return answer;
+            }
+            if line.busy {
+                drop(line);
+                if let Some(answer) = seat.wait() {
+                    return answer;
+                }
+                line = self.line.lock().unwrap();
+            }
+            line.busy = true;
+            let (jobs, seats) = line.group();
+            drop(line);
+            if !jobs.is_empty() {
+                let mut answers = Answers { seats: seats.into_iter().map(Some).collect() };
+                work(jobs, &mut answers);
+                assert!(answers.seats.iter().all(|s| s.is_none()), "a job without an answer");
+            }
+            // One of those who wait leads next. Of a job whose owner is away
+            // nothing is known but that it will come: it finds nobody at work
+            // then, and so does whoever comes before it.
+            let mut line = self.line.lock().unwrap();
+            line.busy = line.jobs.iter().any(|(_, _, seat)| seat.call());
+        }
+    }
+
+    /// Both at once.
+    #[cfg(test)]
     pub fn run(
         &self,
         seat: &Arc<Seat<R>>,
         job: J,
-        size: impl FnOnce(&J) -> usize,
-        work: impl FnOnce(Vec<J>) -> Vec<R>,
+        size: usize,
+        work: impl Fn(Vec<J>, &mut Answers<R>),
     ) -> R {
-        let size = size(&job);
-        let mut line = self.line.lock().unwrap();
-        line.jobs.push_back((job, size, seat.clone()));
-        if line.busy {
-            // Before anybody can find it in the queue.
-            *seat.state.lock().unwrap() = State::Waits;
-            drop(line);
-            if let Some(answer) = seat.wait() {
-                return answer;
-            }
-            line = self.line.lock().unwrap();
-        }
-        line.busy = true;
-        let (jobs, seats) = line.group();
-        drop(line);
-        debug_assert!(Arc::ptr_eq(&seats[0], seat), "whoever leads is the first");
-        let answers = work(jobs);
-        assert_eq!(answers.len(), seats.len());
-        // The next group first: it can start while the answers go round. Not
-        // under the lock, which whoever is woken wants at once.
-        let mut line = self.line.lock().unwrap();
-        let next = line.jobs.front().map(|(_, _, seat)| seat.clone());
-        line.busy = next.is_some();
-        drop(line);
-        if let Some(next) = next {
-            next.set(State::Leads);
-        }
-        let mut answers = answers.into_iter();
-        let own = answers.next().unwrap();
-        for (seat, answer) in seats[1..].iter().zip(answers) {
-            seat.set(State::Done(answer));
-        }
-        own
+        self.put(seat, job, size);
+        self.finish(seat, work)
     }
 
     /// Whether a thread died with the queue in its hands.
@@ -182,22 +232,19 @@ mod tests {
                     let seat = Arc::default();
                     for i in 0..EACH {
                         let job = who * EACH + i;
-                        let answer = queue.run(
-                            &seat,
-                            job,
-                            |_| 1,
-                            |jobs| {
-                                assert!(!at_work.swap(true, Ordering::SeqCst), "two at once");
-                                groups.fetch_add(1, Ordering::Relaxed);
-                                largest.fetch_max(jobs.len() as u64, Ordering::Relaxed);
-                                if jobs[0] % 50 == 0 {
-                                    thread::sleep(Duration::from_micros(50));
-                                }
-                                done.lock().unwrap().extend(&jobs);
-                                at_work.store(false, Ordering::SeqCst);
-                                jobs.into_iter().map(|j| j * 2 + 1).collect()
-                            },
-                        );
+                        let answer = queue.run(&seat, job, 1, |jobs, answers| {
+                            assert!(!at_work.swap(true, Ordering::SeqCst), "two at once");
+                            groups.fetch_add(1, Ordering::Relaxed);
+                            largest.fetch_max(jobs.len() as u64, Ordering::Relaxed);
+                            if jobs[0] % 50 == 0 {
+                                thread::sleep(Duration::from_micros(50));
+                            }
+                            done.lock().unwrap().extend(&jobs);
+                            at_work.store(false, Ordering::SeqCst);
+                            for (i, j) in jobs.into_iter().enumerate() {
+                                answers.give(i, j * 2 + 1);
+                            }
+                        });
                         assert_eq!(answer, job * 2 + 1);
                     }
                 });
@@ -212,6 +259,58 @@ mod tests {
         }
         assert!(largest.into_inner() > 1, "nothing was ever done together");
         assert!(groups.into_inner() < 8 * EACH && !queue.poisoned());
+        assert!(!queue.line.lock().unwrap().busy);
+    }
+
+    /// Jobs put in one order by one thread and waited for in another by others,
+    /// as a server's binary log has it, beside jobs that are waited for at once.
+    #[test]
+    fn a_job_put_now_and_waited_for_later_is_done_in_its_place() {
+        const ROUNDS: u64 = 400;
+        const FEW: u64 = 6;
+        let queue: Queue<u64, u64> = Queue::default();
+        let (done, own) = (Mutex::new(Vec::new()), AtomicU64::new(0));
+        let work = |jobs: Vec<u64>, answers: &mut Answers<u64>| {
+            done.lock().unwrap().extend(&jobs);
+            // The last first, and some long before the others.
+            for (i, j) in jobs.iter().enumerate().rev() {
+                answers.give(i, j + 1);
+                if j % 97 == 0 {
+                    thread::sleep(Duration::from_micros(30));
+                }
+            }
+        };
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            let beside = s.spawn(|| {
+                let seat = Arc::default();
+                while !stop.load(Ordering::Relaxed) {
+                    let job = 1 << 40 | own.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(queue.run(&seat, job, 1, work), job + 1);
+                }
+            });
+            for round in 0..ROUNDS {
+                let seats: Vec<Arc<Seat<u64>>> = (0..FEW).map(|_| Arc::default()).collect();
+                for (i, seat) in seats.iter().enumerate() {
+                    queue.put(seat, round * FEW + i as u64, 1);
+                }
+                thread::scope(|s| {
+                    for (i, seat) in seats.iter().enumerate().rev() {
+                        let queue = &queue;
+                        s.spawn(move || {
+                            let job = round * FEW + i as u64;
+                            assert_eq!(queue.finish(seat, work), job + 1);
+                        });
+                    }
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+            beside.join().unwrap();
+        });
+        let done = done.into_inner().unwrap();
+        let put: Vec<u64> = done.iter().copied().filter(|j| *j < 1 << 40).collect();
+        assert!(put.iter().copied().eq(0..ROUNDS * FEW), "in the order they were put");
+        assert_eq!(done.len() as u64, ROUNDS * FEW + own.into_inner());
         assert!(!queue.line.lock().unwrap().busy);
     }
 }

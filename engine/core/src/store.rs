@@ -29,10 +29,18 @@ use supdb::{Db, ErrorKind, Isolation, Options, Reader, SyncPolicy, Upkeep};
 use crate::buffer::{Batch, Buffer};
 use crate::dict::{self, Counted, Index, Table};
 use crate::key::{past, Key};
-use crate::locks::Locks;
-use crate::queue::{Queue, Seat};
+use crate::locks::{Client, Locks, Mode, Owner, Patience};
+use crate::prepared::{self, Alone, Record, Registry, Slots};
+use crate::queue::{Answers, Queue, Seat};
 use crate::reserve::Reserve;
 use crate::run::Run;
+
+// With its path, for `power`, which has this file from elsewhere.
+#[path = "store/commit.rs"]
+mod commit;
+
+pub use commit::Answer;
+use commit::{Job, Write, Writer};
 
 /// What went wrong, in words.
 pub type Res<T> = Result<T, String>;
@@ -55,8 +63,8 @@ pub trait Host: Send + Sync {
     fn die(&self, message: &str);
 }
 
-/// Times a group's commit is made before it is given up. supdb answers a
-/// failure of its background work once, on whatever commit comes next, and two
+/// Times a group's commit, or its sync, is made before it is given up. supdb
+/// answers a failure of its background work once, on whatever comes next, and two
 /// such can be waiting.
 const TRIES: usize = 3;
 /// How long to go on trying to open the store: another process may be about to
@@ -84,6 +92,9 @@ pub struct Work {
     pub folds: Vec<(Key, usize)>,
     /// The tables changed.
     pub tables: Vec<Arc<Table>>,
+    /// How often something that others could see had been lost when the
+    /// transaction began (`Store::lost`).
+    pub began: u64,
 }
 
 impl Work {
@@ -97,8 +108,8 @@ impl Work {
 /// How supdb is opened, whatever the server says.
 pub fn fixed_options() -> Options {
     Options {
-        // An answered commit is on the device.
-        sync: SyncPolicy::Always,
+        // Whoever leads a group says when it is to be on the device.
+        sync: SyncPolicy::EveryN(u32::MAX),
         // What supdb would keep for scans of what was just written: merged copies
         // of the blocks, and the order of the keys in memory kept current by every
         // commit. To a server's small commits that costs more than its scans gain
@@ -112,44 +123,7 @@ pub fn fixed_options() -> Options {
     }
 }
 
-enum Write {
-    Put(Vec<u8>, Vec<u8>),
-    Delete(Vec<u8>),
-}
-
-enum Job {
-    Commit(Box<Work>),
-    Write(Vec<Write>),
-    /// The same of what must not fail for want of room. By itself, so that no
-    /// other job takes the room it is given.
-    Must(Vec<Write>),
-    /// What is in supdb's memory written out, to be merged in the background.
-    Flush,
-    /// Everything written out and merged.
-    Settle,
-    Close,
-}
-
-pub struct Answer {
-    /// The commit's number.
-    pub number: Res<u64>,
-    /// A transaction's work, for its room.
-    pub work: Option<Box<Work>>,
-    /// Jobs that were in the group.
-    group: usize,
-}
-
 pub type Place = Arc<Seat<Answer>>;
-
-struct Writer {
-    /// None once closed.
-    db: Option<Db>,
-    run: Run,
-    record: Vec<u8>,
-    /// When a failure was logged last.
-    said: Option<Instant>,
-    reserve: Reserve,
-}
 
 /// A reader of the store, which the store takes back when it fails and is
 /// opened again. What a failed write has lost is still to be read as long as the
@@ -266,65 +240,6 @@ impl Readers {
     }
 }
 
-/// What a group does to the counts of one table.
-struct Tally {
-    table: Arc<Table>,
-    by: i64,
-    value: Vec<u8>,
-    next: u64,
-}
-
-/// The counts to write with a group's rows.
-fn tallies(jobs: &[Job]) -> Vec<Tally> {
-    let mut all: Vec<Tally> = Vec::new();
-    for job in jobs {
-        let Job::Commit(work) = job else {
-            continue;
-        };
-        for table in &work.tables {
-            let by = work.buffer.moved(table.primary().id);
-            match all.iter_mut().find(|t| Arc::ptr_eq(&t.table, table)) {
-                Some(tally) => tally.by += by,
-                None => all.push(Tally { table: table.clone(), by, value: Vec::new(), next: 0 }),
-            }
-        }
-    }
-    all.retain_mut(|t| match t.table.tally(t.by) {
-        Some((value, next)) => {
-            (t.value, t.next) = (value, next);
-            true
-        }
-        None => false,
-    });
-    all
-}
-
-fn stage(db: &mut Db, writes: &[Write]) {
-    for write in writes {
-        match write {
-            Write::Put(key, value) => db.put(key, value),
-            Write::Delete(key) => db.delete(key),
-        }
-    }
-}
-
-/// Write a run anew as one record, where that is worth it. A run that cannot
-/// be read stays as it is, for its readers to say so.
-fn fold(db: &mut Db, run: &mut Run, record: &mut Vec<u8>, key: &[u8], width: usize) -> bool {
-    run.begin(width);
-    let mut good = true;
-    if db.read_all(key, |r| good &= run.push(r)).is_err() || !good || !run.wants_fold() {
-        return false;
-    }
-    run.finish();
-    if run.folded(record) {
-        db.put(key, record);
-    } else {
-        db.delete(key);
-    }
-    true
-}
-
 struct Names {
     tables: HashMap<String, Arc<Table>>,
     next_id: u32,
@@ -356,6 +271,11 @@ pub struct Store {
     readers: Mutex<Readers>,
     /// How often the store was opened again.
     reopened: AtomicU64,
+    /// How often a commit that others could see was given up.
+    lost: AtomicU64,
+    /// Prepared transactions, and where their records lie.
+    pub prepared: Registry,
+    slots: Slots,
     names: Mutex<Names>,
     /// Held by whoever changes `names`, from before its commit to after it. That
     /// can wait long, behind an OPTIMIZE, and tables are opened meanwhile.
@@ -365,6 +285,7 @@ pub struct Store {
     /// Commits made, and transactions in them.
     pub groups: AtomicU64,
     pub grouped: AtomicU64,
+    pub syncs: AtomicU64,
     pub folds: AtomicU64,
 }
 
@@ -413,9 +334,9 @@ fn patiently(mut open: impl FnMut() -> supdb::Result<Db>) -> supdb::Result<Db> {
     }
 }
 
-/// The last commit's number, as the store has it.
-fn last_of(db: &Db) -> Res<Option<u64>> {
-    Ok(one(db, dict::LAST)?.as_deref().and_then(dict::long))
+/// The numbers of the last commit and of the last group, as the store has them.
+fn last_of(db: &Db) -> Res<Option<(u64, u64)>> {
+    Ok(one(db, dict::LAST)?.as_deref().and_then(dict::last))
 }
 
 fn one(db: &Db, key: &[u8]) -> Res<Option<Vec<u8>>> {
@@ -448,6 +369,9 @@ impl Store {
             host.log(Level::Warning, &what);
             drop(db);
             db = patiently(open).map_err(text)?;
+            // It may have come from the kernel's memory and not be on the
+            // device, and whoever reads it from here on relies on it.
+            db.sync().map_err(text)?;
         }
         match one(&db, dict::VERSION)?.as_deref().map(dict::word) {
             Some(Some(dict::FORMAT)) => {}
@@ -458,15 +382,16 @@ impl Store {
             None if db.scan(&[], 1, |_, _| {}).map_err(text)? == 0 => {
                 db.put(dict::VERSION, &dict::FORMAT.to_le_bytes());
                 db.put(dict::NEXT_ID, &1u32.to_le_bytes());
-                db.put(dict::LAST, &0u64.to_le_bytes());
+                db.put(dict::LAST, &dict::encode_last(0, 0));
                 db.commit().map_err(text)?;
+                db.sync().map_err(text)?;
             }
             None => return Err("the store is of something else".to_string()),
         }
         let damaged = |what: &str| format!("the store's dictionary is damaged: {what}");
         let next_id = one(&db, dict::NEXT_ID)?.as_deref().and_then(dict::word);
         let next_id = next_id.ok_or_else(|| damaged("no next index number"))?;
-        let last = last_of(&db)?.ok_or_else(|| damaged("no commit number"))?;
+        let (last, group) = last_of(&db)?.ok_or_else(|| damaged("no commit number"))?;
         let mut tables = HashMap::new();
         for (key, value) in under(&db, dict::TABLES)? {
             let name = String::from_utf8(key[dict::TABLES.len()..].to_vec())
@@ -484,23 +409,27 @@ impl Store {
         }
         let dropped: VecDeque<u32> =
             under(&db, dict::DROPPED)?.iter().filter_map(|(key, _)| dict::id_of(key)).collect();
+        let unread = || damaged("a prepared transaction");
+        let mut found = Vec::new();
+        for (slot, parts) in prepared::sort_out(under(&db, dict::PREPARED)?).ok_or_else(unread)? {
+            found.push(prepared::read(slot, &parts).ok_or_else(unread)?);
+        }
+        let used = found.iter().map(|p| p.record.slot).collect();
+        let sequence = found.iter().map(|p| p.record.sequence).max().unwrap_or(0);
         let template = db.reader().map_err(text)?;
         let store = Arc::new(Store {
             dir: dir.to_path_buf(),
             options,
             host,
             locks: Locks::new(256),
-            writer: Mutex::new(Writer {
-                db: Some(db),
-                run: Run::default(),
-                record: Vec::new(),
-                said: None,
-                reserve: Reserve::open(dir),
-            }),
+            writer: Mutex::new(Writer::new(db, group, Reserve::open(dir))),
             queue: Queue::default(),
             committed: AtomicU64::new(last),
             readers: Readers::new(template),
             reopened: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            prepared: Registry::default(),
+            slots: Slots::new(&used, sequence),
             names: Mutex::new(Names { tables, next_id }),
             defining: Mutex::new(()),
             purge: Arc::new(Purge {
@@ -510,8 +439,12 @@ impl Store {
             purger: Mutex::new(None),
             groups: AtomicU64::new(0),
             grouped: AtomicU64::new(0),
+            syncs: AtomicU64::new(0),
             folds: AtomicU64::new(0),
         });
+        for one in found {
+            store.found(one)?;
+        }
         let (weak, purge) = (Arc::downgrade(&store), store.purge.clone());
         let thread = std::thread::Builder::new()
             .name("mysup-purge".to_string())
@@ -534,7 +467,10 @@ impl Store {
             names.tables.values().filter_map(tally).collect()
         };
         let written = if last.is_empty() { Ok(()) } else { self.write(last).map(|_| ()) };
-        written.and(self.call(Job::Close).number.map(|_| ()))
+        // What was answered and not synced, while it can be made again where that
+        // fails: the server has closed its log and will not say it once more.
+        let reached = self.reach(true);
+        written.and(reached).and(self.call(Job::Close).number.map(|_| ()))
     }
 
     fn stop_purge(&self) {
@@ -553,6 +489,12 @@ impl Store {
         }
     }
 
+    /// Have supdb fail as it is asked to.
+    #[cfg(test)]
+    pub fn fault(&self, ask: impl FnOnce(&mut Db)) {
+        ask(self.writer.lock().unwrap().db.as_mut().unwrap());
+    }
+
     /// Whether a thread died while it held something of everybody's.
     pub fn poisoned(&self) -> bool {
         self.writer.is_poisoned()
@@ -560,13 +502,16 @@ impl Store {
             || self.names.is_poisoned()
             || self.defining.is_poisoned()
             || self.queue.poisoned()
+            || self.prepared.poisoned()
             || self.locks.poisoned()
     }
 
     // -- reading ----------------------------------------------------------
 
     /// A reader of the newest state, made where `handle` has none, or has it no
-    /// more. It has every commit published before this is called.
+    /// more. It has every commit published before this is called, but for one
+    /// that nobody was answered yet and that a sync has just lost: that is made
+    /// again under another number, or given up.
     pub fn handle<'a>(&self, handle: &'a Handle) -> Res<Look<'a>> {
         let mut lent = have(&handle.0);
         if lent.reader.is_none() {
@@ -605,6 +550,90 @@ impl Store {
         self.run(place, Job::Commit(work))
     }
 
+    /// Write a transaction down, to be decided later whatever happens until then.
+    /// When this answers the record is on the device, or not there.
+    pub fn prepare(
+        &self,
+        place: &Place,
+        name: &[u8],
+        own: bool,
+        work: Box<Work>,
+    ) -> (Res<Record>, Option<Box<Work>>) {
+        let (slot, sequence) = self.slots.take();
+        let (name, room) = (name.to_vec(), work.buffer.to_write());
+        let answer = self.run(place, Job::Prepare { slot, sequence, name, own, room, work });
+        let record = answer.number.map(|_| Record { slot, parts: answer.parts, sequence, room });
+        if record.is_err() {
+            self.slots.give_back(slot);
+        }
+        (record, answer.work)
+    }
+
+    /// Give the word on a prepared transaction: a place in the line, behind
+    /// everybody who has one. Nothing is waited for. `finish` has to be called
+    /// with the same place, by any thread and at any time.
+    pub fn decide(&self, place: &Place, record: Record, work: Box<Work>, commit: bool, sync: bool) {
+        let job = Job::Decide { record, work, commit, sync };
+        let size = job.size();
+        self.queue.put(place, job, size);
+    }
+
+    /// Everything that is in the line now done and to be seen, and on the device
+    /// if it is to `sync`.
+    pub fn reach(&self, sync: bool) -> Res<()> {
+        self.call(Job::Reach { sync }).number.map(|_| ())
+    }
+
+    /// Decide a prepared transaction that has no session. None where there is
+    /// none of that name.
+    pub fn decide_alone(&self, name: &[u8], commit: bool) -> Option<Res<()>> {
+        let (alone, own, tables) = self.prepared.claim(name)?;
+        let Alone { record, work, owner, locked } = alone;
+        let place = Place::default();
+        self.decide(&place, record, work, commit, true);
+        let answer = self.finish(&place);
+        if let Err(why) = answer.number {
+            let work = answer.work.unwrap_or_default();
+            let alone = Alone { record, work, owner, locked };
+            self.prepared.leave(name.to_vec(), own, tables, alone);
+            return Some(Err(why));
+        }
+        for key in &locked {
+            self.locks.release(&owner, key);
+        }
+        self.prepared.forget(name);
+        Some(Ok(()))
+    }
+
+    /// A prepared transaction was in the store when it was opened.
+    fn found(&self, one: prepared::Read) -> Res<()> {
+        struct Nobody;
+        impl Client for Nobody {}
+        let prepared::Read { record, name, own, tables, mut work } = one;
+        {
+            let names = self.names();
+            for id in &tables {
+                let table = names.tables.values().find(|t| t.primary().id == *id);
+                let absent =
+                    || format!("a prepared transaction has changed table {id}, which is not there");
+                work.tables.push(table.ok_or_else(absent)?.clone());
+            }
+        }
+        let owner = Arc::new(Owner::another());
+        let at_once = Patience { most: Duration::ZERO, weight: 0, client: &Nobody };
+        let locked: Vec<Key> = work.buffer.changed().cloned().collect();
+        for key in &locked {
+            let taken = self.locks.take(&owner, key, Mode::Exclusive, &at_once);
+            taken.map_err(|_| "two prepared transactions have changed the same row".to_string())?;
+        }
+        // Where there is less than it takes, it is as before the crash: its commit
+        // may have to wait for room.
+        self.writer.lock().unwrap().reserve.promised(record.room);
+        let alone = Alone { record, work: Box::new(work), owner, locked };
+        self.prepared.leave(name, own, tables, alone);
+        Ok(())
+    }
+
     fn call(&self, job: Job) -> Answer {
         self.run(&Place::default(), job)
     }
@@ -623,173 +652,21 @@ impl Store {
     }
 
     fn run(&self, place: &Place, job: Job) -> Answer {
-        let size = |job: &Job| match job {
-            Job::Commit(work) => work.buffer.size(),
-            Job::Write(writes) => writes.len() * 64,
-            // Not in one group with commits, which would wait for it.
-            Job::Must(_) | Job::Flush | Job::Settle | Job::Close => usize::MAX,
-        };
-        self.queue.run(place, job, size, |jobs| {
+        let size = job.size();
+        self.queue.put(place, job, size);
+        self.finish(place)
+    }
+
+    /// Wait until the job that has this place is done, or do it.
+    pub fn finish(&self, place: &Place) -> Answer {
+        self.queue.finish(place, |jobs, answers| {
             // Those who queue behind would wait for ever for a leader that
             // is gone, and nobody knows what it left in the store.
-            catch_unwind(AssertUnwindSafe(|| self.lead(jobs))).unwrap_or_else(|_| {
+            catch_unwind(AssertUnwindSafe(|| self.lead(jobs, answers))).unwrap_or_else(|_| {
                 self.host.die("the thread that commits died of a fault in MySup");
                 std::process::abort()
             })
         })
-    }
-
-    /// Do a group's jobs. In one thread at a time.
-    fn lead(&self, mut jobs: Vec<Job>) -> Vec<Answer> {
-        let mut writer = self.writer.lock().unwrap();
-        let writer = &mut *writer;
-        let group = jobs.len();
-        let number = self.committed.load(Ordering::Relaxed) + 1;
-        let mut done = Ok(number);
-        if writer.db.is_none() {
-            done = Err(CLOSED.to_string());
-        } else if matches!(jobs[0], Job::Commit(_) | Job::Write(_) | Job::Must(_)) {
-            match self.write_group(writer, &mut jobs, number) {
-                Ok(tallies) => {
-                    race!();
-                    // Before anybody lets a lock go.
-                    self.committed.store(number, Ordering::Release);
-                    race!();
-                    self.groups.fetch_add(1, Ordering::Relaxed);
-                    self.grouped.fetch_add(group as u64, Ordering::Relaxed);
-                    for tally in tallies {
-                        tally.table.tallied(tally.by, tally.next);
-                    }
-                }
-                Err(why) => done = Err(why),
-            }
-        } else if let Err(why) = self.rest(writer, &jobs[0]) {
-            done = Err(why);
-        }
-        if matches!(jobs[0], Job::Write(_) | Job::Must(_)) {
-            writer.reserve.fill();
-        }
-        jobs.into_iter()
-            .map(|job| Answer {
-                number: done.clone(),
-                work: match job {
-                    Job::Commit(work) => Some(work),
-                    _ => None,
-                },
-                group,
-            })
-            .collect()
-    }
-
-    /// One commit of supdb's for the whole group.
-    fn write_group(&self, writer: &mut Writer, jobs: &mut [Job], number: u64) -> Res<Vec<Tally>> {
-        let tallies = tallies(jobs);
-        let mut tries = 0;
-        loop {
-            let db = writer.db.as_mut().ok_or(CLOSED)?;
-            db.put(dict::LAST, &number.to_le_bytes());
-            for tally in &tallies {
-                db.put(&dict::tally_key(tally.table.primary().id), &tally.value);
-            }
-            for job in jobs.iter_mut() {
-                match job {
-                    Job::Commit(work) => work.buffer.stage(number, db),
-                    Job::Write(writes) | Job::Must(writes) => stage(db, writes),
-                    Job::Flush | Job::Settle | Job::Close => {}
-                }
-            }
-            // After every change of the group: a fold is of the run as it is
-            // then.
-            let folds = jobs.iter().flat_map(|job| match job {
-                Job::Commit(work) => &work.folds[..],
-                _ => &[],
-            });
-            let mut folds: Vec<&(Key, usize)> = folds.collect();
-            folds.sort_unstable();
-            folds.dedup();
-            for (run, width) in folds {
-                if fold(db, &mut writer.run, &mut writer.record, run, *width) {
-                    self.folds.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            race!();
-            let Err(e) = db.commit() else {
-                return Ok(tallies);
-            };
-            tries += 1;
-            self.say(writer, &format!("a commit failed, try {tries} of {TRIES}: {e}"));
-            let given = matches!(jobs[0], Job::Must(_)) && writer.reserve.give(&e);
-            // Of any other kind it is known: nothing of the group is there.
-            if e.kind() == ErrorKind::Kept && self.reopen(writer)? == number {
-                return Ok(tallies);
-            }
-            if tries >= TRIES && !given {
-                return Err(format!("the commit failed: {e}"));
-            }
-        }
-    }
-
-    /// Open the store again under the running server. Answers its last commit's
-    /// number: whether one in doubt is there, only this can tell. So where it
-    /// fails, nobody may be told anything, and the server must not go on.
-    fn reopen(&self, writer: &mut Writer) -> Res<u64> {
-        // Until this is let go no handle gets a reader.
-        let mut readers = self.readers.lock().unwrap();
-        readers.take_back();
-        self.reopened.fetch_add(1, Ordering::Relaxed);
-        drop(writer.db.take());
-        let open = || {
-            Db::open(&self.dir, self.options.clone()).inspect_err(|e| {
-                writer.reserve.give(e);
-            })
-        };
-        let opened = patiently(open).map_err(text).and_then(|db| {
-            Ok((last_of(&db)?.ok_or("no commit number")?, db.reader().map_err(text)?, db))
-        });
-        writer.reserve.fill();
-        match opened {
-            Ok((last, reader, db)) => {
-                readers.template = Some(reader);
-                writer.db = Some(db);
-                Ok(last)
-            }
-            Err(why) => {
-                self.host.die(&format!("the store failed and cannot be opened again: {why}"));
-                Err(why)
-            }
-        }
-    }
-
-    /// Log a failure, unless one was logged just now.
-    fn say(&self, writer: &mut Writer, message: &str) {
-        if writer.said.is_none_or(|said| said.elapsed() >= SAY_EVERY) {
-            writer.said = Some(Instant::now());
-            self.host.log(Level::Warning, message);
-        }
-    }
-
-    fn rest(&self, writer: &mut Writer, job: &Job) -> Res<()> {
-        let db = writer.db.as_mut().ok_or(CLOSED)?;
-        if let Job::Close = job {
-            return writer.db.take().unwrap().close().map_err(text);
-        }
-        let mut settle = || {
-            db.flush()?;
-            if let Job::Flush = job {
-                return Ok(());
-            }
-            db.settle()?;
-            // Under `zpages=always` the compact form is built here; under the
-            // other two this does nothing.
-            db.zpages_settle()
-        };
-        let Err(e) = settle() else {
-            return Ok(());
-        };
-        if e.kind() == ErrorKind::Kept {
-            self.reopen(writer)?;
-        }
-        Err(text(e))
     }
 
     // -- tables -----------------------------------------------------------
@@ -899,6 +776,16 @@ impl Store {
     /// How often the store was opened again after a failure.
     pub fn reopened(&self) -> u64 {
         self.reopened.load(Ordering::Relaxed)
+    }
+
+    /// Prepared transactions that are not decided.
+    pub fn prepared_now(&self) -> usize {
+        self.slots.used()
+    }
+
+    /// How often something that others could see was lost.
+    pub fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Dropped indexes whose keys are not all deleted. For tests, and for

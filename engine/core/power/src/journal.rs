@@ -60,7 +60,18 @@ pub struct Defined {
     pub unclear: bool,
 }
 
+/// A transaction that is to be committed, by the server's log or by its client.
+pub struct Logged {
+    /// It came before the power went, and so is in what is left of the log.
+    pub before: bool,
+    /// Its client says so, and the log does not.
+    pub own: bool,
+}
+
 pub struct Journal {
+    /// What a server has in a log of its own: the names of the transactions that
+    /// were prepared and have the word to commit. It is on the device at once.
+    pub log: Mutex<BTreeMap<Vec<u8>, Logged>>,
     pub tries: Vec<Mutex<Vec<Try>>>,
     pub raised: Vec<Raised>,
     pub defined: Mutex<Defined>,
@@ -77,6 +88,7 @@ pub struct Journal {
 impl Journal {
     pub fn new(cut: Arc<AtomicBool>, faulty: bool) -> Journal {
         Journal {
+            log: Mutex::default(),
             tries: (0..WRITERS).map(|_| Mutex::default()).collect(),
             raised: HOT.map(|_| Raised::default()).collect(),
             defined: Mutex::new(Defined { states: vec![Tables::new()], sure: 0, unclear: false }),
@@ -94,7 +106,7 @@ impl Journal {
 
     /// Note an answer, which has just come.
     pub fn answer<E: std::fmt::Debug>(&self, result: Result<(), E>) -> Answer {
-        let before = !self.cut.load(SeqCst);
+        let before = self.before();
         match result {
             Ok(()) => {
                 self.count("commits");
@@ -105,6 +117,10 @@ impl Journal {
                 Answer::Failed(before)
             }
         }
+    }
+
+    pub fn before(&self) -> bool {
+        !self.cut.load(SeqCst)
     }
 
     /// Something failed: only where calls may.

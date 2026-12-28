@@ -256,7 +256,7 @@ fn a_run_folded_already_is_not_folded_again() {
         db.append(b"~torn", &[HAS, 1]);
     }
     let (mut run, mut record) = (Run::default(), Vec::new());
-    let mut folds = |key: &[u8]| fold(db, &mut run, &mut record, key, 4);
+    let mut folds = |key: &[u8]| commit::fold(db, &mut run, &mut record, key, 4);
     assert_eq!([folds(b"~run"), folds(b"~run")], [true, false]);
     assert!(!folds(b"~torn"));
 }
@@ -456,11 +456,24 @@ fn readers_are_lent_beside_a_reopening() {
             let (home, done) = (&home, &done);
             s.spawn(move || {
                 with_pauses(seed);
-                let ask = |handle: &Handle| {
-                    let published = home.store.committed();
+                let read = |handle: &Handle| {
                     let look = home.store.handle(handle).unwrap();
                     let mut last = 0;
-                    look.read_all(dict::LAST, |v| last = dict::long(v).unwrap()).unwrap();
+                    look.read_all(dict::LAST, |v| last = dict::last(v).unwrap().0).unwrap();
+                    last
+                };
+                let ask = |handle: &Handle| {
+                    let published = home.store.committed();
+                    let mut last = read(handle);
+                    // Lost by the sync that failed, and about to be made again
+                    // under another number: whoever asks then has it.
+                    while last < published && home.store.committed() == published {
+                        assert!(!done.load(Ordering::Relaxed), "{published} is lost");
+                        std::thread::yield_now();
+                    }
+                    if last < published {
+                        last = read(handle);
+                    }
                     assert!(last >= published, "{last} read, and {published} was published");
                 };
                 // A reader of the store as it was shows only once there is a
@@ -562,8 +575,14 @@ fn a_store_goes_on_after_what_supdb_takes_for_its_end() {
             assert_eq!(Small::read(&out), before, "{what}: change {i}");
             let after = row(7, 1_000 + i);
             before.update(&after, &mut trans, &table, LONG).unwrap();
+            let reopened = home.store.reopened();
             trans.commit().unwrap();
             number += 1;
+            // Others could see the commit before its sync failed. It was made
+            // again under a number of its own.
+            if home.store.reopened() > reopened && home.store.committed() > number {
+                number += 1;
+            }
             assert_eq!(home.store.committed(), number, "{what}: change {i}");
             before = after;
             if i % 100 == 0 {

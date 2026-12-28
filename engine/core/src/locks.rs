@@ -88,8 +88,18 @@ struct Sleep {
 }
 
 impl Owner {
+    /// `id` is nobody else's.
     pub fn new(id: u64) -> Owner {
         Owner { id, sleep: Mutex::default(), wake: Condvar::new() }
+    }
+
+    pub fn another() -> Owner {
+        static OWNERS: AtomicU64 = AtomicU64::new(1);
+        Owner::new(OWNERS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     fn sleep(&self) -> MutexGuard<'_, Sleep> {

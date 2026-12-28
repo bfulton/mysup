@@ -86,6 +86,8 @@ pub struct Buffer {
 const ENTRY: usize = 64;
 /// An entry of the undo list.
 const UNDONE: usize = std::mem::size_of::<(Key, Option<Change>)>();
+/// What supdb's log puts around a key and its value, and more than that.
+const RECORD: usize = 32;
 /// Bytes no longer referred to, before it is worth moving the others.
 const SLACK: usize = 1 << 20;
 
@@ -105,6 +107,13 @@ impl Buffer {
     /// Bytes held, roughly.
     pub fn size(&self) -> usize {
         self.bytes.len() + self.changes.len() * ENTRY + self.undo.len() * UNDONE + self.long
+    }
+
+    /// The room that what `stage` writes takes on the disk, and no less.
+    pub fn to_write(&self) -> u64 {
+        // The keys of the rows stand once more in each index entry.
+        let keys: usize = self.changes.keys().map(|key| key.len() + RECORD).sum();
+        (self.used + keys) as u64
     }
 
     pub fn changed_rows(&self) -> usize {
@@ -372,6 +381,75 @@ impl Buffer {
             }
         }
     }
+
+    // -- written down, for whoever may have to make the changes later ------
+
+    /// Every change, one behind the other, to `to`, and `full` called with it
+    /// after each: what `read_down` makes the same buffer of.
+    pub fn write_down(&self, to: &mut Vec<u8>, mut full: impl FnMut(&mut Vec<u8>)) {
+        for (key, change) in &self.changes {
+            let (tag, more) = match *change {
+                Change::Row { len, replaces: false, .. } => (mark::ROW, len),
+                Change::Row { len, replaces: true, .. } => (mark::REPLACES, len),
+                Change::Gone => (mark::GONE, 0),
+                Change::Entry { run, has: false } => (mark::HAD, u32::from(run)),
+                Change::Entry { run, has: true } => (mark::HAS, u32::from(run)),
+            };
+            to.push(tag);
+            to.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            to.extend_from_slice(&more.to_le_bytes());
+            to.extend_from_slice(key);
+            to.extend_from_slice(self.image(*change));
+            full(to);
+        }
+    }
+
+    /// Take in what was written down: a buffer, or a part of one that ends with
+    /// a change. None where the bytes are nothing of the kind.
+    pub fn read_down(&mut self, mut from: &[u8]) -> Option<()> {
+        while let Some((tag, rest)) = from.split_first() {
+            let (long, rest) = rest.split_at_checked(4)?;
+            let (more, rest) = rest.split_at_checked(4)?;
+            let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+            let (key, rest) = rest.split_at_checked(word(long) as usize)?;
+            let more = word(more);
+            from = rest;
+            let change = match *tag {
+                mark::ROW | mark::REPLACES => {
+                    let (image, rest) = rest.split_at_checked(more as usize)?;
+                    from = rest;
+                    let at = self.bytes.len();
+                    self.bytes.extend_from_slice(image);
+                    self.bytes.extend_from_slice(&[0; NUMBER]);
+                    Change::Row { at, len: more, replaces: *tag == mark::REPLACES }
+                }
+                mark::GONE => Change::Gone,
+                mark::HAD | mark::HAS if more as usize <= key.len() => {
+                    Change::Entry { run: u16::try_from(more).ok()?, has: *tag == mark::HAS }
+                }
+                _ => return None,
+            };
+            if self.replace(Key::new(key), Some(change)).is_some() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// The rows changed, by their keys.
+    pub fn changed(&self) -> impl Iterator<Item = &Key> {
+        let row = |c: &Change| !matches!(c, Change::Entry { .. });
+        self.changes.iter().filter(move |(_, c)| row(c)).map(|(k, _)| k)
+    }
+}
+
+/// How each change is marked where it is written down.
+mod mark {
+    pub const ROW: u8 = 1;
+    pub const REPLACES: u8 = 2;
+    pub const GONE: u8 = 3;
+    pub const HAD: u8 = 4;
+    pub const HAS: u8 = 5;
 }
 
 /// Rows changed, bytes of image and rows more than in the store: what one

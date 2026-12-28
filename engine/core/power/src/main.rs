@@ -3,10 +3,12 @@
 //!     cargo run --release -- [SECONDS=50] [SEED]     rounds, several at a time
 //!     cargo run --release -- cut|fault|birth SEED    one of them
 //!
-//! In a round eleven threads work on one store. Writers change rows of their own
+//! In a round twelve threads work on one store. Writers change rows of their own
 //! in two tables at once, some of them by the hundred; others all raise the same
 //! few rows; one inserts under numbers of the table's; one makes, fills, renames
-//! and drops tables; two hold views, and read them again and again. Then, by
+//! and drops tables; two hold views, and read them again and again. Half of the
+//! commits are in two phases, with a log beside the store as a server has one, and
+//! one thread has the store sync now and then and forgets what the log had. Then, by
 //! supdb's own file layer for tests (`tests/cutfs` in its repository):
 //!
 //! - `cut`: at some step of the store the power goes. What no sync had covered is
@@ -59,6 +61,8 @@ mod dict;
 mod key;
 #[path = "../../src/locks.rs"]
 mod locks;
+#[path = "../../src/prepared.rs"]
+mod prepared;
 #[path = "../../src/queue.rs"]
 mod queue;
 #[path = "../../src/reserve.rs"]
@@ -141,6 +145,7 @@ fn cut(root: &Path, seed: u64) {
     let what = format!("cut at {:?}", session.cut_step());
     session.restore(some_mode(&mut dice));
     let store = open(&dir, &options, &what);
+    check::recover(&store, &j, true, &what);
     check::check(&store, &j, true, &what);
     check::purged(&store, &what);
     check::check(&store, &j, true, &format!("{what}, after the purge"));
@@ -334,6 +339,7 @@ fn fault(root: &Path, seed: u64) {
         session.restore(some_mode(&mut dice));
     }
     let store = open(&dir, &options, &what);
+    check::recover(&store, &j, cut, &what);
     check::check(&store, &j, cut, &what);
     check::purged(&store, &what);
     check::check(&store, &j, cut, &format!("after the purge, {what}"));

@@ -29,6 +29,31 @@ fn dump(store: &Arc<Store>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     all
 }
 
+/// Decide what is prepared, as a server does when it starts: by what its log has.
+/// Of the log a power cut leaves what was in it before.
+pub fn recover(store: &Arc<Store>, j: &Journal, cut: bool, what: &str) {
+    let log = j.log.lock().unwrap();
+    let mut names = Vec::new();
+    loop {
+        let some = store.prepared.tell(3);
+        names.extend_from_slice(&some);
+        if some.len() < 3 {
+            break;
+        }
+    }
+    for name in names {
+        let commit = log.get(&name).is_some_and(|l| l.before || !cut);
+        j.count(if commit { "committed_at_the_start" } else { "undone_at_the_start" });
+        match store.decide_alone(&name, commit) {
+            Some(Ok(())) => {}
+            other => wrong!("{what}: {name:?} is told and cannot be decided: {other:?}"),
+        }
+    }
+    if store.prepared_now() > 0 {
+        wrong!("{what}: {} are prepared, and nobody was told", store.prepared_now());
+    }
+}
+
 /// `cut` where the store is what a power cut left: of some moment before the
 /// last answers, and with every answer that came before it.
 pub fn check(store: &Arc<Store>, j: &Journal, cut: bool, what: &str) {
@@ -66,7 +91,7 @@ fn keys_belong(
     what: &str,
 ) -> u64 {
     let one = |key: &[u8]| all.iter().find(|(k, _)| k == key).map(|(_, values)| &values[0][..]);
-    let last = one(dict::LAST).and_then(dict::long).expect("the last commit's number");
+    let last = one(dict::LAST).and_then(dict::last).expect("the last commit's number").0;
     let next = one(dict::NEXT_ID).and_then(dict::word).expect("the next index's number");
     let mut known: BTreeSet<u32> =
         tables.values().flat_map(|t| t.indexes.iter().map(|i| i.id)).collect();
@@ -80,6 +105,8 @@ fn keys_belong(
         let (id, _) = key::index_of(key).unwrap();
         let counts = key.starts_with(dict::TALLY) || key.starts_with(dict::COUNTS);
         let good = match id {
+            // Everybody had an answer.
+            0 if key.starts_with(dict::PREPARED) => false,
             0 if counts => primaries.contains(&dict::id_of(key).unwrap()),
             0 => true,
             _ => known.contains(&id) && id < next,

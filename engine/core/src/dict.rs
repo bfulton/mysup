@@ -4,7 +4,8 @@
 //! ```text
 //! 00 v          the format
 //! 00 n          the next index number
-//! 00 l          the last commit's number
+//! 00 l          the last commit's number, and the last group's
+//! 00 p <slot>   a prepared transaction, in parts (prepared.rs)
 //! 00 t <name>   a table's indexes, the primary key's first
 //! 00 r <id>     a table's rows and its next AUTO_INCREMENT value
 //! 00 c <id>     rows and keys of a table's indexes when last counted
@@ -30,6 +31,7 @@ pub const TABLES: &[u8] = b"\0t";
 pub const TALLY: &[u8] = b"\0r";
 pub const COUNTS: &[u8] = b"\0c";
 pub const DROPPED: &[u8] = b"\0d";
+pub const PREPARED: &[u8] = b"\0p";
 
 pub fn table_key(name: &str) -> Vec<u8> {
     [TABLES, name.as_bytes()].concat()
@@ -50,6 +52,42 @@ pub fn dropped_key(id: u32) -> Vec<u8> {
 /// The number at the end of such a key.
 pub fn id_of(key: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(key.get(2..)?.try_into().ok()?))
+}
+
+pub fn prepared_key(slot: u32, part: u32) -> [u8; 10] {
+    let mut key = [0; 10];
+    key[..2].copy_from_slice(PREPARED);
+    key[2..6].copy_from_slice(&slot.to_be_bytes());
+    key[6..].copy_from_slice(&part.to_be_bytes());
+    key
+}
+
+/// What the keys of every part of a slot begin with.
+pub fn slot_prefix(slot: u32) -> [u8; 6] {
+    *prepared_key(slot, 0).first_chunk().unwrap()
+}
+
+/// The slot and the part of such a key.
+pub fn prepared_of(key: &[u8]) -> Option<(u32, u32)> {
+    let (slot, part) = key.get(2..)?.split_at_checked(4)?;
+    Some((u32::from_be_bytes(slot.try_into().ok()?), u32::from_be_bytes(part.try_into().ok()?)))
+}
+
+/// What lies under `LAST`: the number of the last commit that changed what
+/// others see, and that of the last group, which may have changed nothing of
+/// the kind.
+pub fn encode_last(number: u64, group: u64) -> [u8; 16] {
+    let mut value = [0; 16];
+    value[..8].copy_from_slice(&number.to_le_bytes());
+    value[8..].copy_from_slice(&group.to_le_bytes());
+    value
+}
+
+pub fn last(value: &[u8]) -> Option<(u64, u64)> {
+    let (number, group) = value.split_at_checked(8)?;
+    // Before there were prepared transactions a group was a commit.
+    let group = if group.is_empty() { 0 } else { long(group)? };
+    Some((long(number)?, group))
 }
 
 pub fn word(value: &[u8]) -> Option<u32> {
@@ -115,6 +153,9 @@ struct Ids {
     /// What the store has.
     saved: u64,
 }
+
+/// No value to be given is this: it stands for not knowing what the store has.
+const UNKNOWN: u64 = 0;
 
 /// A table, for as long as anybody uses it: under one name today and perhaps
 /// under another tomorrow, so the name is not here.
@@ -191,6 +232,16 @@ impl Table {
     pub fn tallied(&self, by: i64, next: u64) {
         self.rows.fetch_add(by, Ordering::Relaxed);
         self.ids.lock().unwrap().saved = next;
+    }
+
+    /// That commit is lost, and `by` rows with it.
+    pub fn untallied(&self, by: i64) {
+        self.rows.fetch_sub(by, Ordering::Relaxed);
+    }
+
+    /// The store may not have what it had: the next commit is to write it.
+    pub fn forget_saved(&self) {
+        self.ids.lock().unwrap().saved = UNKNOWN;
     }
 
     pub fn load_tally(&self, value: &[u8]) -> bool {

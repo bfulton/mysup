@@ -22,6 +22,7 @@ mod cursor;
 mod dict;
 mod key;
 mod locks;
+mod prepared;
 mod queue;
 mod reserve;
 mod run;
@@ -357,6 +358,8 @@ type Stats<T> = &'static [(&'static str, fn(&T) -> u64)];
 const STATS: Stats<Store> = &[
     ("commits\0", |s| s.grouped.load(Ordering::Relaxed)),
     ("commit_groups\0", |s| s.groups.load(Ordering::Relaxed)),
+    ("commit_syncs\0", |s| s.syncs.load(Ordering::Relaxed)),
+    ("prepared\0", |s| s.prepared_now() as u64),
     ("folds\0", |s| s.folds.load(Ordering::Relaxed)),
     ("rows_locked\0", |s| s.locks.held() as u64),
     ("lock_waits\0", |s| s.locks.counts.waits.load(Ordering::Relaxed)),
