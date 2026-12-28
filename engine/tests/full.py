@@ -31,6 +31,10 @@ sys.path.insert(0, HERE)
 from client import Session  # noqa: E402
 from mysupbench.server import Flavor, Instance  # noqa: E402
 
+# What a read ends with that is under way when a commit fails for good and the
+# store is opened again. The next one is answered.
+ENDED = "the store failed and was opened again"
+
 WORK = "/var/tmp/mysup-bench/engine-full"
 DISK = WORK + "/disk"
 SIZE = 160 << 20
@@ -103,9 +107,12 @@ class Changer(threading.Thread):
             self.refused.append(str(refused))
         self.s.sql(f"RENAME TABLE {a} TO {b}")
         self.s.sql(f"RENAME TABLE {b} TO {a}")
-        got = self.s.sql(f"SELECT COUNT(*), SUM(v) FROM {a}")
-        if got != [["500", "125250"]]:
-            self.wrong = f"{a} has {got}"
+        for _ in range(5):
+            got = self.s.ask(f"SELECT COUNT(*), SUM(v) FROM {a}")
+            if ENDED not in str(got.error):
+                break
+        if got.error or got.rows != [["500", "125250"]]:
+            self.wrong = f"{a} has {got.error or got.rows}"
             self.stop = True
         self.done += 1
 
@@ -175,8 +182,6 @@ def main():
         changers = [Changer(inst.sock, who) for who in range(2)]
         for w in writers + changers:
             w.start()
-        # A read that is under way when a commit fails for good, and the store is
-        # opened again, ends with an error; the next one is answered.
         read, ended = 0, 0
         for turn in range(3):
             time.sleep(1)
@@ -186,7 +191,7 @@ def main():
             while time.monotonic() < until:
                 fill()
                 error = s.ask("SELECT COUNT(*) FROM t WHERE block < 2000").error
-                if error and "the store failed and was opened again" not in str(error):
+                if error and ENDED not in str(error):
                     sys.exit(f"the disk is full, and a read has {error}")
                 read, ended = read + 1, ended + bool(error)
                 time.sleep(0.2)
