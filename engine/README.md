@@ -180,8 +180,9 @@ to three of them. Where the server reads MySup's tables in another way than Inno
 has them read in both ways and takes the time.
 
 `tests/full.py` gives the store a small filesystem, fills it to the last byte three
-times and makes room again, under three writers and two sessions that copy, rename
-and drop tables.
+times and makes room again, under three writers, two sessions that copy, rename
+and drop tables, and three that prepare transactions. What is prepared is decided on
+the full disk, some of it by the next server.
 
 `tests/limited.py` gives the server a memory group of 512 MiB and a table that does
 not fit in it, loads it, has 64 sessions at work on it while 64 more stay connected

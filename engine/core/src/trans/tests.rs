@@ -828,8 +828,8 @@ fn a_long_run_is_folded_now_and_then() {
     }
     trans.commit().unwrap();
     let folds = || home.store.folds.load(Ordering::Relaxed);
-    // What one transaction has made that long it folds itself.
-    assert_eq!(folds(), 3);
+    // What one transaction has made that long it folds itself, and looks at once.
+    assert_eq!((folds(), trans.read_whole), (3, 3));
     let run = row(0).run(&table, 1);
     let handle = Handle::default();
     let mut longest = 0;
@@ -845,6 +845,8 @@ fn a_long_run_is_folded_now_and_then() {
     // It wants a fold at an eighth of its rows.
     assert!((2_500..4_500).contains(&longest), "{longest}");
     assert!((3 + 2..=3 + 10).contains(&folds()), "{}", folds());
+    // One change in eight is followed by a look, and few of those read all of a run.
+    assert!((4..600).contains(&trans.read_whole), "{} of 2000", trans.read_whole);
     assert_eq!(home.rows(&table).len(), N as usize - 8_000);
 }
 

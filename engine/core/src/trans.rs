@@ -136,6 +136,9 @@ pub struct Trans {
     promise: Option<Promise>,
     /// Runs that grew, to be looked at before the commit.
     grown: Vec<(Key, usize)>,
+    /// How many runs were read whole to see whether they want a fold.
+    #[cfg(test)]
+    read_whole: usize,
     dice: u32,
     /// Bytes the changes and the locks may take.
     most: usize,
@@ -258,6 +261,8 @@ impl Trans {
             copying: None,
             promise: None,
             grown: Vec::new(),
+            #[cfg(test)]
+            read_whole: 0,
             dice: id as u32 | 1,
             most: usize::MAX,
             #[cfg(test)]
@@ -1082,6 +1087,10 @@ impl Trans {
             };
             if roll % records.max(1) >= noted.len() as u64 * EACH_TIME {
                 continue;
+            }
+            #[cfg(test)]
+            {
+                self.read_whole += 1;
             }
             // What this transaction is about to write to it, roughly.
             let own = (noted.len() - 1) * LOOKS as usize + 1;
