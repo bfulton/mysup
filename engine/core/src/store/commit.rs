@@ -487,6 +487,7 @@ impl Store {
                 continue;
             };
             tries += 1;
+            group.answers.wake();
             self.say(writer, &format!("a commit failed, try {tries} of {TRIES}: {e}"));
             // Not at the cost of anybody's commit.
             writer.spoil(&format!("a commit failed: {e}"));
@@ -580,6 +581,7 @@ impl Store {
         if group.left().next().is_none() {
             return Ok(());
         }
+        group.answers.wake();
         let mut tries = 0;
         while let Err(e) = writer.db.as_mut().unwrap().sync() {
             // It may have been about something else. The group's commit is there

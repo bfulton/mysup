@@ -129,9 +129,10 @@ pub fn fixed_options() -> Options {
         // What supdb would keep for scans of what was just written: merged copies
         // of the blocks, and the order of the keys in memory kept current by every
         // commit. To a server's small commits that costs more than its scans gain
-        // by it, and it is memory beside the budget (docs/m3.md).
+        // by it, and it is memory beside the budget (docs/m3.md). A thread to see to
+        // them would find nothing to do, and look for it after every commit.
         scan_block_cache: false,
-        upkeep: Upkeep::Background(0),
+        upkeep: Upkeep::Inline,
         // A flush writes out what is in memory and leaves the merging to the
         // background.
         partition_on_flush: false,

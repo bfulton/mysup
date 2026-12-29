@@ -36,18 +36,18 @@ impl<R> Default for Seat<R> {
 }
 
 impl<R> Seat<R> {
-    fn answer(&self, answer: R) {
-        *self.state.lock().unwrap() = State::Done(answer);
-        self.wake.notify_one();
+    /// Put the answer there. Whether somebody waits for it, and is to be woken.
+    fn answer(&self, answer: R) -> bool {
+        let was = std::mem::replace(&mut *self.state.lock().unwrap(), State::Done(answer));
+        matches!(was, State::Waits)
     }
 
-    /// Have it lead, if it waits.
+    /// Have it lead, if it waits. It is to be woken then.
     fn call(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         let waits = matches!(*state, State::Waits);
         if waits {
             *state = State::Leads;
-            self.wake.notify_one();
         }
         waits
     }
@@ -99,13 +99,28 @@ impl<J, R> Default for Queue<J, R> {
 
 /// Where whoever does a group's work puts the answers, by the jobs' places in
 /// the group: each once, and any of them before the others are done.
+///
+/// To wake somebody takes longer than to commit for them. So it is done last,
+/// when the next group is under way, or where the work says so.
 pub struct Answers<R> {
     seats: Vec<Option<Arc<Seat<R>>>>,
+    /// Those who have their answers and sleep.
+    asleep: Vec<Arc<Seat<R>>>,
 }
 
 impl<R> Answers<R> {
     pub fn give(&mut self, i: usize, answer: R) {
-        self.seats[i].take().expect("a job is answered once").answer(answer);
+        let seat = self.seats[i].take().expect("a job is answered once");
+        if seat.answer(answer) {
+            self.asleep.push(seat);
+        }
+    }
+
+    /// Wake those who have their answers. For work that goes on for long.
+    pub fn wake(&mut self) {
+        for seat in self.asleep.drain(..) {
+            seat.wake.notify_one();
+        }
     }
 }
 
@@ -122,6 +137,10 @@ impl<J, R> Queue<J, R> {
     /// to panic: those behind would wait for ever.
     pub fn finish(&self, seat: &Arc<Seat<R>>, work: impl Fn(Vec<J>, &mut Answers<R>)) -> R {
         loop {
+            // In nobody's way.
+            if let Some(answer) = seat.take(false) {
+                return answer;
+            }
             let mut line = self.line.lock().unwrap();
             // Under the line's lock: whoever looks there for one who waits finds
             // this one, and nobody is told to lead twice.
@@ -138,8 +157,9 @@ impl<J, R> Queue<J, R> {
             line.busy = true;
             let (jobs, seats) = line.group();
             drop(line);
+            let seats = seats.into_iter().map(Some).collect();
+            let mut answers = Answers { seats, asleep: Vec::new() };
             if !jobs.is_empty() {
-                let mut answers = Answers { seats: seats.into_iter().map(Some).collect() };
                 work(jobs, &mut answers);
                 assert!(answers.seats.iter().all(|s| s.is_none()), "a job without an answer");
             }
@@ -147,7 +167,13 @@ impl<J, R> Queue<J, R> {
             // nothing is known but that it will come: it finds nobody at work
             // then, and so does whoever comes before it.
             let mut line = self.line.lock().unwrap();
-            line.busy = line.jobs.iter().any(|(_, _, seat)| seat.call());
+            let next = line.jobs.iter().map(|job| &job.2).find(|seat| seat.call()).cloned();
+            line.busy = next.is_some();
+            drop(line);
+            if let Some(next) = next {
+                next.wake.notify_one();
+            }
+            answers.wake();
         }
     }
 
