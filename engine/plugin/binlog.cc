@@ -211,7 +211,8 @@ void get_both(THD *thd, handler_binlog_event_group_info *info, uint64_t file,
    or has none.
 
    The last one that got none, of each of the primary's domains that are applied by
-   themselves. Guarded by LOCK_commit_ordered. */
+   themselves. No number comes twice while the server runs. Guarded by
+   LOCK_commit_ordered. */
 struct Refused
 {
   const rpl_parallel_entry *domain;
@@ -220,15 +221,23 @@ struct Refused
 std::vector<Refused> refused;
 
 /* The server lets those that wait for a transaction know that it failed, but not
-   those that commit in one group with it. */
+   those that commit in one group with it. Whether that one is over by now says
+   nothing: it is as soon as its own thread has seen that it failed. */
 bool follows_a_refused(const rpl_group_info *applied)
 {
   const rpl_parallel_entry *domain= applied->parallel_entry;
   for (const Refused &one : refused)
     if (one.domain == domain)
-      return domain && one.number == applied->wait_commit_sub_id &&
-             one.number > domain->last_committed_sub_id;
+      return domain && one.number && one.number == applied->wait_commit_sub_id;
   return false;
+}
+
+/* The server may have tried it once more. */
+void not_refused(const rpl_group_info *applied)
+{
+  for (Refused &one : refused)
+    if (one.number == applied->gtid_sub_id)
+      one.number= 0;
 }
 
 void refuse(const rpl_group_info *applied)
@@ -241,6 +250,16 @@ void refuse(const rpl_group_info *applied)
       return;
     }
   refused.push_back({domain, applied->gtid_sub_id});
+}
+
+/* A test's: every 40th finds no room, the first time that it comes. */
+bool comes_in_vain(uint64 number)
+{
+  static uint64 last;
+  if (number % 40 || number <= last)
+    return false;
+  last= number;
+  return true;
 }
 
 /* A transaction of MySup's, or none: DDL, another engine's, XA COMMIT.
@@ -262,6 +281,13 @@ bool write_direct_ordered(IO_CACHE *cache, handler_binlog_event_group_info *info
     my_error(ER_PRIOR_COMMIT_FAILED, MYF(0));
     return true;
   }
+  if (applied && DBUG_IF("mysup_refuse_some") && gtid && comes_in_vain(gtid->seq_no))
+  {
+    committing= {nullptr, nullptr};
+    refuse(applied);
+    my_error(ER_ERROR_ON_WRITE, MYF(0), "the log", ENOSPC);
+    return true;
+  }
   mysup_log_at at;
   mysup_log_next(store, &at);
   info->out_file_no= at.file;
@@ -281,6 +307,8 @@ bool write_direct_ordered(IO_CACHE *cache, handler_binlog_event_group_info *info
       refuse(applied);
     return true;
   }
+  if (applied)
+    not_refused(applied);
   count_in(gtid);
   return false;
 }

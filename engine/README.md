@@ -112,7 +112,7 @@ python3 engine/test.py /opt/servers/mariadb-12.3.4      # the plugin in a server
 python3 engine/tests/random_sql.py /opt/servers/mariadb-12.3.4   # random statements
 python3 engine/tests/crowd.py /opt/servers/mariadb-12.3.4    # many sessions at once
 python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
-python3 engine/tests/phases.py /opt/servers/mariadb-12.3.4 engine/build xa   # and crash, and replica
+python3 engine/tests/phases.py /opt/servers/mariadb-12.3.4 engine/build xa   # and crash, replica, refused
 python3 engine/tests/alter.py /opt/servers/mariadb-12.3.4    # tables altered under load
 python3 engine/tests/plans.py /opt/servers/mariadb-12.3.4    # the optimizer's plans
 python3 engine/tests/binlog.py /opt/servers/mariadb-12.3.4   # with the binary log in the store
@@ -173,7 +173,9 @@ and with none but both engines: afterwards the log and the tables must agree.
 kills. `count` kills a server whose sessions commit in both engines as fast as they can, and
 every transaction in the log must be in the tables, and no other. `replica`
 kills a primary under load and three replicas that apply in parallel, with their logs in
-the three places, and in the end all four must hold the same rows.
+the three places, and in the end all four must hold the same rows. `refused DEBUG_SERVER
+DEBUG_PLUGIN` has a replica find no room in its log for every 40th transaction, and in the
+end that log must have all of the primary's, each once and in the same order.
 
 `tests/binlog.py` runs the same statements on two servers, one with its binary log in
 InnoDB and one with it in MySup, and the two logs must hold the same events. Then it kills,

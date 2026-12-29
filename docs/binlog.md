@@ -169,7 +169,10 @@ often than they need be.
   one: most open InnoDB's files.
 - [`engine/tests/phases.py`](../engine/tests/phases.py): killed at each step of a commit, of
   one engine and of two, and of an XA transaction; replicas of a primary that is killed again
-  and again; every transaction that was answered counted.
+  and again; every transaction that was answered counted. And a replica that applies in
+  parallel and finds no room for every 40th transaction: its log has all of the primary's, each
+  once and in the same order. That one was written after the full disk had shown a fault: the
+  transactions behind a refused one were written now and then.
 - [`engine/tests/full.py`](../engine/tests/full.py) with `log` and `replica`: the disk is filled
   to the last byte again and again under a server that keeps its log, and under a replica that
   applies up to eight transactions at a time. In the end a replica that read the log has the

@@ -6,6 +6,7 @@ in a client's own hands.
     python3 engine/tests/phases.py SERVER PLUGIN xa
     python3 engine/tests/phases.py SERVER PLUGIN count [ROUNDS]
     python3 engine/tests/phases.py SERVER PLUGIN replica [SECONDS] [SEED] [ENGINE] [LOG]
+    python3 engine/tests/phases.py SERVER PLUGIN refused DEBUG_SERVER DEBUG_PLUGIN
 
 SERVER  a MariaDB server's packages unpacked, as for engine/test.py
 PLUGIN  where ha_mysup.so is
@@ -24,6 +25,9 @@ replica A primary under load, with its log where LOG says (files, innodb or
         mysup), and replicas that apply in parallel, with their logs in each of
         the three places. All are killed again and again, and in the end hold the
         same.
+refused A replica that applies in parallel, with its log inside MySup, which finds
+        no room for every 40th transaction the first time it comes. In the end its
+        log has all of the primary's transactions, each once and in the same order.
 """
 
 import glob
@@ -739,11 +743,95 @@ def state(s, tables):
             + s.sql(f"CHECKSUM TABLE {t} EXTENDED")[0][1:] for t in tables}
 
 
+def refused(server, plugin):
+    fast = IN_MYSUP + [("log_slave_updates", "1"), ("binlog_commit_wait_count", "6"),
+                       ("binlog_commit_wait_usec", "4000")]
+    modes = ("conservative", "optimistic")
+    insts = make(server, plugin, {"primary": fast} | {
+        mode: IN_MYSUP + [
+            ("log_slave_updates", "1"), ("server_id", str(i + 2)),
+            ("slave_parallel_threads", "8"), ("slave_parallel_mode", mode),
+            ("skip-slave-start", None), ("gtid_pos_auto_engines", "MYSUP"),
+            ("debug_dbug", "+d,mysup_refuse_some")]
+        for i, mode in enumerate(modes)})
+    port, wrong = 33300, []
+    with open(insts["primary"].cnf) as f:
+        text = f.read().replace("skip-networking\n",
+                                f"port={port}\nbind-address=127.0.0.1\n")
+    with open(insts["primary"].cnf, "w") as f:
+        f.write(text)
+    try:
+        at_once([inst.start for inst in insts.values()])
+        s = s_of(insts["primary"])
+        s.sql("CREATE USER r@'127.0.0.1' IDENTIFIED BY ''")
+        s.sql("GRANT ALL ON *.* TO r@'127.0.0.1'")
+        s.sql("CREATE DATABASE d")
+        writers = range(8)
+        for w in writers:
+            s.sql(f"CREATE TABLE d.t{w} (id INT PRIMARY KEY, k INT NOT NULL, "
+                  "KEY (k)) ENGINE=MYSUP")
+
+        def write(w):
+            c = Session(insts["primary"].sock, "d")
+            for n in range(500):
+                c.sql(f"INSERT INTO t{w} VALUES ({n}, {n % 7})")
+        at_once([lambda w=w: write(w) for w in writers])
+        at = s.sql("SELECT @@gtid_binlog_pos")[0][0]
+
+        def gtids(c):
+            return [e[5].split("GTID ")[1].split()[0]
+                    for name, *_ in c.sql("SHOW BINARY LOGS")
+                    for e in c.sql(f"SHOW BINLOG EVENTS IN '{name}'") if e[2] == "Gtid"]
+        want = gtids(s)
+
+        def follow(mode):
+            r, stops = s_of(insts[mode]), 0
+            r.sql(f"CHANGE MASTER TO master_host='127.0.0.1', master_user='r', "
+                  f"master_port={port}, master_use_gtid=slave_pos, master_ssl=0")
+            r.sql("START SLAVE")
+            end = time.monotonic() + 100
+            while r.sql(f"SELECT MASTER_GTID_WAIT('{at}', 0.05)") != [["0"]]:
+                running, why = r.sql(
+                    "SELECT slave_sql_running, last_sql_error "
+                    "FROM information_schema.slave_status")[0]
+                if time.monotonic() > end:
+                    wrong.append(f"{mode}: it does not get there: {why}")
+                    return
+                if running != "Yes":
+                    stops += 1
+                    r.sql("STOP SLAVE")
+                    r.sql("START SLAVE")
+            got = gtids(r)
+            tried = int(r.sql("SHOW GLOBAL STATUS LIKE "
+                              "'Slave_retried_transactions'")[0][1])
+            print(f"{mode}: {len(got)} transactions, stopped {stops} times, "
+                  f"{tried} tried once more")
+            if got != want:
+                first = [i for i, two in enumerate(zip(want, got))
+                         if two[0] != two[1]][:1] or [min(len(want), len(got))]
+                wrong.append(f"{mode}: another order from {first[0]} on: "
+                             f"{want[first[0]:first[0] + 5]} are "
+                             f"{got[first[0]:first[0] + 5]}")
+            if stops + tried < 20:
+                wrong.append(f"{mode}: hardly any was refused")
+        at_once([lambda m=m: follow(m) for m in modes])
+    finally:
+        for inst in insts.values():
+            inst.kill()
+    if not wrong:
+        shutil.rmtree(WORK)
+    return wrong
+
+
 def main():
     server, plugin, what, *more = sys.argv[1:]
     plugin = os.path.abspath(plugin)
     if what == "crash":
         bad = crash(more[0], os.path.abspath(more[1]))
+    elif what == "refused":
+        bad = refused(more[0], os.path.abspath(more[1]))
+        for w in bad:
+            print("WRONG", w)
     elif what == "xa":
         bad = xa(server, plugin)
     elif what == "count":
