@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -243,6 +244,7 @@ def purges(inst, s, state):
           len(files(s)) == 1 and got[-1][0] == "Xid"
           and sum(k.startswith("Write_rows") for k, _ in got) > 3,
           [k for k, _ in got])
+    by_itself(s)
     # One prepared, and one with much of it in the log, over a reset.
     t.sql("XA START 'p'")
     t.sql("INSERT INTO d.m SELECT seq + 500000, seq, '' FROM seq_1_to_3000")
@@ -269,6 +271,40 @@ def purges(inst, s, state):
           re.fullmatch("Annotate_rows Table_map (W ){4,}Query ", got[0])
           and re.fullmatch("Annotate_rows Table_map (W ){4,}Xid", got[1])
           and "0-1-5" in str(s.sql(state)), (got, s.sql(state)))
+
+
+def by_itself(s):
+    """The purges that nobody asks for: by how large the log is, and by how old."""
+    for name, value in (("slave_connections_needed_for_purge", 0),
+                        ("max_binlog_size", 65536)):
+        s.sql(f"SET GLOBAL {name} = {value}")
+    s.sql("USE d")
+
+    def fill():
+        for _ in range(12):
+            s.sql("UPDATE m SET k = k + 1 WHERE id > 700000")
+    s.sql("INSERT INTO m SELECT seq + 700000, seq, REPEAT('y', 150) "
+          "FROM seq_1_to_300")
+    fill()
+    many = files(s)
+    check("a file ends at max_binlog_size", len(many) >= 10, many)
+    s.sql("SET GLOBAL max_binlog_total_size = 200000")
+    fill()
+    few = files(s)
+    check("the log keeps to max_binlog_total_size",
+          2 <= len(few) <= 5 and few[0] > many[-1], few)
+    s.sql("SET GLOBAL max_binlog_total_size = 0")
+    fill()
+    before = files(s)
+    s.sql("SET GLOBAL binlog_expire_logs_seconds = 1")
+    time.sleep(2.5)
+    # It is looked at by the first who writes to another file.
+    s.sql("FLUSH BINARY LOGS")
+    s.sql("INSERT INTO m (id, k) VALUES (65, 1)")
+    check("and to binlog_expire_logs_seconds",
+          len(files(s)) <= 2 and len(before) >= 10, (before, files(s)))
+    s.sql("SET GLOBAL binlog_expire_logs_seconds = 0")
+    s.sql("SET GLOBAL max_binlog_size = 1073741824")
 
 
 # -- the server's own tests --------------------------------------------------

@@ -221,7 +221,7 @@ fn birth(root: &Path, seed: u64) {
 /// What was answered is there, though the power goes at that very moment.
 fn answer(root: &Path, _: u64) {
     let mut n = 0;
-    while let Some((what, done, look)) = work::ANSWERS.get(n) {
+    for (what, done, look) in work::ANSWERS.iter().chain(logged::ANSWERS) {
         n += 1;
         let options = store::fixed_options();
         let dir = root.join(format!("{n}"));

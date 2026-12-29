@@ -43,7 +43,7 @@ pub fn make(store: &Arc<Store>) {
 }
 
 /// A thing that is to last once it is answered, and whether it is there.
-type Lasts = (&'static str, fn(&Arc<Store>), fn(&Arc<Store>) -> bool);
+pub type Lasts = (&'static str, fn(&Arc<Store>), fn(&Arc<Store>) -> bool);
 
 /// Every kind of them. Each begins with what `make` makes.
 pub const ANSWERS: &[Lasts] = &[
@@ -108,14 +108,14 @@ pub const ANSWERS: &[Lasts] = &[
 ];
 
 /// A row for `C`, not committed.
-fn one_row(store: &Arc<Store>) -> Trans {
+pub fn one_row(store: &Arc<Store>) -> Trans {
     let mut trans = begin(store, Isolation::Repeatable);
     let table = store.table("C").unwrap();
     Small { id: 1, k: 2, g: 3, pay: 4 }.insert(&mut trans, &table, LONG).unwrap();
     trans
 }
 
-fn has_row(store: &Arc<Store>) -> bool {
+pub fn has_row(store: &Arc<Store>) -> bool {
     let table = store.table("C").unwrap();
     let mut trans = begin(store, Isolation::Repeatable);
     let mut out = [0; IMAGE];

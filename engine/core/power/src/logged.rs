@@ -18,6 +18,7 @@ use crate::store::log::{Entry, Group, Loose, Running, Said, Tailing, RESERVED};
 use crate::store::Store;
 use crate::testing::*;
 use crate::trans::{Stop, Trans};
+use crate::work::{has_row, one_row, Lasts};
 
 /// What else the transaction of a group did.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -628,4 +629,89 @@ pub fn anew(store: &Arc<Store>, j: &Journal, what: &str) {
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// What is to last of the log once it is answered. `work::ANSWERS` has the rest.
+pub const ANSWERS: &[Lasts] = &[
+    ("an event group", |s| write(s, None).unwrap(), |s| has(s, 1)),
+    (
+        "a commit with its event group",
+        |s| {
+            begin(s);
+            let mut trans = one_row(s);
+            trans.commit_logged(s.log_entry(Group { first: &one(), ..Group::default() }));
+            trans.commit().unwrap();
+        },
+        |s| has(s, 1) && has_row(s),
+    ),
+    (
+        "a name in the log",
+        |s| write(s, Some(b"one")).unwrap(),
+        |s| has(s, 1) && says(s, Said::Committed),
+    ),
+    ("a prepare in the log", prepared, |s| says(s, Said::Prepared)),
+    (
+        "a roll back in the log",
+        |s| {
+            prepared(s);
+            s.log_roll_back(b"one").unwrap();
+        },
+        |s| says(s, Said::RolledBack),
+    ),
+    ("a log", begin, |s| s.log_begun()),
+    (
+        "another file of the log",
+        |s| {
+            begin(s);
+            s.log_flush(&state(0)).unwrap();
+        },
+        |s| s.log_files().len() == 2,
+    ),
+    (
+        "a purge of the log",
+        |s| {
+            begin(s);
+            s.log_flush(&state(0)).unwrap();
+            s.log_purge(1).unwrap();
+        },
+        |s| s.log_files().len() == 1,
+    ),
+    (
+        "a log begun anew",
+        |s| {
+            write(s, None).unwrap();
+            s.log_reset(&state(0)).unwrap();
+        },
+        |s| has(s, 0),
+    ),
+];
+
+fn begin(store: &Arc<Store>) {
+    store.log_flush(&state(0)).unwrap();
+}
+
+fn one() -> Vec<u8> {
+    head(0, Of::Nothing, 0, 0)
+}
+
+fn write(store: &Arc<Store>, xid: Option<&[u8]>) -> Result<(), String> {
+    begin(store);
+    let place = Running::new(store.clone()).place.clone();
+    store.log_write(&place, store.log_entry(Group { first: &one(), xid, ..Group::default() }));
+    store.log_written(&place)
+}
+
+fn prepared(store: &Arc<Store>) {
+    begin(store);
+    let mut running = Running::new(store.clone());
+    running.write(b"some").unwrap();
+    store.log_prepare(b"one", 1, running.take()).unwrap();
+}
+
+fn says(store: &Arc<Store>, what: Said) -> bool {
+    store.log_xids().iter().any(|(name, xid)| name == b"one" && xid.said == what)
+}
+
+fn has(store: &Arc<Store>, groups: usize) -> bool {
+    store.log_begun() && everything(store, "at the end").1.len() == groups
 }
