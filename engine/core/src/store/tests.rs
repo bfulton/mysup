@@ -129,10 +129,9 @@ fn a_start_goes_on_where_the_log_cannot_be_written_out() {
     let mut home = Home::new("stuck");
     let t = home.small("t");
     fill(&home, &t, 0..100);
-    let seq = home.store.writer.lock().unwrap().db.as_ref().unwrap().next_seq();
     home.store.crash();
     // Directories are in the way of the file that a start writes it to.
-    let segment = |n| home.dir.join(format!("seg-{n:08}-{seq:016}.sup"));
+    let segment = |n| home.dir.join(format!("seal-{n:08}.tmp"));
     let taken: Vec<PathBuf> = (0..10).map(segment).collect();
     taken.iter().for_each(|dir| std::fs::create_dir(dir).unwrap());
     assert_eq!(home.told.0.lock().unwrap().len(), 0);

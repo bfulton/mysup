@@ -8,7 +8,7 @@ build = "build.rs"
 
 [dependencies]
 # The commit ../Cargo.toml names.
-supdb = { git = "https://github.com/bfulton/supdb", rev = "7ef42ce221dc1df8f340df6118b7a27c1812db4c", features = ["testing"] }
+supdb = { git = "https://github.com/bfulton/supdb", rev = "9942100053dc6ea7573d836074a5cc3dfe72c10c", features = ["testing"] }
 libc = "0.2"
 
 [profile.release]
