@@ -20,6 +20,7 @@ first and looked up afterwards.
 
 With the log in the store there is nothing between the two. A crash leaves both or
 neither, no transaction of MySup's is prepared, and nothing is to be recovered.
+([One of more than one engine](#transactions-of-other-engines) is another matter.)
 
 ## How it is kept
 
@@ -61,7 +62,34 @@ InnoDB may say that it has committed before that is on the device. So a thousand
 are collected, every engine is told to write down what it has, and then all thousand
 are forgotten at once.
 
-### Two things about the server
+A transaction that changes an Aria table made with `TRANSACTIONAL=1` as well is the one case
+that is not safe in a crash. Aria cannot prepare, and then the server prepares nobody and
+commits one after the other: the log can have a transaction whose rows are not there. That
+is so with the log in files and in InnoDB, too.
+
+### When the disk is full
+
+A commit for which there is no room fails. Neither its rows nor its events are there, the
+client is told, and the server goes on. Two kinds of commit cannot be refused, because
+somebody relies on them already:
+
+- **`XA COMMIT` of a prepared transaction.** The client was told that it can be committed.
+- **A transaction that a replica applies beside others.** The server lets the next one go
+  as soon as this one has its place in the log, and does not wait for more. The replica's
+  position is then behind both, and it would never ask for this one again.
+
+MySup keeps 8 MiB of the disk aside. As long as that is whole, a mebibyte of such commits
+may be in the line, and what is kept is for them. Where it is not whole, or they are
+larger, the next transaction is let go only when this one is done. If one of them cannot be
+written in spite of that, for example because the device fails, the server stops, and its
+next start goes on from what is there. A replica whose disk was full stops with an error,
+as it should, and has every transaction once there is room and it is started again.
+
+With `gtid_strict_mode` on, `START SLAVE` is not enough for that, and the replica's server has
+to be started again: MariaDB counts a transaction before it asks any log to take it, and does
+not accept the same number a second time.
+
+### Three things about the server
 
 - **InnoDB's `commit_ordered` writes to InnoDB's own log** as soon as any engine keeps the
   log, whichever that is. With the log in MySup the server stood still at the first
@@ -70,6 +98,12 @@ are forgotten at once.
 - **The log is asked for a group after the engines' `commit_ordered`**, not in it. So MySup
   only notes there whose turn it is, and gives the changes and the group into the line
   together in the call that follows, under the same lock of the server's.
+- **A statement can fill two of the server's caches**, one for tables with transactions and
+  one for those without: with a trigger that writes into a MyISAM table, an `UPDATE` of two
+  tables, or a sequence. The engine is given one of them, and has to ask for the other.
+  InnoDB does so only if the transaction is its own. So with the log in InnoDB and the tables
+  in another engine, MariaDB 12.3.4 loses what such a statement did to the table without
+  transactions. With the log in MySup it is there, whatever engine the tables are in.
 
 ## What a client sees
 
@@ -86,7 +120,7 @@ they do there. The differences:
 | `PURGE`, `RESET MASTER` while a transaction that has written to the log runs or is prepared | refused | done; what the transaction wrote stays with it |
 | `--binlog-directory` | another directory | the server does not start |
 
-And three things to know:
+And two things to know:
 
 - **Where the log is may be changed after an orderly stop**, and not after a crash: the log
   has the names by which other engines recover, and only the server that finds it there
@@ -94,7 +128,6 @@ And three things to know:
 - `innodb_flush_log_at_trx_commit=0` with tables in InnoDB and the log in MySup: a crash
   may lose rows that the log has. InnoDB's own log would lose both. MySup syncs its commits
   always.
-- A disk that is full fails the commit. The log then has no word of it.
 
 ## What was tried to make it faster
 
@@ -129,14 +162,18 @@ often than they need be.
 ## How it is tested
 
 - [`engine/tests/binlog.py`](../engine/tests/binlog.py): the same statements with the log in
-  InnoDB and in MySup give the same events, also after a kill; then purge, reset, and
-  reading as a replica does. `binlog.py suite` runs the server's own 56 tests of a log in
+  InnoDB and in MySup give the same events, also after a kill, and also those that change
+  tables with transactions and without; then purge, reset, and reading as a replica does. `binlog.py suite` runs the server's own 56 tests of a log in
   an engine. 29 of them pass with the tables in InnoDB, and 24 with the tables in MySup.
   [`binlog_differs.txt`](../engine/tests/binlog_differs.txt) has the reason for every other
   one: most open InnoDB's files.
 - [`engine/tests/phases.py`](../engine/tests/phases.py): killed at each step of a commit, of
   one engine and of two, and of an XA transaction; replicas of a primary that is killed again
   and again; every transaction that was answered counted.
+- [`engine/tests/full.py`](../engine/tests/full.py) with `log` and `replica`: the disk is filled
+  to the last byte again and again under a server that keeps its log, and under a replica that
+  applies up to eight transactions at a time. In the end a replica that read the log has the
+  same rows.
 - [`engine/core/power`](../engine/core/power/): power cuts and failing disks with a dozen
   threads at work. In every other round the log is in the store, one thread purges and resets it, and
   two follow it. Afterwards the log has what the tables have, and everything that

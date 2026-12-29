@@ -207,8 +207,8 @@ void get_both(THD *thd, handler_binlog_event_group_info *info, uint64_t file,
 
 /* A replica that applies several transactions at once lets the next one commit as
    soon as this one has its place. Its position is behind both then, and what became of
-   this one it would never ask again. So a transaction of the replica's has its
-   place for good, or has none.
+   this one it would never ask again. So such a transaction has its place for good,
+   or has none.
 
    The last one that got none, of each of the primary's domains that are applied by
    themselves. Guarded by LOCK_commit_ordered. */
@@ -270,7 +270,7 @@ bool write_direct_ordered(IO_CACHE *cache, handler_binlog_event_group_info *info
   const Group group(at, cache, info);
   mysup_trx *trx= thd && committing.thd == thd ? committing.trx : nullptr;
   committing= {nullptr, nullptr};
-  const bool sure= applied != nullptr;
+  const bool sure= applied && applied->is_parallel_exec;
   const int answer=
     trx ? mysup_trx_commit_logged(trx, &group.group, sure)
         : mysup_log_write(store, running_of(&info->engine_ptr), &group.group, sure);

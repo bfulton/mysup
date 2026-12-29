@@ -86,6 +86,30 @@ STATEMENTS = [
     "TRUNCATE TABLE i", "FLUSH BINARY LOGS",
     "INSERT INTO m (id, k) VALUES (60,6)"]
 
+# Statements that change tables with transactions and without, which the server
+# collects apart, and gives an engine as one event group.
+MIXED = [
+    "CREATE DATABASE {0}", "USE {0}",
+    "CREATE TABLE t (id INT PRIMARY KEY, k INT, c CHAR(50)) ENGINE={1}",
+    "CREATE TABLE n (id INT PRIMARY KEY, k INT, c CHAR(50)) ENGINE=MyISAM",
+    "CREATE SEQUENCE s ENGINE=InnoDB",
+    "INSERT INTO n VALUES (1, 1, ''), (2, 2, '')",
+    "CREATE TRIGGER also AFTER INSERT ON t FOR EACH ROW "
+    "INSERT INTO n VALUES (NEW.id + 100000, NEW.k, NEW.c)",
+    "INSERT INTO t VALUES (1, 1, ''), (2, 2, '')",
+    "UPDATE t, n SET t.k = t.k + 1, n.k = n.k + 1 WHERE t.id = n.id",
+    "INSERT INTO t VALUES (3, NEXT VALUE FOR s, ''), (4, NEXT VALUE FOR s, '')",
+    # Either is too large for the cache, and both, and none after that.
+    "INSERT INTO t SELECT seq + 10, seq, REPEAT('x', 50) FROM seq_1_to_2000",
+    "DROP TRIGGER also",
+    "INSERT INTO n SELECT seq + 10, seq, REPEAT('x', 50) FROM seq_1_to_2000",
+    "UPDATE t, n SET t.k = 7, n.k = 7 WHERE t.id = n.id AND t.id > 1",
+    "UPDATE t, n SET t.k = 8, n.k = 8 WHERE t.id = 1 AND n.id > 1",
+    "UPDATE t, n SET t.k = 9, n.k = 9 WHERE t.id > 1 AND n.id = 1",
+    "BEGIN", "INSERT INTO t VALUES (5, 5, '')", "UPDATE n SET k = 1",
+    "UPDATE t, n SET t.k = 3, n.k = 3 WHERE t.id = n.id", "COMMIT",
+    "INSERT INTO t VALUES (6, 6, '')"]
+
 failed = 0
 
 
@@ -121,6 +145,31 @@ def events(s):
             info = re.sub(r"cid=\d+", "cid=#", info)
             out.append((kind, info))
     return out
+
+
+def mixed(x, y):
+    """Both servers have the same of `MIXED`, whatever engine the tables are in. But
+    the log in InnoDB has it only of tables in InnoDB: of others MariaDB 12.3.4
+    loses what the statement did to those without transactions."""
+    logs = []
+    for s, name, engine in ((x, "mixed", "InnoDB"), (y, "mixed", "InnoDB"),
+                            (y, "mixes", "MYSUP")):
+        for q in MIXED:
+            s.sql(q.format(name, engine))
+        log = [(kind, info.replace("mixes", "mixed").replace(
+            "ENGINE=MYSUP", "ENGINE=InnoDB")) for kind, info in events(s)]
+        # The last time that this was done. The numbers of the groups differ.
+        first = max(i for i, (_, info) in enumerate(log)
+                    if "CREATE DATABASE mixed" in info)
+        logs.append([(kind, re.sub(r"GTID [0-9-]+", "GTID", info))
+                     for kind, info in log[first:]])
+        s.sql("USE d")
+    for log, of in zip(logs[1:], ("InnoDB", "MySup")):
+        diff = [d for d in difflib.unified_diff(
+            [f"{k} {i}" for k, i in logs[0]], [f"{k} {i}" for k, i in log],
+            "InnoDB", "MySup", "", "", 0, "")]
+        check(f"{len(log)} events of statements on tables with transactions, in {of}, "
+              "and without", len(log) > 100 and not diff, "\n".join(diff[:20]))
 
 
 def rows(s):
@@ -167,6 +216,7 @@ def same(server, plugin):
         check("the tables too", rows(x) == rows(y), (rows(x), rows(y)))
         state = "SELECT @@gtid_binlog_state, @@gtid_binlog_pos"
         check("and the GTID state", x.sql(state) == y.sql(state))
+        mixed(x, y)
         was = events(y), y.sql(state), rows(y), files(y)
         b.kill()
         b.start()
