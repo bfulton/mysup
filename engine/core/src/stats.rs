@@ -7,8 +7,8 @@
 //! AUTO_INCREMENT column do. Where they come in its midst it is counted anew after so
 //! many changes, by itself.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Parts there are at most. Then neighbours become one.
 const MOST: usize = 256;
@@ -18,6 +18,8 @@ const LEAST: u64 = 64;
 const SOME: u64 = 16;
 /// How often something is counted in vain before it is taken as it is.
 const VAIN: u32 = 8;
+/// Rows of one key that are more than anybody should read for an estimate.
+pub const MANY: u64 = 1 << 10;
 
 /// Keys of an index that stand together. The columns alone: not the index's number.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +72,10 @@ impl Part {
         self.first == self.last
     }
 
+    fn heavy(&self) -> bool {
+        self.rows >= MANY && self.one_key()
+    }
+
     /// Rows of a key, on average.
     fn run(&self) -> f64 {
         self.rows as f64 / (*self.keys.last().unwrap()).max(1) as f64
@@ -108,6 +114,11 @@ fn number(key: &[u8], at: usize, n: usize) -> u64 {
     (at..at + n).fold(0, |v, i| v << 8 | u64::from(key.get(i).copied().unwrap_or(0)))
 }
 
+/// What a key begins with. No key has a smaller one than those before it.
+fn mark(key: &[u8]) -> u64 {
+    number(key, 0, 8)
+}
+
 /// How many keys of `width` bytes there can be from `from` up to `to`, or to the end:
 /// both may be shorter than a key. None where they are too many to say.
 pub fn possible(from: &[u8], to: Option<&[u8]>, width: usize) -> Option<u64> {
@@ -138,10 +149,10 @@ fn step_of(rows: u64) -> u64 {
 }
 
 /// Neighbours made one as long as there are too many: `step`, the rows a part should
-/// have, rises with it.
-fn thin(parts: &mut Vec<Part>, step: &mut u64) {
+/// have, rises with it. Whether there were.
+fn thin(parts: &mut Vec<Part>, step: &mut u64) -> bool {
     if parts.len() <= MOST {
-        return;
+        return false;
     }
     let rows: u64 = parts.iter().map(|p| p.rows).sum();
     *step = step_of(rows).max(*step);
@@ -158,6 +169,7 @@ fn thin(parts: &mut Vec<Part>, step: &mut u64) {
             *step *= 2;
         }
     }
+    true
 }
 
 /// Counts keys, which are told in their order.
@@ -200,15 +212,21 @@ impl<'a> Count<'a> {
     }
 }
 
-/// Of one index.
+/// Of one index. The optimizer asks for each range of each statement, in all sessions
+/// at once.
 pub struct Stats {
     /// Goes up when what is said of the whole has changed.
     version: AtomicU64,
-    state: Mutex<State>,
+    /// Whether there is a key with `MANY` rows and more.
+    heavy: AtomicBool,
+    state: RwLock<State>,
 }
 
 struct State {
     parts: Vec<Part>,
+    /// The first bytes of each part's first key, side by side: a part is found by these
+    /// without a look at the others.
+    marks: Vec<u64>,
     /// Of all parts.
     rows: u64,
     /// Rows a part should have.
@@ -271,6 +289,7 @@ impl Default for Stats {
     fn default() -> Stats {
         let state = State {
             parts: Vec::new(),
+            marks: Vec::new(),
             rows: 0,
             step: LEAST,
             stirred: 0,
@@ -280,13 +299,29 @@ impl Default for Stats {
             vain: 0,
             counted: 0,
         };
-        Stats { version: AtomicU64::new(1), state: Mutex::new(state) }
+        let (version, heavy) = (AtomicU64::new(1), AtomicBool::new(false));
+        Stats { version, heavy, state: RwLock::new(state) }
     }
 }
 
 impl Stats {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+    fn state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap()
+    }
+
+    fn change(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap()
+    }
+
+    /// Whether a key may have so many rows that it is better not to count them.
+    pub fn heavy(&self) -> bool {
+        self.heavy.load(Ordering::Relaxed)
+    }
+
+    /// The parts are others.
+    fn changed(&self, state: &mut State) {
+        state.marks = state.parts.iter().map(|part| mark(&part.first)).collect();
+        self.heavy.store(state.parts.iter().any(Part::heavy), Ordering::Relaxed);
     }
 
     pub fn version(&self) -> u64 {
@@ -301,7 +336,7 @@ impl Stats {
     /// A large transaction begins to tell what it did, or has told it all. What is
     /// counted meanwhile has some of it already, and nobody knows what.
     pub fn telling(&self, begins: bool) {
-        let mut state = self.state();
+        let mut state = self.change();
         state.telling = if begins { state.telling + 1 } else { state.telling - 1 };
         state.told += u64::from(begins);
     }
@@ -314,13 +349,16 @@ impl Stats {
         one: bool,
         changes: impl Iterator<Item = (&'k [u8], bool)>,
     ) {
-        let mut state = self.state();
+        let mut state = self.change();
         for (key, more) in changes {
-            state.tell(ends, one, key, more);
+            if state.tell(ends, one, key, more) {
+                self.heavy.store(true, Ordering::Relaxed);
+            }
             if state.stirred > SOME + state.rows / 8 {
                 self.renew(&mut state);
             }
         }
+        debug_assert!(state.is_marked());
     }
 
     pub fn rows(&self) -> u64 {
@@ -362,7 +400,7 @@ impl Stats {
     pub fn between(&self, from: &[u8], to: Option<&[u8]>) -> Option<Guess> {
         let state = self.state();
         let parts = &state.parts;
-        let at = parts.partition_point(|p| p.first[..] <= *from).saturating_sub(1);
+        let at = state.up_to(from).saturating_sub(1);
         let mut guess =
             Guess { rows: 0.0, run: parts.get(at)?.run(), step: state.step, sure: false };
         let mut within = 0;
@@ -383,7 +421,7 @@ impl Stats {
 
     /// There are `rows`. Where that is not what was told, all of it is to be counted.
     pub fn check(&self, ends: &[u16], rows: u64) {
-        let mut state = self.state();
+        let mut state = self.change();
         if state.telling > 0 || state.rows.abs_diff(rows) <= SOME + rows / 10 {
             return;
         }
@@ -393,6 +431,7 @@ impl Stats {
             state.parts.push(Part { first, last, rows, keys: vec![rows; ends.len()], changes: 0 });
             state.step = step_of(rows);
             state.rows = rows;
+            self.changed(&mut state);
         }
         state.parts.iter_mut().for_each(|part| part.changes = u64::MAX / 2);
     }
@@ -427,7 +466,7 @@ impl Stats {
     /// Those were counted, or, if not `whole`, the first of them. False where they
     /// are not what they were, and are to be counted once more.
     pub fn counted(&self, due: Due, count: Count, whole: bool) -> bool {
-        let mut state = self.state();
+        let mut state = self.change();
         // ANALYZE and the thread that counts may be at the same keys. Who comes second
         // would put them beside those that are there.
         if due.part.is_some() && due.counted != state.counted {
@@ -492,6 +531,7 @@ impl Stats {
         thin(all, step);
         state.rows = state.parts.iter().map(|p| p.rows).sum();
         state.unsaved = u64::MAX / 2;
+        self.changed(&mut state);
         self.renew(&mut state);
         true
     }
@@ -499,7 +539,7 @@ impl Stats {
     /// What is to be saved, where there are changes enough since the last time, or
     /// `any`.
     pub fn save(&self, any: bool) -> Option<Vec<u8>> {
-        let mut state = self.state();
+        let mut state = self.change();
         let enough = if any { 0 } else { SOME + state.rows / 100 };
         if state.unsaved <= enough {
             return None;
@@ -545,10 +585,11 @@ impl Stats {
         if !parts.iter().all(one) || !parts.is_sorted_by(|a, b| a.last < b.first) {
             return None;
         }
-        let mut state = self.state();
+        let mut state = self.change();
         state.rows = parts.iter().try_fold(0u64, |all, p| all.checked_add(p.rows))?;
         state.parts = parts;
         state.step = u64::from_le_bytes(*step).max(LEAST);
+        self.changed(&mut state);
         Some(())
     }
 }
@@ -557,11 +598,25 @@ impl Stats {
 const FORM: &[u8] = b"parts 1\0";
 
 impl State {
-    fn tell(&mut self, ends: &[u16], one: bool, key: &[u8], more: bool) {
+    /// How many parts begin with this key or before it.
+    fn up_to(&self, key: &[u8]) -> usize {
+        let mark = mark(key);
+        let before = self.marks.partition_point(|m| *m < mark);
+        // Those that begin with the same bytes: seldom more than one.
+        let same = self.marks[before..].partition_point(|m| *m == mark);
+        before + self.parts[before..before + same].partition_point(|p| p.first[..] <= *key)
+    }
+
+    fn is_marked(&self) -> bool {
+        self.marks.iter().copied().eq(self.parts.iter().map(|part| mark(&part.first)))
+    }
+
+    /// Whether the key has many rows now.
+    fn tell(&mut self, ends: &[u16], one: bool, key: &[u8], more: bool) -> bool {
         self.stirred += 1;
         self.unsaved = self.unsaved.saturating_add(1);
-        let parts = &mut self.parts;
-        let i = parts.partition_point(|p| p.first[..] <= *key);
+        let i = self.up_to(key);
+        let (parts, marks) = (&mut self.parts, &mut self.marks);
         let Some(i) = i.checked_sub(1) else {
             if more {
                 self.rows += 1;
@@ -571,16 +626,19 @@ impl State {
                         part.rows += 1;
                         part.first.clear();
                         part.first.extend_from_slice(key);
+                        marks[0] = mark(key);
                     }
-                    Some(part) => {
-                        part.follow(ends, None, Some(key));
+                    first => {
+                        if let Some(part) = first {
+                            part.follow(ends, None, Some(key));
+                        }
                         parts.insert(0, Part::new(ends, key, 0, 1));
+                        marks.insert(0, mark(key));
                     }
-                    None => parts.push(Part::new(ends, key, 0, 1)),
                 }
-                thin(parts, &mut self.step);
+                self.thin();
             }
-            return;
+            return false;
         };
         let part = &mut parts[i];
         if more {
@@ -593,33 +651,35 @@ impl State {
                 let part = &mut parts[i];
                 if part.rows >= self.step {
                     parts.insert(i + 1, Part::new(ends, key, same, 1));
-                    thin(parts, &mut self.step);
+                    marks.insert(i + 1, mark(key));
+                    self.thin();
                 } else {
                     part.more(ends, same);
                     part.rows += 1;
                     part.last.clear();
                     part.last.extend_from_slice(key);
                 }
-                return;
+                return false;
             }
             part.rows += 1;
             if *key == part.last[..] || *key == part.first[..] {
-                return;
+                return part.heavy();
             }
         } else {
             self.rows -= 1;
             part.rows -= 1;
             if part.rows == 0 {
                 let was = parts.remove(i);
+                marks.remove(i);
                 let before = i.checked_sub(1).map(|i| parts[i].last.clone());
                 if let Some(next) = parts.get_mut(i) {
                     next.follow(ends, Some(&was.last), before.as_deref());
                 }
-                return;
+                return false;
             }
             part.keys.iter_mut().for_each(|keys| *keys = (*keys).min(part.rows));
             if part.one_key() {
-                return;
+                return false;
             }
         }
         if one {
@@ -627,6 +687,13 @@ impl State {
             *keys = if more { *keys + 1 } else { keys.saturating_sub(1) };
         }
         part.changes = part.changes.saturating_add(1);
+        false
+    }
+
+    fn thin(&mut self) {
+        if thin(&mut self.parts, &mut self.step) {
+            self.marks = self.parts.iter().map(|part| mark(&part.first)).collect();
+        }
     }
 }
 

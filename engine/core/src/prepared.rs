@@ -16,9 +16,10 @@
 //! is gone; and the log has that before the later record, so it cannot be lost
 //! without it. So they can be decided in any order.
 //!
-//! A slot is used again by the next one, and the records of a busy store write
-//! over each other in its memory. The sequence is not, and tells one record
-//! under a slot from the one after it.
+//! A slot is used again by the next one, so there are few keys, and a file gets
+//! one deletion of each at most. In supdb's memory every record stays until that is
+//! written out. The sequence is not used again, and tells one record under a slot
+//! from the one after it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

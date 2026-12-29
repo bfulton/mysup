@@ -347,3 +347,38 @@ fn what_is_known_is_saved_by_itself() {
     assert!(home.store.recount_due(&purge, false, true));
     assert_eq!(last(), was + 1, "of so few nothing is saved");
 }
+
+/// How many rows one key has is looked up and right, with what the transaction did
+/// itself, unless some key has so many that nobody should read them for that.
+#[test]
+fn the_rows_of_one_key_are_counted() {
+    let home = Home::new("one-key");
+    let t = home.small("t");
+    fill(&home, &t, 0..3_000);
+    let mut trans = home.trans();
+    begin(&mut trans);
+    let rows = |trans: &mut Trans, k: u16| {
+        let [from, to] = [k, k + 1].map(|k| Small { id: 0, k, g: 0, pay: 0 }.at(&t, 1));
+        trans.estimate(&t, 1, &from, Some(&to)).unwrap()
+    };
+    let there = home.rows(&t);
+    let real = |k: u16| there.values().filter(|row| row.0.k == k).count().max(1) as u64;
+    assert!(!t.indexes[1].stats.heavy());
+    // The last byte of some is the largest there is.
+    for k in 0..600 {
+        assert_eq!(rows(&mut trans, k), real(k), "{k}");
+    }
+    for id in 10_000..10_005 {
+        Small { id, k: 700, g: 0, pay: 0 }.insert(&mut trans, &t, LONG).unwrap();
+    }
+    assert_eq!(rows(&mut trans, 700), 5);
+    for id in 20_000..20_000 + 2 * MANY as u32 {
+        Small { id, k: 900, g: 0, pay: 0 }.insert(&mut trans, &t, LONG).unwrap();
+    }
+    trans.commit().unwrap();
+    wait(&t, |all| all[1].stats.heavy());
+    begin(&mut trans);
+    let many = rows(&mut trans, 900);
+    assert!(many.abs_diff(2 * MANY) < 200, "{many}");
+    assert_eq!(rows(&mut trans, 700), 5);
+}

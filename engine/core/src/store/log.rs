@@ -1005,6 +1005,11 @@ impl Store {
         self.finish(&place).number.map(|_| ())
     }
 
+    /// Transactions that another engine may ask for after a crash.
+    pub fn log_names(&self) -> usize {
+        self.log.xids.lock().unwrap().len()
+    }
+
     pub fn log_xids(&self) -> Vec<(Vec<u8>, Xid)> {
         let xids = self.log.xids.lock().unwrap();
         xids.iter().map(|(name, xid)| (name.clone(), xid.clone())).collect()
@@ -1041,7 +1046,11 @@ impl Store {
                 if !on() {
                     return Ok(deleted);
                 }
-                deleted += self.purge_pieces(&handle, id)?;
+                let done = self.purge_pieces(&handle, id, Some(now));
+                if !on() {
+                    return Ok(deleted);
+                }
+                deleted += done?;
             }
             deleted += marks.len();
             let done = self.call(aside(marks)).number;
@@ -1056,16 +1065,14 @@ impl Store {
                 let below = Write::Put(dict::LOG_GONE.to_vec(), to.to_le_bytes().to_vec());
                 let writes = writes.chain([below]).collect();
                 let answer = self.call(aside(writes));
-                if self.undone() != now {
+                let mut kept = self.log.gone.lock().unwrap();
+                if kept.1 != now {
                     return Ok(deleted);
                 }
                 answer.number?;
                 deleted += (to - gone) as usize;
-                gone = to;
-                let mut kept = self.log.gone.lock().unwrap();
-                if kept.1 == now {
-                    kept.0 = gone;
-                }
+                (gone, kept.0) = (to, to);
+                drop(kept);
                 ask = if answer.group > 1 { PURGE_BESIDE } else { (ask * 2).min(PURGE_ALONE) };
             }
         }
@@ -1073,7 +1080,8 @@ impl Store {
             let Some(id) = self.log.nobodys.lock().unwrap().pop() else {
                 break;
             };
-            match self.purge_pieces(&handle, id) {
+            // Of nobody's, whatever is undone.
+            match self.purge_pieces(&handle, id, None) {
                 Ok(n) => deleted += n,
                 Err(why) => {
                     self.log.orphans(std::iter::once(id));
@@ -1084,7 +1092,7 @@ impl Store {
         Ok(deleted)
     }
 
-    fn purge_pieces(&self, handle: &Handle, id: Id) -> Res<usize> {
+    fn purge_pieces(&self, handle: &Handle, id: Id, since: Option<u64>) -> Res<usize> {
         let mut writes = Vec::new();
         self.handle(handle)?
             .scan_prefix(&id.prefix(), usize::MAX, |key, _| {
@@ -1093,7 +1101,7 @@ impl Store {
             .map_err(text)?;
         writes.push(Write::Delete(id.owner()));
         let deleted = writes.len();
-        self.call(Job::Aside { writes, sync: false, since: None }).number.map(|_| deleted)
+        self.call(Job::Aside { writes, sync: false, since }).number.map(|_| deleted)
     }
 }
 

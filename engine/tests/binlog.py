@@ -231,6 +231,7 @@ def same(server, plugin):
         y = Session(b.sock)
         check("nor after a stop", files(y)[0] == "binlog-000000.sup"
               and "0-1-5" in str(y.sql(state)), (files(y), y.sql(state)))
+        names(y)
     finally:
         for inst in (a, b):
             inst.kill()
@@ -321,6 +322,33 @@ def purges(inst, s, state):
           re.fullmatch("Annotate_rows Table_map (W ){4,}Query ", got[0])
           and re.fullmatch("Annotate_rows Table_map (W ){4,}Xid", got[1])
           and "0-1-5" in str(s.sql(state)), (got, s.sql(state)))
+
+
+def names(s):
+    """The log has the names of InnoDB's transactions until InnoDB has them on the
+    device, which here it does by itself only once a second."""
+    def now():
+        got = {name.lower(): int(value) for name, value in s.sql(
+            "SHOW GLOBAL STATUS WHERE Variable_name IN "
+            "('Mysup_log_names', 'Innodb_lsn_current', 'Innodb_lsn_flushed')")}
+        return (got["mysup_log_names"], got["innodb_lsn_current"],
+                got["innodb_lsn_flushed"])
+
+    s.sql("SET GLOBAL innodb_flush_log_at_trx_commit = 0")
+    s.sql("CREATE TABLE d.names (id INT PRIMARY KEY AUTO_INCREMENT, k INT) "
+          "ENGINE = InnoDB")
+    most, last, there = 0, 0, []
+    for _ in range(3500):
+        s.sql("INSERT INTO d.names (k) VALUES (1)")
+        kept, current, flushed = now()
+        if kept < most // 2:
+            # Before the last commit there was so much of InnoDB's log.
+            there.append(flushed > last)
+            most = 0
+        most, last = max(most, kept), current
+    s.sql("SET GLOBAL innodb_flush_log_at_trx_commit = 1")
+    check("names are forgotten once InnoDB has written what it did",
+          len(there) == 3 and all(there), (there, most))
 
 
 def by_itself(s):

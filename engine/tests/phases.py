@@ -480,7 +480,13 @@ def xa_run(inst, script, engine):
             who = {}
             continue
         if step.endswith("-"):
-            who.pop(step[0]).close()
+            gone = who.pop(step[0])
+            number = gone.sql("SELECT CONNECTION_ID()")[0][0]
+            gone.close()
+            # What it had prepared is anybody's when the server has noticed.
+            while s.sql("SELECT 1 FROM information_schema.processlist "
+                        f"WHERE id = {number}"):
+                time.sleep(0.001)
             continue
         name, sql = step.split(" ", 1)
         if name not in who:

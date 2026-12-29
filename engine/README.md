@@ -16,7 +16,9 @@ that is on the device when it answers. [`docs/m3.md`](../docs/m3.md) says what a
 client gets, where that differs from InnoDB, and how it is done;
 [`docs/m1.md`](../docs/m1.md) has the reads. It commits in two phases with the
 server's binary log or another engine, and takes XA transactions
-([`docs/m4.md`](../docs/m4.md)).
+([`docs/m4.md`](../docs/m4.md)). It can keep the server's binary log in its store,
+and then a transaction and its events are one commit
+([`docs/binlog.md`](../docs/binlog.md)).
 
 What it does not do yet:
 
@@ -113,7 +115,9 @@ python3 engine/tests/killed.py /opt/servers/mariadb-12.3.4   # killed under load
 python3 engine/tests/phases.py /opt/servers/mariadb-12.3.4 engine/build xa   # and crash, and replica
 python3 engine/tests/alter.py /opt/servers/mariadb-12.3.4    # tables altered under load
 python3 engine/tests/plans.py /opt/servers/mariadb-12.3.4    # the optimizer's plans
+python3 engine/tests/binlog.py /opt/servers/mariadb-12.3.4   # with the binary log in the store
 python3 engine/tests/full.py /opt/servers/mariadb-12.3.4     # its disk full
+python3 engine/tests/full.py /opt/servers/mariadb-12.3.4 engine/build log   # and with a log; and replica
 python3 engine/tests/limited.py /opt/servers/mariadb-12.3.4  # little memory
 python3 engine/tests/mtr.py SERVER                      # MariaDB's own suite for engines
 ```
@@ -163,11 +167,19 @@ cuts the power as soon as it is answered. A minute is some forty rounds; `cargo 
 runs ten, and `-- fault 1009` one round alone.
 
 `tests/phases.py` is for transactions in two phases. `crash` has a debug server crash
-at each point of a commit that it has a name for, with its log in files, inside InnoDB,
+at each point of a commit that it has a name for, with its log in files, inside InnoDB, inside MySup,
 and with none but both engines: afterwards the log and the tables must agree.
 `xa` tells sessions the same about XA transactions of both engines, over disconnects and
-kills. `replica` kills a primary under load and two replicas that apply in parallel,
-and in the end all three must hold the same rows.
+kills. `count` kills a server whose sessions commit in both engines as fast as they can, and
+every transaction in the log must be in the tables, and no other. `replica`
+kills a primary under load and three replicas that apply in parallel, with their logs in
+the three places, and in the end all four must hold the same rows.
+
+`tests/binlog.py` runs the same statements on two servers, one with its binary log in
+InnoDB and one with it in MySup, and the two logs must hold the same events. Then it kills,
+purges, resets, and reads as a replica does. `binlog.py suite DEBUG_SERVER DEBUG_PLUGIN` runs
+MariaDB's own tests of a log in an engine; [`tests/binlog_differs.txt`](tests/binlog_differs.txt)
+names those that are left out or answer otherwise, and why.
 
 `tests/alter.py` alters tables. `twins` does it in random ways to one table in both
 engines, writes to them between, and compares. `load` alters a table while others move
@@ -182,7 +194,10 @@ has them read in both ways and takes the time.
 `tests/full.py` gives the store a small filesystem, fills it to the last byte three
 times and makes room again, under three writers, two sessions that copy, rename
 and drop tables, and three that prepare transactions. What is prepared is decided on
-the full disk, some of it by the next server.
+the full disk, some of it by the next server. With `log` that server keeps its binary log in
+the store, and a replica that reads all of it must have the same rows. With `replica` it is
+a replica whose disk is full twelve times while it applies: it stops, is started again, and
+must have every transaction in the end, in the primary's order.
 
 `tests/limited.py` gives the server a memory group of 512 MiB and a table that does
 not fit in it, loads it, has 64 sessions at work on it while 64 more stay connected

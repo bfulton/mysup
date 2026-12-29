@@ -5,32 +5,25 @@ What is left to do. The milestones and why they stand in this order are in
 
 ## Milestones
 
-- **M4.** Prepared transactions, the binary log's two phases, online schema
-  changes, and statistics kept for the optimizer.
+- **M4.** Prepared transactions, the binary log, in the server's files or in MySup's own
+  store, schema changes with writes going on, and statistics kept for the optimizer. All of
+  it is built ([`docs/m4.md`](docs/m4.md), [`docs/binlog.md`](docs/binlog.md)); the last
+  measurements are being taken.
 - **M5.** The full benchmark and the post.
 
 ## MySup
 
-Neither is begun, and M5 does not need them. In the order of what they are worth:
+Not begun, and M5 does not need it:
 
-1. **The binary log inside MySup's store** (`binlog_storage_engine=mysup`). With the
-   log in files of the server's each commit is synced twice, once by the engine
-   and once by the server, and at four clients that is most of what a transaction waits
-   for ([`docs/m4.md`](docs/m4.md#writes-with-the-log-on)). MariaDB 12.3 lets an
-   engine keep the log, and InnoDB does.
-   - It is some thirty calls of the server's: writing events, reading them for
-     replicas, savepoints, purge, GTID state.
-   - Done when a transaction with the log on takes one sync, and the crash and replica
-     tests of M4 pass with it.
-2. **More schema changes with writes going on.** Four kinds still copy the table and
-   hold writes up until it is copied: another primary key, a column that may be NULL no
-   more, a new CHECK, and `FORCE`. InnoDB lets others write in all but the CHECK. The
-   server's own online copy is not the way: it loses changes
-   ([`docs/m4.md`](docs/m4.md#a-copy-and-why-not-the-servers-online-one)).
+- **More schema changes with writes going on.** Four kinds still copy the table and
+  hold writes up until it is copied: another primary key, a column that may be NULL no
+  more, a new CHECK, and `FORCE`. InnoDB lets others write in all but the CHECK. The
+  server's own online copy is not the way: it loses changes
+  ([`docs/m4.md`](docs/m4.md#a-copy-and-why-not-the-servers-online-one)).
 
 ## supdb
 
-MySup is built on a branch of supdb, `claude/reads-past-memory`, that is not in
+MySup is built on a branch of supdb, `claude/reads-past-memory`, which is not in
 supdb's main yet. It goes after supdb's pull request #167: main merged in,
 supdb's performance gates run again, then a pull request of its own.
 

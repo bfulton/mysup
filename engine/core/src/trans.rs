@@ -20,6 +20,7 @@ use crate::layout::{Layout, OWN};
 use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
 use crate::prepared::{Alone, Record};
 use crate::run::{says, weigh, Grown};
+use crate::stats::possible;
 use crate::store::log::Entry;
 use crate::store::{estimate, own, text, Handle, Look, Place, Store, Work};
 
@@ -1198,6 +1199,16 @@ impl Trans {
             Some(_) => self.view()?,
             None => self.newest()?,
         };
+        // One key, with not too many rows: it is looked up. That takes less than to begin a
+        // scan, and less than to ask what is known of it.
+        let key = |to| possible(&from[n..], Some(to), index.width.into()) == Some(1);
+        let whole = at > 0 && from.len() == n + usize::from(index.width);
+        if whole && !index.stats.heavy() && within.is_some_and(key) {
+            let mut rows = 0;
+            reader.read_all(from, |record| rows += weigh(record, width)).map_err(text)?;
+            let own = own(&self.work.buffer, from, Bound::Excluded(to));
+            return Ok((rows.max(0) as u64).saturating_add_signed(own).max(1));
+        }
         let look = |most| {
             let mut rows = 0;
             let keys = reader.scan_range(from, to, most, |_, record| {

@@ -494,3 +494,60 @@ fn what_is_counted_fits_what_is_beside_it() {
     assert_eq!(twin.recount(999, false), 123);
     assert_eq!(twin.sound(0), [0.0; 2]);
 }
+
+/// A part is found by its first bytes, also where others begin with the same.
+#[test]
+fn a_part_is_found_by_its_first_key() {
+    let mut dice = Dice::new(5);
+    for turn in 0..200 {
+        // Of few columns or of long ones, and shorter where only a few of them are given.
+        let mut key = |whole: bool| {
+            let mut key = vec![0; 11];
+            key[6] = dice.roll(3) as u8;
+            key[7] = [0, 7, 255][dice.roll(3) as usize];
+            key[8] = dice.roll(3) as u8;
+            key[10] = dice.roll(256) as u8;
+            key.truncate(if whole { 11 } else { dice.roll(12) as usize });
+            key
+        };
+        let mut firsts: Vec<Vec<u8>> = (0..1 + turn).map(|_| key(true)).collect();
+        firsts.sort();
+        firsts.dedup();
+        let stats = Stats::default();
+        let mut state = stats.change();
+        state.parts = firsts.iter().map(|first| Part::new(&[11], first, 0, 1)).collect();
+        stats.changed(&mut state);
+        assert!(state.is_marked());
+        for _ in 0..200 {
+            let key = key(false);
+            let real = firsts.iter().filter(|first| **first <= key).count();
+            assert_eq!(state.up_to(&key), real, "{key:?} in {firsts:?}");
+        }
+    }
+}
+
+/// Whether some key has many rows is known, however that came about.
+#[test]
+fn a_key_with_many_rows_is_noticed() {
+    let ends = [3];
+    let stats = Stats::default();
+    let few: Vec<_> = (0..512).map(|i| key(1, i)).collect();
+    stats.tell(&ends, false, few.iter().map(|key| (&key[..], true)));
+    let one = key(9, 9);
+    let more = |n: u64| stats.tell(&ends, false, (0..n).map(|_| (&one[..], true)));
+    // The part before it is full, and so it has its own.
+    more(1);
+    assert!(stats.state().parts.last().unwrap().one_key());
+    more(MANY - 2);
+    assert!(!stats.heavy());
+    more(1);
+    assert!(stats.heavy());
+    let saved = stats.save(true).unwrap();
+    let again = Stats::default();
+    again.load(&saved, &ends).unwrap();
+    assert!(again.heavy());
+    let mut count = Due::all(500).count(&ends);
+    few.iter().for_each(|key| count.key(key, 1));
+    again.counted(Due::all(500), count, true);
+    assert!(!again.heavy());
+}

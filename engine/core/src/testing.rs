@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,14 +43,19 @@ pub fn longer() -> u64 {
     std::env::var("MYSUP_TEST_LONGER").ok().and_then(|n| n.parse().ok()).unwrap_or(1)
 }
 
+/// What the host was told, and how often that the server's log has grown.
 #[derive(Default)]
-pub struct Told(pub Mutex<Vec<(Level, String)>>);
+pub struct Told(pub Mutex<Vec<(Level, String)>>, pub AtomicU64);
 
 impl Host for Told {
     fn log(&self, level: Level, message: &str) {
         self.0.lock().unwrap().push((level, message.to_string()));
     }
+    fn log_grew(&self) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
     fn die(&self, message: &str) {
+        self.log(Level::Error, message);
         panic!("the store would have the server die: {message}");
     }
 }

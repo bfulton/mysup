@@ -235,8 +235,8 @@ struct Sums {
     rows: AtomicI64,
     ids: Mutex<Ids>,
     /// Bytes of a row with its key on average, and the table's rows when some were
-    /// looked at for it.
-    long: Mutex<(f64, u64)>,
+    /// looked at for it. Read for every statement: nobody may wait here.
+    long: (AtomicU64, AtomicU64),
 }
 
 impl Table {
@@ -247,7 +247,7 @@ impl Table {
             indexes,
             version: 0,
             layout: Layout::default(),
-            sums: Arc::new(Sums { rows: AtomicI64::new(0), ids, long: Mutex::default() }),
+            sums: Arc::new(Sums { rows: AtomicI64::new(0), ids, long: Default::default() }),
             born: AtomicU64::new(0),
         }
     }
@@ -332,18 +332,19 @@ impl Table {
 
     /// Bytes of a row with its key, on average: zero where it is not known.
     pub fn row_bytes(&self) -> f64 {
-        self.sums.long.lock().unwrap().0
+        f64::from_bits(self.sums.long.0.load(Ordering::Relaxed))
     }
 
     /// Whether the table has become so much larger or smaller since rows were looked
     /// at for that, that the others may be longer or shorter.
     pub fn row_bytes_due(&self) -> bool {
-        let (rows, then) = (self.rows().max(0) as u64, self.sums.long.lock().unwrap().1);
+        let (rows, then) = (self.rows().max(0) as u64, self.sums.long.1.load(Ordering::Relaxed));
         rows > then.saturating_mul(2) || rows < then / 2
     }
 
     pub fn set_row_bytes(&self, bytes: f64) {
-        *self.sums.long.lock().unwrap() = (bytes, self.rows().max(0) as u64);
+        self.sums.long.0.store(bytes.to_bits(), Ordering::Relaxed);
+        self.sums.long.1.store(self.rows().max(0) as u64, Ordering::Relaxed);
     }
 
     /// What is to be written with a commit after which the table has `by` rows

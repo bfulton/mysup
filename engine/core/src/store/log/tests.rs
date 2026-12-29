@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::thread;
 
 use super::*;
@@ -571,6 +571,13 @@ fn a_commit_that_fails_leaves_nothing_in_the_log() {
     trans.commit_logged(store.log_entry(group));
     assert_eq!(trans.commit(), Err(crate::trans::Stop::Undone));
 
+    // And the log goes on where it was if it cannot be begun anew.
+    let was = store.log_at();
+    store.fault_always(Some(refuse));
+    store.log_reset(&state(0)).unwrap_err();
+    store.fault_always(None);
+    assert_eq!(store.log_at(), was);
+
     let (done, at) = commit(2, 1);
     done.unwrap();
     assert_eq!(at.file, 3);
@@ -741,7 +748,15 @@ fn what_others_build_on_is_not_refused() {
     assert!(placed.is_ok() && !trans.is_queued());
     drop(trans);
     assert_eq!(in_line(), 0);
-    // So is one that is refused, as the store has failed since it wrote this.
+    // So is one that was undone, and is refused.
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    trans.give_up();
+    let first = events(2, 9);
+    let entry = store.log_entry(Group { first: &first, ..Group::default() });
+    assert_eq!(trans.commit_surely(entry), Err(crate::trans::Stop::Undone));
+    drop(trans);
+    // Or one whose store has failed since it wrote this.
     let mut running = Running::new(store.clone());
     running.write(&[7; 40]).unwrap();
     store.fault(|db| db.fail_next_wal_sync());
@@ -792,12 +807,17 @@ fn a_failure_that_loses_nothing_refuses_nobody() {
     store.fault(|db| db.fail_next_seal_sync());
     let first = |n: usize| events(n, 1_000);
     let mut n = 1;
+    let mut reader = store.log_seek(None, 0).unwrap().unwrap();
     while store.reopened() == 0 {
         assert!(n < 20_000, "nothing failed");
+        let grew = home.told.1.load(Ordering::SeqCst);
         let first = first(n);
         let place = Place::default();
         store.log_write(&place, store.log_entry(Group { first: &first, ..Group::default() }));
         store.log_written(&place).unwrap();
+        // Those who read the log are told of each.
+        assert_eq!(home.told.1.load(Ordering::SeqCst), grew + 1);
+        assert!(all_of(&mut reader, &mut Dice::new(1)) == first);
         expected.extend(first);
         n += 1;
     }
@@ -851,13 +871,16 @@ fn only_what_was_seen_is_missed() {
         store.log_written(&place).unwrap_err();
     });
     assert_eq!((store.undone(), store.lost()), (3, 0));
+    assert!(store.log_xids().is_empty());
     before.commit().unwrap();
     let (mut seen, mut before) = (begin(2), begin(3));
     lose(&mut || {
         seen.commit().unwrap_err();
     });
     assert_eq!((store.undone(), store.lost()), (6, 1));
-    before.commit().unwrap_err();
+    let first = events(1, 9);
+    let entry = store.log_entry(Group { first: &first, ..Group::default() });
+    before.commit_surely(entry).unwrap_err();
     drop((seen, before));
     assert_eq!(home.rows(&table).len(), 1);
 }
@@ -888,4 +911,322 @@ fn a_purge_does_not_touch_a_log_begun_anew() {
     drop(store);
     home.again(true);
     assert_eq!(home.store.log_files().iter().map(|f| f.number).collect::<Vec<_>>(), [0]);
+}
+
+/// An event group without a transaction, in the line, with what it carries.
+fn put(store: &Store, n: usize, pieces: Vec<Loose>) -> (Place, Vec<u8>) {
+    let (at, first, now) = (store.log_at(), events(n, 50), state(n));
+    let state: &[u8] = if at.state { &now } else { &[] };
+    let place = Place::default();
+    let group = Group { first: &first, state, pieces, ..Group::default() };
+    store.log_write(&place, store.log_entry(group));
+    (place, first)
+}
+
+/// The store is opened again without what was written last, but for this, which goes on.
+fn undo(store: &Store) {
+    let before = store.undone();
+    store.fault(|db| db.fail_next_wal_sync());
+    store.log_flush(&state(0)).unwrap();
+    assert_eq!(store.undone(), before + 1);
+}
+
+fn files_of(store: &Store) -> Vec<u64> {
+    store.log_files().iter().map(|f| f.number).collect()
+}
+
+/// A transaction that wrote events while it ran is refused if one of them was lost, and
+/// none of anybody's stays that is in no entry.
+#[test]
+fn pieces_are_in_the_log_or_gone() {
+    let home = Home::new("log-pieces");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    store.log_written(&put(&store, 0, Vec::new()).0).unwrap();
+    let written = |n: u8| {
+        let mut running = Running::new(store.clone());
+        running.write(&[n; 9]).unwrap();
+        running
+    };
+    let refuse: Option<fn(&mut Db)> = Some(|db| db.fail_next_wal_write(0));
+    // What is deleted for good before the next, which is not to clean up after it.
+    let clean = || {
+        store.log_reset(&state(0)).unwrap();
+        nothing_left(&home);
+        store.log_written(&put(&store, 0, Vec::new()).0).unwrap();
+    };
+    clean();
+
+    drop(written(1));
+    clean();
+    // The one before it is lost.
+    let mut running = written(1);
+    undo(&store);
+    running.write(&[2; 9]).unwrap_err();
+    drop(running);
+    clean();
+    // Of the server's two for one commit the older one is.
+    for older in [0, 1] {
+        let mut both = [written(1), written(2)];
+        both[older] = {
+            let lost = written(3);
+            undo(&store);
+            both[1 - older] = written(4);
+            lost
+        };
+        let pieces = both.iter_mut().filter_map(Running::take).collect();
+        store.log_written(&put(&store, 1, pieces).0).unwrap_err();
+        clean();
+    }
+    // They are there, and the transaction is not to be.
+    let mut running = written(1);
+    store.fault_always(refuse);
+    store.log_prepare(b"x", 2, running.take()).unwrap_err();
+    store.fault_always(None);
+    clean();
+    // They cannot be deleted at first.
+    let running = written(1);
+    store.fault_always(refuse);
+    drop(running);
+    thread::sleep(Duration::from_millis(300));
+    store.fault_always(None);
+    clean();
+    // They are deleted, and that is undone.
+    let running = written(1);
+    store.log_written(&put(&store, 1, Vec::new()).0).unwrap();
+    let pieced = |key: &Vec<u8>| key.starts_with(dict::PIECED);
+    assert!(strays(&home).iter().any(pieced));
+    drop(running);
+    let began = Instant::now();
+    while strays(&home).iter().any(pieced) {
+        assert!(began.elapsed() < LONG);
+        thread::sleep(Duration::from_millis(1));
+    }
+    undo(&store);
+    clean();
+}
+
+/// Nothing of the log before is in one that is begun anew: not a file that begins in the
+/// same commit, nor a state that is still to be written down.
+#[test]
+fn a_log_begun_anew_has_nothing_of_the_old() {
+    let mut home = Home::new("log-new");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    store.log_written(&put(&store, 0, Vec::new()).0).unwrap();
+    let places = [(1, false), (0, true)].map(|(file, anew)| {
+        let entry = store.log.end.lock().unwrap().begin(file, &state(1), anew);
+        let place = Place::default();
+        store.queue.put(&place, Job::Log(entry), 1);
+        place
+    });
+    for place in &places {
+        assert_eq!(store.finish(place).group, 2);
+    }
+    assert_eq!(files_of(&store), [0]);
+    drop(store);
+    home.again(true);
+    let store = home.store.clone();
+    assert_eq!(files_of(&store), [0]);
+
+    store.log_most(1);
+    store.log_written(&put(&store, 1, Vec::new()).0).unwrap();
+    store.fault_always(Some(|db| db.fail_next_wal_write(0)));
+    store.log_written(&put(&store, 2, Vec::new()).0).unwrap_err();
+    store.fault_always(None);
+    store.log_reset(&state(0)).unwrap();
+    assert_eq!(files_of(&store), [0]);
+    drop((store, places));
+    home.again(true);
+    assert_eq!(files_of(&home.store), [0]);
+}
+
+/// Files whose first groups are refused begin all the same, in their order, whichever is
+/// refused first and however often what they are written with is lost.
+#[test]
+fn files_begin_in_their_order() {
+    let mut home = Home::new("log-order");
+    let table = home.small("t");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    store.log_most(1);
+    let (_, zero) = put(&store, 0, Vec::new());
+    let mut running = Running::new(store.clone());
+    running.write(&[1; 9]).unwrap();
+    undo(&store);
+    // Of two that begin a file the later one is refused before the other is tried.
+    let (place, one) = put(&store, 1, Vec::new());
+    store.log_written(&place).unwrap();
+    let refuse: Option<fn(&mut Db)> = Some(|db| db.fail_next_wal_write(0));
+    let pieces = running.take().into_iter().collect();
+    let two = [put(&store, 2, Vec::new()).0, put(&store, 3, pieces).0];
+    store.fault_always(refuse);
+    for place in &two {
+        store.log_written(place).unwrap_err();
+    }
+    // Their beginnings are written with this one, and lost with it.
+    store.fault_always(Some(|db| db.fail_next_wal_sync()));
+    store.log_written(&put(&store, 4, Vec::new()).0).unwrap_err();
+    store.fault_always(None);
+    // One that has nothing for the log does not make them good.
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    Small { id: 1, k: 1, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+    trans.commit().unwrap();
+    let (place, last) = put(&store, 5, Vec::new());
+    store.log_written(&place).unwrap();
+    drop((trans, two, place, running, store));
+    for _ in 0..2 {
+        let files = files_of(&home.store);
+        assert_eq!(files, (0..files.len() as u64).collect::<Vec<_>>());
+        assert_eq!(files.len(), 6);
+        let mut reader = home.store.log_seek(None, 0).unwrap().unwrap();
+        assert_eq!(all_of(&mut reader, &mut Dice::new(1)), [&zero[..], &one, &last].concat());
+        home.again(true);
+    }
+}
+
+/// Who may be refused is, and what the server has done already goes on with the room and
+/// the time that are kept for it.
+#[test]
+fn what_is_done_already_outlives_the_others() {
+    static LEFT: AtomicU64 = AtomicU64::new(0);
+    let home = Home::new("log-least");
+    let table = home.small("t");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    Small { id: 1, k: 1, g: 0, pay: 0 }.insert(&mut trans, &table, LONG).unwrap();
+    let first = events(0, 9);
+    trans.commit_logged(store.log_entry(Group { first: &first, ..Group::default() }));
+    let (place, expected) = put(&store, 1, Vec::new());
+    LEFT.store(TRIES as u64, Ordering::SeqCst);
+    store.fault_always(Some(|db| {
+        if LEFT.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            db.fail_next_wal_write(0);
+        }
+    }));
+    trans.commit().unwrap_err();
+    store.log_written(&place).unwrap();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+    let mut reader = store.log_seek(None, 0).unwrap().unwrap();
+    assert_eq!(all_of(&mut reader, &mut Dice::new(1)), expected);
+}
+
+/// Where a transaction that others have built on is lost, the server is to begin again.
+#[test]
+fn who_was_promised_what_is_lost_does_not_go_on() {
+    let home = Home::new("log-promised");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let mut running = Running::new(store.clone());
+    running.write(&[1; 9]).unwrap();
+    let first = events(0, 9);
+    let pieces = running.take().into_iter().collect();
+    let mut entry = store.log_entry(Group { first: &first, pieces, ..Group::default() });
+    assert!(store.log_sure(&mut entry, 0));
+    undo(&store);
+    let place = Place::default();
+    store.log_write(&place, entry);
+    let over = thread::scope(|s| s.spawn(|| store.log_written(&place)).join());
+    assert!(over.is_err());
+    let told = home.told.0.lock().unwrap();
+    assert!(told.iter().any(|(_, what)| what.contains("may have built on is lost")), "{told:?}");
+}
+
+/// A reader looks for its place while the files before it are forgotten.
+#[test]
+fn a_place_is_found_while_files_go() {
+    let home = Home::new("log-find");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    store.log_most(1);
+    let groups: Vec<Vec<u8>> = (0..8)
+        .map(|n| {
+            let (place, bytes) = put(&store, n, Vec::new());
+            store.log_written(&place).unwrap();
+            bytes
+        })
+        .collect();
+    let mut looked = Vec::new();
+    let found = store.log_find(|state| {
+        looked.push(count_of(state));
+        // Where it looks next is gone.
+        store.log_purge(7).map(|()| true)
+    });
+    assert_eq!(looked, [4, 7, 7]);
+    let mut reader = found.unwrap().expect("the last file is there");
+    assert_eq!(all_of(&mut reader, &mut Dice::new(1)), groups[7]);
+}
+
+/// A log is begun anew, but that is undone while what it had is being deleted already:
+/// nothing of it may be missing.
+#[test]
+fn a_log_that_comes_back_is_whole() {
+    // Undone after so many looks. False where there are not so many.
+    let undone = |home: &Home, undo_at: usize| {
+        let store = home.store.clone();
+        store.log_flush(&state(0)).unwrap();
+        let mut expected = Vec::new();
+        for n in 0..3 {
+            let mut running = Running::new(store.clone());
+            running.write(&events(n, 30)).unwrap();
+            running.write(&events(n, 40)).unwrap();
+            let (place, bytes) = put(&store, n, running.take().into_iter().collect());
+            store.log_written(&place).unwrap();
+            expected.extend([bytes, events(n, 30), events(n, 40)].concat());
+        }
+        // As the file is in memory when the group that begins the log anew is written, and
+        // is not on the device yet.
+        store.log.files()[0].first = 4;
+        let (calls, place) = (std::cell::Cell::new(0), Place::default());
+        let done = store.purge_log(|| {
+            if calls.get() == undo_at {
+                // Behind this look, and in a group before that of whatever is deleted next.
+                store.fault(|db| db.fail_next_wal_sync());
+                let writes = vec![Write::Put(b"~".to_vec(), Vec::new())];
+                let job = Job::Aside { writes, sync: true, since: None };
+                store.queue.put(&place, job, usize::MAX);
+            }
+            calls.set(calls.get() + 1);
+            true
+        });
+        done.unwrap();
+        if undo_at >= calls.get() {
+            return false;
+        }
+        store.finish(&place).number.unwrap();
+        assert_eq!(store.undone(), 1);
+        for _ in 0..2 {
+            let mut reader = store.log_seek(None, 0).unwrap().unwrap();
+            assert_eq!(all_of(&mut reader, &mut Dice::new(1)), expected, "undone at {undo_at}");
+            // Not by whoever comes next, either.
+            store.purge_log(|| true).unwrap();
+        }
+        true
+    };
+    let looks = (0..).take_while(|at| undone(&Home::new(&format!("log-back-{at}")), *at));
+    // Before each entry's pieces, the states and the entries, at least.
+    assert!(looks.count() >= 5);
+}
+
+/// A commit says that it failed, and all of it is there when the store is opened again:
+/// it is done, and those who read the log are told.
+#[test]
+fn what_is_there_after_all_is_read() {
+    let home = Home::new("log-there");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let mut reader = store.log_seek(None, 0).unwrap().unwrap();
+    let grew = home.told.1.load(Ordering::SeqCst);
+    store.fault(|db| {
+        db.fail_next_wal_write(1 << 20);
+        db.fail_next_wal_cut();
+    });
+    let (place, bytes) = put(&store, 0, Vec::new());
+    store.log_written(&place).unwrap();
+    assert_eq!((store.reopened(), store.undone()), (1, 0));
+    assert_eq!(home.told.1.load(Ordering::SeqCst), grew + 1);
+    assert_eq!(all_of(&mut reader, &mut Dice::new(1)), bytes);
 }

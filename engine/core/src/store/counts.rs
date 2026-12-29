@@ -6,7 +6,7 @@ use std::ops::Bound;
 use super::*;
 use crate::buffer::Change;
 use crate::run::weigh;
-use crate::stats::{possible, Count, Due};
+use crate::stats::{possible, Count, Due, MANY};
 
 /// Keys asked of the store at a time.
 const PAGE: usize = 1 << 12;
@@ -23,7 +23,7 @@ const CHECKING: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 600 })
 const TOLD: usize = 1 << 10;
 /// Keys looked at for an estimate, and rows of them, about.
 const KEYS: f64 = 64.0;
-const ROWS: f64 = 1024.0;
+const ROWS: f64 = MANY as f64;
 /// Places of a table where rows are looked at for how long they are, and rows there.
 const PLACES: usize = 32;
 const LONG: usize = 8;
