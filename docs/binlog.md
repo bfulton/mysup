@@ -89,6 +89,11 @@ With `gtid_strict_mode` on, `START SLAVE` is not enough for that, and the replic
 to be started again: MariaDB counts a transaction before it asks any log to take it, and does
 not accept the same number a second time.
 
+What a replica applies behind a transaction that found no room is refused with it, until
+that one has come again. The server says of a transaction that failed that it is over, just as of
+one that committed, and lets the next one go. If that one were written, the log would
+have the two the other way round, or never have the first.
+
 ### Three things about the server
 
 - **InnoDB's `commit_ordered` writes to InnoDB's own log** as soon as any engine keeps the
@@ -163,8 +168,11 @@ often than they need be.
 
 - [`engine/tests/binlog.py`](../engine/tests/binlog.py): the same statements with the log in
   InnoDB and in MySup give the same events, also after a kill, and also those that change
-  tables with transactions and without; then purge, reset, and reading as a replica does. `binlog.py suite` runs the server's own 56 tests of a log in
-  an engine. 29 of them pass with the tables in InnoDB, and 24 with the tables in MySup.
+  tables with transactions and without. Then purge, reset, reading as a replica does,
+  domains that are taken out of the state and stay out over a kill, and the names of what
+  InnoDB has prepared, which are forgotten only once InnoDB's own log is on the device.
+  `binlog.py suite` runs the server's own 56 tests of a log in an engine. 29 of them pass
+  with the tables in InnoDB, and 24 with the tables in MySup.
   [`binlog_differs.txt`](../engine/tests/binlog_differs.txt) has the reason for every other
   one: most open InnoDB's files.
 - [`engine/tests/phases.py`](../engine/tests/phases.py): killed at each step of a commit, of
@@ -181,5 +189,5 @@ often than they need be.
   threads at work. In every other round the log is in the store, one thread purges and resets it, and
   two follow it. Afterwards the log has what the tables have, and everything that
   anybody had read.
-- The core's own tests, with random transactions, savepoints, purges, failures and
-  restarts against a model.
+- The core's own tests, 164 with those of the tables, with random transactions, savepoints,
+  purges, failures and restarts against a model.
