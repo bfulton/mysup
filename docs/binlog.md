@@ -134,6 +134,53 @@ And two things to know:
   may lose rows that the log has. InnoDB's own log would lose both. MySup syncs its commits
   always.
 
+## What it gives
+
+sysbench's writing tests, each server with its own way to keep the log: throughput of MySup with
+the log inside, with one client and with four. Runs are under
+[`bench/runs/m4-inside/`](../bench/runs/m4-inside).
+
+In memory, a million rows, three passes:
+
+| Test | against InnoDB with the log inside InnoDB | against InnoDB with the log in files, which is the default |
+|---|---|---|
+| `oltp_write_only` | +10%, +2% | +60%, +39% |
+| `oltp_read_write` | +2%, +3% | +14%, +33% |
+| `oltp_update_index` | +12%, +7% | +121%, +111% |
+| `oltp_update_non_index` | -8%, +4% | +74%, +102% |
+| `oltp_insert` | -4%, -7% | +94%, +91% |
+
+Data larger than memory, two passes:
+
+| Test | against InnoDB with the log inside InnoDB | against InnoDB with the log in files |
+|---|---|---|
+| `oltp_write_only` | +6%, +30% | +29%, +84% |
+| `oltp_read_write` | -14%, +15% | -6%, +15% |
+| `oltp_update_index` | +42%, +35% | +96%, +30% |
+
+- **Most of the gain is of keeping the log in an engine at all**, and InnoDB has it too: its own
+  writes in memory go up by 12% to 104% when its log moves inside.
+- **In memory the two engines are then about level.** The sync is most of a transaction and both
+  make one. Only updates of an indexed column with one client, and `oltp_write_only` with one,
+  are 10% ahead or more, and inserts are behind.
+- **Two passes past memory are few.** The four-client ratios moved between -1% and +71% from one
+  pass to the other for `oltp_write_only`, and between +20% and +52% for `oltp_update_index`.
+- **Past memory the log costs MySup more than it costs InnoDB** with four clients: updates of an
+  indexed column run at 55% of what they do without a log, InnoDB's at 74%.
+
+### Why the log costs more past memory
+
+supdb collects writes in memory and writes them out in one small file for each range of keys.
+Four small files over a range are merged with that range's table file, whatever their size. The log
+fills the memory three times as fast, so the tables' share of each small file is thin: 1.4 MB of
+changes had a table file of 45 MB written again. Over three minutes that was 10.1 GB written again
+for 590 MB of changes, and 3.3 GB for 276 MB without the log. While such a round runs, 10
+to 20 seconds, the server makes 2,500 to 6,500 transactions a second, and between rounds 9,300
+to 13,000.
+
+A run of 30 seconds sees one round or none, so the 55% above says as much of when a run began as of
+the engine. Over three minutes MySup with the log inside makes 80% of what it makes without.
+
 ## What was tried to make it faster
 
 A commit of one client is the server's work, a write and a sync. With several clients
@@ -161,8 +208,7 @@ What did not help, and was not kept:
 
 What it costs still: the store writes about 2.5 KB for an update of one row, with events
 of 650 bytes, against 0.4 KB without the log. Each time memory is written out it is mostly log, so
-the tables' part of it is small, and small parts are merged into the tables more
-often than they need be.
+the tables' part of it is small, which costs what is said [above](#why-the-log-costs-more-past-memory).
 
 ## How it is tested
 
