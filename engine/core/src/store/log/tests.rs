@@ -87,7 +87,7 @@ impl Model {
 
     /// Pieces, with some of them undone on the way.
     fn run(&mut self) -> (Running, Vec<u8>) {
-        let reopened = self.home.store.reopened();
+        let before = self.home.store.undone();
         let mut running = Running::new(self.home.store.clone());
         let (mut bytes, mut points) = (Vec::new(), vec![(running.savepoint(), 0)]);
         for _ in 0..1 + self.dice.roll(6) {
@@ -100,7 +100,7 @@ impl Model {
             }
             let piece = events(self.groups.len(), self.dice.roll(2_000) as usize);
             if let Err(why) = running.write(&piece) {
-                assert!(self.fails && self.home.store.reopened() > reopened, "{why}");
+                assert!(self.fails && self.home.store.undone() > before, "{why}");
                 self.did("refused");
                 drop(running);
                 return self.run();
@@ -138,7 +138,7 @@ impl Model {
         let first = events(n, 20);
         let rest = events(n, self.dice.roll(len + 1) as usize);
         let mut bytes = [&first[..], &rest].concat();
-        let (mut running, reopened) = (Vec::new(), store.reopened());
+        let (mut running, before) = (Vec::new(), store.undone());
         let of = xid.as_ref().and_then(|xid| self.prepared.remove(xid));
         if let Some(of) = of {
             bytes.extend(of);
@@ -162,7 +162,7 @@ impl Model {
         if at.begins {
             self.files.insert(at.file, n);
         }
-        let may_fail = || store.reopened() > reopened && !running.is_empty();
+        let may_fail = || store.undone() > before && !running.is_empty();
         if xid.is_some() || self.dice.one_in(3) {
             let place = Place::default();
             store.log_write(&place, entry);
@@ -211,7 +211,7 @@ impl Model {
                 let name = self.over.pop().unwrap_or(name);
                 let (mut running, bytes) = self.run();
                 if store.log_prepare(&name, 2, running.take()).is_err() {
-                    assert!(store.reopened() > 0);
+                    assert!(store.undone() > 0);
                     self.did("refused");
                     return;
                 }
@@ -591,4 +591,301 @@ fn a_commit_that_fails_leaves_nothing_in_the_log() {
     home.store.log_reset(&state(0)).unwrap();
     home.store.drop_table("t").unwrap();
     nothing_left(&home);
+}
+
+/// What the log says of a name stays as long as somebody may ask for it: until every
+/// engine has it, also where the name is used once more, and where a commit fails.
+#[test]
+fn a_name_stays_as_long_as_somebody_may_ask() {
+    let home = Home::new("log-names");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let write = |n: usize, xid: &[u8]| {
+        let first = events(n, 9);
+        let group = Group { first: &first, xid: Some(xid), ..Group::default() };
+        let place = Place::default();
+        store.log_write(&place, store.log_entry(group));
+        store.log_written(&place)
+    };
+    let known = || {
+        let mut names: Vec<_> = store.log_xids().into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        names
+    };
+    write(0, b"x").unwrap();
+    write(1, b"y").unwrap();
+    assert_eq!(store.log_over(b"x"), None);
+    let all = store.log_all_over();
+    // This one came behind what the engines were asked to write down.
+    assert_eq!(store.log_over(b"y"), None);
+    store.log_forget(all).unwrap();
+    assert_eq!(known(), [b"y"]);
+    write(2, b"y").unwrap();
+    store.log_forget(store.log_all_over()).unwrap();
+    assert_eq!(known(), [b"y"]);
+
+    // Nothing becomes of this one yet, whatever the server says of it.
+    let mut running = Running::new(store.clone());
+    running.write(&events(3, 40)).unwrap();
+    store.log_prepare(b"z", 2, running.take()).unwrap();
+    assert!(store.log_waits(b"z") && !store.log_waits(b"y"));
+    assert_eq!(store.log_over(b"z"), None);
+    store.log_forget(store.log_all_over()).unwrap();
+    assert_eq!(known(), [b"y", b"z"]);
+    // And it cannot be refused any more, however often that fails.
+    store.fault_always(Some(|db| db.fail_next_wal_write(0)));
+    thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(700));
+            store.fault_always(None);
+        });
+        write(3, b"z").unwrap();
+    });
+    assert!(!store.log_waits(b"z"));
+    let expected = [events(0, 9), events(1, 9), events(2, 9), events(3, 9), events(3, 40)];
+    for _ in 0..3 {
+        let mut reader = store.log_seek(None, 0).unwrap().unwrap();
+        assert_eq!(all_of(&mut reader, &mut Dice::new(1)), expected.concat());
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(store.log_over(b"z"), None);
+    store.log_forget(store.log_all_over()).unwrap();
+    assert_eq!(known(), [b"y"]);
+}
+
+fn count_of(state: &[u8]) -> usize {
+    u64::from_le_bytes(state[..8].try_into().unwrap()) as usize
+}
+
+/// A state that was to be written down with a group that is refused goes to the next
+/// one behind it: not to one before it, and again where that is lost once more.
+#[test]
+fn a_state_goes_where_it_belongs() {
+    let mut home = Home::new("log-states");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    store.log_most(100);
+    let put = |n: usize, pieces: Vec<Loose>| {
+        let (at, first, now) = (store.log_at(), events(n, 50), state(n));
+        let state: &[u8] = if at.state { &now } else { &[] };
+        let place = Place::default();
+        let group = Group { first: &first, state, pieces, ..Group::default() };
+        store.log_write(&place, store.log_entry(group));
+        (at, place)
+    };
+    store.log_written(&put(0, Vec::new()).1).unwrap();
+    let mut running = Running::new(store.clone());
+    running.write(&[1; 9]).unwrap();
+    // Both are in one commit, whose sync fails. The one's piece is gone with that.
+    let (one, two) = (put(1, Vec::new()), put(2, running.take().into_iter().collect()));
+    assert!(!one.0.begins && two.0.begins);
+    store.fault(|db| db.fail_next_wal_sync());
+    store.log_written(&one.1).unwrap();
+    store.log_written(&two.1).unwrap_err();
+    assert_eq!(store.log_states(count_of).unwrap(), 1);
+    let three = put(3, Vec::new());
+    assert!(!three.0.begins && three.0.file == 1);
+    store.fault(|db| db.fail_next_wal_sync());
+    store.log_written(&three.1).unwrap();
+    drop((one, two, three, running));
+    drop(store);
+    for _ in 0..2 {
+        let store = &home.store;
+        assert_eq!(store.log_states(count_of).unwrap(), 2);
+        let mut reader = store.log_seek(Some(1), 0).unwrap().unwrap();
+        assert_eq!(all_of(&mut reader, &mut Dice::new(1)), events(3, 50));
+        assert_eq!(store.state_of(1).unwrap().unwrap(), state(2));
+        home.again(true);
+    }
+}
+
+/// Others go on once this has its place. It is not refused any more, or was by then.
+#[test]
+fn what_others_build_on_is_not_refused() {
+    let home = Home::new("log-sure");
+    let table = home.small("t");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let mut n = 0;
+    let mut place = |len: usize, pieces: Vec<Loose>| {
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        let row = Small { id: n, k: 1, g: 0, pay: 0 };
+        row.insert(&mut trans, &table, LONG).unwrap();
+        let first = events(n as usize, len);
+        n += 1;
+        let entry = store.log_entry(Group { first: &first, pieces, ..Group::default() });
+        let placed = trans.commit_surely(entry);
+        (trans, placed)
+    };
+    let fails: Option<fn(&mut Db)> = Some(|db| db.fail_next_wal_write(0));
+    let for_a_while = |millis: u64| {
+        store.fault_always(fails);
+        thread::sleep(Duration::from_millis(millis));
+        store.fault_always(None);
+    };
+    let in_line = || store.log.sure.load(Ordering::Relaxed);
+
+    let (mut trans, placed) = place(9, Vec::new());
+    assert!(placed.is_ok() && trans.is_queued() && in_line() > 0);
+    thread::scope(|s| {
+        s.spawn(|| for_a_while(700));
+        thread::sleep(Duration::from_millis(100));
+        // Three tries would not have been enough.
+        trans.commit().unwrap();
+    });
+    drop(trans);
+    assert_eq!(in_line(), 0);
+    // More than there is room kept for is waited for.
+    let (trans, placed) = place(SURE as usize, Vec::new());
+    assert!(placed.is_ok() && !trans.is_queued());
+    drop(trans);
+    assert_eq!(in_line(), 0);
+    // So is one that is refused, as the store has failed since it wrote this.
+    let mut running = Running::new(store.clone());
+    running.write(&[7; 40]).unwrap();
+    store.fault(|db| db.fail_next_wal_sync());
+    store.log_flush(&state(0)).unwrap();
+    let (trans, placed) = place(9, running.take().into_iter().collect());
+    assert!(placed.is_err() && !trans.is_queued());
+    drop(trans);
+    // And with no room kept, all of them.
+    store.reserve(|reserve| reserve.lose());
+    store.log_flush(&state(0)).unwrap();
+    store.fault_always(fails);
+    let (trans, placed) = place(9, Vec::new());
+    assert!(placed.is_err() && !trans.is_queued());
+    let mut running = Running::new(store.clone());
+    let first = events(9, 9);
+    let entry = || store.log_entry(Group { first: &first, ..Group::default() });
+    running.log(entry(), true).unwrap_err();
+    running.logged().unwrap();
+    // Whom nobody waits for hears of it later.
+    running.log(entry(), false).unwrap();
+    running.logged().unwrap_err();
+    store.fault_always(None);
+    drop(trans);
+    assert_eq!(home.rows(&table).len(), 2);
+}
+
+/// supdb goes on only when it is opened again, and all is there: the pieces of a
+/// transaction that runs, and what it has read.
+#[test]
+fn a_failure_that_loses_nothing_refuses_nobody() {
+    let mut home = Home::new("log-seal");
+    let table = home.small("t");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let mut running = Running::new(store.clone());
+    let (mut expected, mut last) = (Vec::new(), events(0, 30));
+    for n in 0..3 {
+        running.write(&events(n, 40)).unwrap();
+        last.extend(events(n, 40));
+    }
+    let mut trans = home.trans();
+    trans.begin(Isolation::Repeatable, false, usize::MAX);
+    let row = Small { id: 1, k: 1, g: 0, pay: 0 };
+    row.insert(&mut trans, &table, LONG).unwrap();
+    // Nobody's, to be deleted.
+    let mut other = Running::new(store.clone());
+    other.write(&[1; 9]).unwrap();
+    store.fault(|db| db.fail_next_seal_sync());
+    let first = |n: usize| events(n, 1_000);
+    let mut n = 1;
+    while store.reopened() == 0 {
+        assert!(n < 20_000, "nothing failed");
+        let first = first(n);
+        let place = Place::default();
+        store.log_write(&place, store.log_entry(Group { first: &first, ..Group::default() }));
+        store.log_written(&place).unwrap();
+        expected.extend(first);
+        n += 1;
+    }
+    assert_eq!((store.undone(), store.lost()), (0, 0));
+    drop(other);
+    let mine = events(0, 30);
+    let pieces = running.take().into_iter().collect();
+    trans
+        .commit_surely(store.log_entry(Group { first: &mine, pieces, ..Group::default() }))
+        .unwrap();
+    assert!(trans.is_queued(), "it is waited for");
+    trans.commit().unwrap();
+    drop((trans, running));
+    expected.extend(last);
+    assert_eq!(store.log_files().len(), 1);
+    drop(store);
+    for _ in 0..2 {
+        let mut reader = home.store.log_seek(None, 0).unwrap().unwrap();
+        assert!(all_of(&mut reader, &mut Dice::new(1)) == expected);
+        drop(reader);
+        assert_eq!(home.rows(&table).len(), 1);
+        home.again(true);
+    }
+}
+
+/// What nobody could see is refused, and those who began before that go on.
+#[test]
+fn only_what_was_seen_is_missed() {
+    let home = Home::new("log-seen");
+    let table = home.small("t");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let begin = |id: u32| {
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        let row = Small { id, k: 1, g: 0, pay: 0 };
+        row.insert(&mut trans, &table, LONG).unwrap();
+        trans
+    };
+    let lose = |what: &mut dyn FnMut()| {
+        // It is there each time, until it is to be on the device.
+        store.fault_always(Some(|db| db.fail_next_wal_sync()));
+        what();
+        store.fault_always(None);
+    };
+    let mut before = begin(1);
+    let xid: Option<&[u8]> = Some(b"other engines'");
+    lose(&mut || {
+        let place = Place::default();
+        store.log_write(&place, store.log_entry(Group { first: &[1], xid, ..Group::default() }));
+        store.log_written(&place).unwrap_err();
+    });
+    assert_eq!((store.undone(), store.lost()), (3, 0));
+    before.commit().unwrap();
+    let (mut seen, mut before) = (begin(2), begin(3));
+    lose(&mut || {
+        seen.commit().unwrap_err();
+    });
+    assert_eq!((store.undone(), store.lost()), (6, 1));
+    before.commit().unwrap_err();
+    drop((seen, before));
+    assert_eq!(home.rows(&table).len(), 1);
+}
+
+/// While one forgets old files another begins the log anew: its first file stays.
+#[test]
+fn a_purge_does_not_touch_a_log_begun_anew() {
+    let mut home = Home::new("log-anew");
+    let store = home.store.clone();
+    store.log_flush(&state(0)).unwrap();
+    let over = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            with_pauses(1);
+            while !over.load(Ordering::SeqCst) {
+                store.log_purge(u64::MAX).unwrap();
+            }
+        });
+        with_pauses(2);
+        for _ in 0..150 * longer() {
+            store.log_flush(&state(0)).unwrap();
+            store.log_flush(&state(0)).unwrap();
+            store.log_reset(&state(0)).unwrap();
+            assert_eq!(store.log_files().len(), 1);
+        }
+        over.store(true, Ordering::SeqCst);
+    });
+    drop(store);
+    home.again(true);
+    assert_eq!(home.store.log_files().iter().map(|f| f.number).collect::<Vec<_>>(), [0]);
 }

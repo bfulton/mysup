@@ -247,7 +247,7 @@ def main():
         status = dict(inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
         check("the Rust core answers through the plugin",
               len(status.get("Mysup_supdb_commit", "")) == 40
-              and status.get("Mysup_core_abi") == "10",
+              and status.get("Mysup_core_abi") == "11",
               {k: v for k, v in status.items() if not k.startswith("Mysup_z")})
         check("supdb's counters are shown",
               status.get("Mysup_z_reads", "").isdigit()

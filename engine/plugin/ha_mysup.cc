@@ -313,6 +313,10 @@ mysup_trx *begin(THD *thd)
     trx= mysup_trx_new(store, thd);
     thd_set_ha_data(thd, mysup_hton, trx);
   }
+  /* After an XA COMMIT that failed the server has the session go on, without the
+     transaction. It is to be decided by its name. */
+  else if (mysup_trx_is_prepared(trx))
+    mysup_trx_leave(trx);
   const bool alone= ends_all(thd, false);
   trans_register_ha(thd, false, mysup_hton, 0);
   if (!alone)
@@ -397,6 +401,14 @@ int decide(const XID &xid, bool commit)
 {
   log_first();
   const StoredName name(xid);
+  /* The server goes on to here where its log could not have the commit. */
+  if (commit && binlog::lacks(name))
+  {
+    my_printf_error(ER_ERROR_DURING_COMMIT,
+                    "MySup: the binary log does not have the commit, and so the "
+                    "transaction stays prepared", MYF(0));
+    return X_ERROR;
+  }
   switch (mysup_decide(store, name.bytes, name.length, commit)) {
   case MYSUP_OK:
     return X_DONE;

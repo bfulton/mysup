@@ -13,7 +13,7 @@
 //! prepared.
 
 use super::alter::{Build, Fed, Records};
-use super::log::Writing;
+use super::log::{Word, Writing};
 use super::*;
 
 pub(super) enum Write {
@@ -151,8 +151,8 @@ impl Job {
         }
     }
 
-    /// How often the store had been opened again when what the job relies on was
-    /// written, which is not on the device yet.
+    /// What had been undone (`Store::undone`) when what the job relies on was written,
+    /// which is not on the device yet.
     fn relies(&self) -> Option<u64> {
         match self {
             Job::Aside { since, .. } => *since,
@@ -162,7 +162,23 @@ impl Job {
 
     /// Whether somebody was told that it would be done.
     fn decides(&self) -> bool {
-        matches!(self, Job::Decide { .. })
+        let given = |entry: &Entry| matches!(entry.word, Word::Given(_));
+        matches!(self, Job::Decide { .. }) || self.entry().is_some_and(given)
+    }
+
+    /// Whether what is kept of the disk is for it, too.
+    fn least(&self) -> bool {
+        let done = |entry: &Entry| matches!(entry.word, Word::Done);
+        self.decides() || matches!(self, Job::Must(_)) || self.entry().is_some_and(done)
+    }
+
+    /// The room that it takes, of one that somebody was told of.
+    fn room(&self) -> u64 {
+        match self {
+            Job::Decide { record, commit: true, .. } => record.room,
+            Job::Commit(work) if self.decides() => work.buffer.to_write() + self.size() as u64,
+            _ => 0,
+        }
     }
 
     /// What was lost for good when its transaction began.
@@ -211,6 +227,8 @@ pub(super) struct Writer {
     pub db: Option<Db>,
     /// The number of the last group.
     pub group: u64,
+    /// And of the last one that was committed.
+    made: u64,
     log: Writing,
     owed: Vec<Owed>,
     /// Indexes that are being made.
@@ -227,6 +245,7 @@ impl Writer {
         Writer {
             db: Some(db),
             group: last.group,
+            made: last.group,
             log: Writing::new(last.log),
             owed: Vec::new(),
             builds: Vec::new(),
@@ -441,9 +460,10 @@ impl Store {
         }
         let refills = group.any(|job| matches!(job, Job::Write(_) | Job::Must(_)));
         let gave = self.write_group(writer, group);
-        if refills || gave {
+        if refills || gave || !writer.reserve.is_whole() {
             writer.reserve.fill();
         }
+        self.log.roomy.store(writer.reserve.is_whole(), Ordering::Relaxed);
     }
 
     /// Make a group's commit, and answer everybody. Whether room was taken from
@@ -451,7 +471,7 @@ impl Store {
     fn write_group(&self, writer: &mut Writer, mut group: Group) -> bool {
         let lost = self.lost.load(Ordering::Relaxed);
         let before = |job: &Job| job.began().is_some_and(|began| began != lost);
-        group.answer(&Err(LOST.to_string()), before, |job| self.unlogged(writer, job));
+        self.lose(writer, &mut group, before);
         group.answer_each(|job| match job {
             Job::Prepare { room, .. } if !writer.reserve.promise(*room) => Some(Err(ROOM.into())),
             _ => None,
@@ -473,9 +493,9 @@ impl Store {
         loop {
             group.answer_each(|job| job.spoiled().map(Err));
             // Each time, as the last try may have ended with that.
-            let now = self.reopened();
+            let now = self.undone();
             let gone = |job: &Job| job.relies().is_some_and(|since| since != now);
-            group.answer(&Err(LOST.to_string()), gone, |job| self.unlogged(writer, job));
+            self.lose(writer, &mut group, gone);
             if group.left().next().is_none() {
                 break;
             }
@@ -492,20 +512,18 @@ impl Store {
             // Not at the cost of anybody's commit.
             writer.spoil(&format!("a commit failed: {e}"));
             // Not for those who can be told that it failed.
-            let least = |job: &Job| job.decides() || matches!(job, Job::Must(_));
-            let room = |job: &Job| match job {
-                Job::Decide { record, commit: true, .. } => record.room,
-                _ => 0,
-            };
-            let needed = group.left().map(room).sum();
-            if group.left().all(least) && writer.reserve.give(&e, needed) {
+            let needed = group.left().map(Job::room).sum();
+            if group.left().all(Job::least) && writer.reserve.give(&e, needed) {
                 gave = true;
                 continue;
             }
             if tries < TRIES {
                 continue;
             }
-            if std::mem::take(&mut group.seen_and_lost) {
+            let least = group.left().all(Job::least);
+            // Those that are left are made yet.
+            let refused = |job: &Job| if least { !job.decides() } else { !job.least() };
+            if group.seen_and_lost && group.left().any(|job| refused(job) && job.shows()) {
                 self.lost.fetch_add(1, Ordering::Relaxed);
             }
             let failed = Err(format!("the commit failed: {e}"));
@@ -513,7 +531,11 @@ impl Store {
                 unpromised(writer, job);
                 self.unlogged(writer, job);
             };
-            group.answer(&failed, |job| !job.decides(), also);
+            group.answer(&failed, refused, also);
+            if !least {
+                tries = 0;
+                continue;
+            }
             if !group.any(Job::decides) {
                 break;
             }
@@ -529,6 +551,15 @@ impl Store {
             std::thread::sleep(BREATH);
         }
         gave
+    }
+
+    /// Refuse those of whom something is gone. One that somebody was told of cannot be:
+    /// the server is to begin again from what there is.
+    fn lose(&self, writer: &mut Writer, group: &mut Group, which: impl Fn(&Job) -> bool) {
+        if group.left().any(|job| which(job) && job.decides()) {
+            self.host.die("a transaction that others may have built on is lost");
+        }
+        group.answer(&Err(LOST.to_string()), which, |job| self.unlogged(writer, job));
     }
 
     /// What a job would have written to the log is not to be.
@@ -559,6 +590,7 @@ impl Store {
                 }
                 synced = true;
             }
+            writer.made = writer.group;
             writer.log.done(&self.log);
             race!();
             // Before anybody lets a lock go.
@@ -597,7 +629,7 @@ impl Store {
             for (table, by) in moved(group.left()) {
                 table.untallied(by);
             }
-            group.seen_and_lost |= writes;
+            group.seen_and_lost = true;
             return Err(e);
         }
         self.syncs.fetch_add(1, Ordering::Relaxed);
@@ -608,7 +640,8 @@ impl Store {
     }
 
     /// All that is written to the log is on the device.
-    fn log_reached(&self, writer: &Writer) {
+    fn log_reached(&self, writer: &mut Writer) {
+        writer.log.paid();
         if writer.log.tail.is_some_and(|tail| self.log.reached(tail.next)) {
             self.host.log_grew();
         }
@@ -733,6 +766,10 @@ impl Store {
         writer.reserve.fill();
         match opened {
             Ok((there, reader, db)) => {
+                if there < writer.made {
+                    writer.log.undone();
+                }
+                writer.made = there;
                 readers.template = Some(reader);
                 writer.db = Some(db);
                 writer.paid();
@@ -756,7 +793,7 @@ impl Store {
     /// The store opened, every word that was answered in it, and all of that on
     /// the device.
     fn open_again(&self, writer: &mut Writer) -> Result<(u64, Reader, Db), Failed> {
-        let Writer { reserve, owed, log, .. } = writer;
+        let Writer { reserve, owed, log, made, .. } = writer;
         let needed = owed.iter().filter(|o| o.commit).map(|o| o.record.room).sum();
         let mut failed = |e: supdb::Error| {
             reserve.give(&e, needed);
@@ -767,10 +804,12 @@ impl Store {
         let last = last_of(&db)?.ok_or("no commit number".to_string())?;
         // Those that were staged with a group that is not there are not, either.
         log.tail = last.log;
-        self.log
-            .read_again(&db, self.reopened())
-            .ok_or("the binary log's records are damaged".to_string())?;
-        self.purge.log();
+        if last.group < *made {
+            let undone = self.undone.fetch_add(1, Ordering::Relaxed) + 1;
+            let read = self.log.read_again(&db, undone);
+            read.ok_or("the binary log's records are damaged".to_string())?;
+            self.purge.log();
+        }
         let there = last.group;
         let number = self.committed.load(Ordering::Relaxed) + 1;
         let (mut again, mut shows, mut tables) = (false, false, Vec::new());

@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Fill the disk under a server to its last byte, and make room again.
 
-    python3 engine/tests/full.py SERVER [PLUGIN]
+    python3 engine/tests/full.py SERVER [PLUGIN [log | replica]]
 
 SERVER  a MariaDB server's packages unpacked, as for engine/test.py
 PLUGIN  where ha_mysup.so is, engine/build by default
+log     the server's binary log is in the store, too: whatever is there is in
+        the log, and nothing else is, as a replica has it that begins when all
+        is over
+replica it is a replica's disk, whose store has its log, too, and which applies
+        several transactions at once: whenever it was stopped by the full disk
+        and goes on, it has every transaction once, in the primary's order
 
 The store is given a filesystem of its own, 160 MB in a file, which wants
 root and a loop device. While that is full:
@@ -30,6 +36,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "bench"))
 sys.path.insert(0, HERE)
+import phases  # noqa: E402
 from client import Session  # noqa: E402
 from mysupbench.server import Flavor, Instance  # noqa: E402
 
@@ -248,30 +255,200 @@ def look(s, writers, when):
         sys.exit(f"{when}: rows that nobody wrote have changed")
 
 
-def main():
-    server = sys.argv[1]
-    plugin = os.path.abspath(sys.argv[2] if len(sys.argv) > 2
-                             else os.path.join(HERE, "..", "build"))
+def make_disk(size=SIZE):
     if os.path.ismount(DISK):
         run("umount", DISK)
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(DISK)
     with open(WORK + "/image", "wb") as f:
-        f.truncate(SIZE)
+        f.truncate(size)
     run("mkfs.ext4", "-q", "-m", "0", WORK + "/image")
     run("mount", "-o", "loop", WORK + "/image", DISK)
-    inst = Instance(Flavor(server), WORK + "/server", "full")
+
+
+def make(server, plugin, name, settings, on_disk):
+    inst = Instance(Flavor(server), f"{WORK}/{name}", "full-" + name)
     inst.write_cnf([
-        ("skip-networking", None), ("plugin_dir", plugin),
-        ("plugin-load-add", "ha_mysup.so"), ("plugin_maturity", "experimental"),
-        ("innodb_buffer_pool_size", "16M"),
-    ])
+        ("plugin_dir", plugin), ("plugin-load-add", "ha_mysup.so"),
+        ("plugin_maturity", "experimental"), ("innodb_buffer_pool_size", "16M"),
+    ] + settings)
     inst.init()
-    os.mkdir(DISK + "/store")
-    os.symlink(DISK + "/store", inst.datadir + "/#mysup")
+    if on_disk:
+        os.mkdir(DISK + "/store")
+        os.symlink(DISK + "/store", inst.datadir + "/#mysup")
+    return inst
+
+
+# For the servers of one test that talk to each other.
+PORT = 33391
+NET = [("port", str(PORT)), ("bind-address", "127.0.0.1")]
+ALONE = [("skip-networking", None)]
+
+
+def follow(inst, start):
+    r = Session(inst.sock, timeout=120)
+    r.sql("CHANGE MASTER TO master_host='127.0.0.1', master_user='r', "
+          f"master_port={PORT}, master_use_gtid=slave_pos, master_ssl=0, "
+          "master_connect_retry=1")
+    r.sql(start)
+    return r
+
+
+def user(s):
+    s.sql("CREATE USER r@'127.0.0.1' IDENTIFIED BY ''")
+    s.sql("GRANT ALL ON *.* TO r@'127.0.0.1'")
+
+
+def status(r):
+    """Whether its transactions are applied, and why not."""
+    return r.sql("SELECT slave_sql_running = 'Yes', last_sql_error, last_io_error "
+                 "FROM information_schema.slave_status")[0]
+
+
+def same(one, other):
+    """What differs between two servers' tables."""
+    wrong = []
+    names = [[r[0] for r in s.sql("SHOW TABLES IN d")] for s in (one, other)]
+    if names[0] != names[1]:
+        return [f"tables {names}"]
+    for name in names[0]:
+        rows = [s.sql(f"CHECKSUM TABLE d.{name} EXTENDED") for s in (one, other)]
+        if rows[0] != rows[1]:
+            wrong.append(f"{name}: {rows}")
+    return wrong
+
+
+def replica(server, plugin):
+    """Transactions of all sizes, on a replica whose disk is full now and then."""
+    log = phases.IN_MYSUP + [("log_slave_updates", "1")]
+    primary = make(server, plugin, "primary", log + NET, False)
+    copy = make(server, plugin, "replica", log + ALONE + [
+        ("server_id", "2"), ("slave_parallel_threads", "8"), ("skip-slave-start", None),
+        ("gtid_pos_auto_engines", "MYSUP"), ("innodb_flush_log_at_trx_commit", "2"),
+    ], True)
+    try:
+        primary.start()
+        copy.start()
+        s = Session(primary.sock, timeout=120)
+        user(s)
+        s.sql("CREATE DATABASE d")
+        for w in range(6):
+            s.sql(f"CREATE TABLE d.t{w} (id INT PRIMARY KEY, k INT NOT NULL, "
+                  "p VARCHAR(400), KEY (k)) ENGINE=MYSUP")
+        stop, wrong = threading.Event(), []
+
+        def write(w):
+            try:
+                c, n = Session(primary.sock, "d", timeout=120), 0
+                while not stop.is_set():
+                    rows = 200 if (n + w) % 9 == 0 else 1
+                    c.sql(f"REPLACE INTO t{w} SELECT (seq * 7 + {n}) % 4000, {n}, "
+                          f"REPEAT(SHA2(CONCAT({n}, seq), 512), 3) "
+                          f"FROM seq_1_to_{rows}")
+                    n += 1
+                    time.sleep(0.03)
+            except Exception as e:  # noqa: BLE001: told to the main thread
+                wrong.append(f"writer {w}: {e!r}")
+        r = follow(copy, "SET GLOBAL slave_parallel_mode='conservative'")
+        r.sql("START SLAVE")
+        writers = [threading.Thread(target=write, args=(w,)) for w in range(6)]
+        for w in writers:
+            w.start()
+        stops, reasons = 0, set()
+        for turn in range(12):
+            time.sleep(1)
+            fill()
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                now = status(r)
+                if now[0] != "1":
+                    break
+                fill()
+                time.sleep(0.05)
+            os.remove(DISK + "/ballast")
+            if now[0] != "1":
+                stops += 1
+                reasons.add(now[1])
+            r.sql("STOP SLAVE")
+            if turn == 5:
+                r.sql("SET GLOBAL slave_parallel_mode='optimistic'")
+            r.sql("START SLAVE")
+        stop.set()
+        for w in writers:
+            w.join(60)
+        if wrong:
+            sys.exit(f"the primary: {wrong}")
+        at, until = s.sql("SELECT @@gtid_binlog_pos")[0][0], time.monotonic() + 120
+        while r.sql(f"SELECT MASTER_GTID_WAIT('{at}', 1)") != [["0"]]:
+            now = status(r)
+            if time.monotonic() > until:
+                sys.exit(f"it does not get there: {now}")
+            # The disk was full just before it went on last.
+            if now[0] != "1":
+                r.sql("STOP SLAVE")
+                r.sql("START SLAVE")
+        gtids = [[e[5].split("GTID ")[1].split()[0]
+                  for name, *_ in t.sql("SHOW BINARY LOGS")
+                  for e in t.sql(f"SHOW BINLOG EVENTS IN '{name}'") if e[2] == "Gtid"]
+                 for t in (s, r)]
+        differ = same(s, r)
+        less = sorted(set(gtids[0]) - set(gtids[1]))
+        if less or gtids[0] != gtids[1]:
+            differ.append(f"{len(less)} of {len(gtids[0])} transactions are not in its "
+                          f"log: {less[:5]}")
+        if differ:
+            sys.exit(f"a replica that was stopped {stops} times: " + "; ".join(differ))
+        print(f"{len(gtids[0])} transactions, and a replica whose disk was full 12 times "
+              f"and which stopped {stops} times has each of them, in order")
+        for reason in sorted(reasons)[:4]:
+            print("  ", reason[:200])
+        if not stops:
+            sys.exit("it was never stopped")
+    finally:
+        for inst in (primary, copy):
+            inst.kill()
+            inst.cgroup.destroy()
+        run("umount", DISK)
+
+
+def look_at_log(server, plugin, s):
+    """A replica that reads all of the log has what is there."""
+    copy = make(server, plugin, "replica", ALONE + [
+        ("server_id", "2"), ("gtid_pos_auto_engines", "MYSUP")], False)
+    try:
+        copy.start()
+        r = follow(copy, "START SLAVE")
+        at = s.sql("SELECT @@gtid_binlog_pos")[0][0]
+        if r.sql(f"SELECT MASTER_GTID_WAIT('{at}', 120)") != [["0"]]:
+            sys.exit(f"the log cannot be read: {status(r)}")
+        differ = same(s, r)
+        prepared = [sorted(x[3] for x in t.sql("XA RECOVER")) for t in (s, r)]
+        if prepared[0] != prepared[1]:
+            differ.append(f"prepared: {prepared}")
+        if differ:
+            sys.exit("what is in the log is not what is there: " + "; ".join(differ))
+        print(f"a replica has all of it, by the log up to {at}")
+    finally:
+        copy.kill()
+        copy.cgroup.destroy()
+
+
+def main():
+    server = sys.argv[1]
+    plugin = os.path.abspath(sys.argv[2] if len(sys.argv) > 2
+                             else os.path.join(HERE, "..", "build"))
+    what = sys.argv[3] if len(sys.argv) > 3 else None
+    # With the log in it, of which nothing is forgotten here, the store needs more: to
+    # merge, it writes all of that once again first.
+    make_disk({"log": 6 * SIZE, "replica": 3 * SIZE}.get(what, SIZE))
+    if what == "replica":
+        return replica(server, plugin)
+    log = phases.IN_MYSUP + NET if what == "log" else ALONE
+    inst = make(server, plugin, "server", log, True)
     try:
         inst.start()
         s = Session(inst.sock, timeout=120)
+        user(s)
         s.sql("CREATE DATABASE d")
         s.sql("USE d")
         s.sql("CREATE TABLE kept (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=MYSUP")
@@ -364,6 +541,8 @@ def main():
             left = [line for line in f if "there is a table" in line]
         if left:
             sys.exit("left of a table: " + "".join(left))
+        if what == "log":
+            look_at_log(server, plugin, s)
         reasons = {r for w in writers for r in w.refused}
         print(f"{sum(sum(w.told.values()) for w in writers)} statements answered, "
               f"{sum(len(w.refused) for w in writers)} refused, the disk full "

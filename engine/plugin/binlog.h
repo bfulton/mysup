@@ -39,6 +39,10 @@ void end();
    the server has next for the log. */
 void commit_ordered(THD *thd, mysup_trx *trx);
 
+/* Whether the log is here, and this session writes to it, and it has of the
+   transaction only that it is prepared. */
+bool lacks(const StoredName &name);
+
 /* The server has decided every transaction that it found prepared. */
 void recovered();
 

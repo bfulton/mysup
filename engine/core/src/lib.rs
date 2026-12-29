@@ -69,7 +69,7 @@ const NEW_TABLE: c_int = -7;
 const FULL: c_int = -8;
 const DAMAGED: c_int = -9;
 
-const ABI_VERSION: u32 = 10;
+const ABI_VERSION: u32 = 11;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "7ef42ce221dc1df8f340df6118b7a27c1812db4c\0";
 
@@ -777,12 +777,20 @@ pub unsafe extern "C" fn mysup_trx_commit_in_order(trx: *const Trx) {
 /// # Safety
 /// As `mysup_trx_commit_in_order`, and `group` must be valid, with all it points to.
 #[no_mangle]
-pub unsafe extern "C" fn mysup_trx_commit_logged(trx: *const Trx, group: *const GroupOf) {
+pub unsafe extern "C" fn mysup_trx_commit_logged(
+    trx: *const Trx,
+    group: *const GroupOf,
+    sure: c_int,
+) -> c_int {
     let trx = unsafe { &*trx };
-    trx.with_nothing(|trans| {
+    trx.with(|trans| {
         let entry = trx.store.log_entry(unsafe { (*group).read() });
+        if sure != 0 {
+            return trans.commit_surely(entry).map(|()| OK);
+        }
         trans.commit_logged(entry);
-    });
+        Ok(OK)
+    })
 }
 
 /// # Safety
@@ -797,6 +805,13 @@ pub unsafe extern "C" fn mysup_trx_commit(trx: *const Trx, sync: c_int) -> c_int
 #[no_mangle]
 pub unsafe extern "C" fn mysup_trx_rollback(trx: *const Trx) {
     unsafe { &*trx }.with_nothing(|trans| trans.rollback());
+}
+
+/// # Safety
+/// As `mysup_trx_begin`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_leave(trx: *const Trx) {
+    unsafe { &*trx }.with_nothing(|trans| trans.leave());
 }
 
 /// # Safety
@@ -1024,12 +1039,12 @@ pub unsafe extern "C" fn mysup_log_write(
     opened: *const Opened,
     running: *mut Running,
     group: *const GroupOf,
+    sure: c_int,
 ) -> c_int {
     let store = unsafe { &(*opened).store };
     guard_store(store, || {
         let entry = store.log_entry(unsafe { (*group).read() });
-        store.log_write(unsafe { &(*running).place }, entry);
-        OK
+        done(unsafe { &mut *running }.log(entry, sure != 0))
     })
 }
 
@@ -1038,7 +1053,7 @@ pub unsafe extern "C" fn mysup_log_write(
 #[no_mangle]
 pub unsafe extern "C" fn mysup_log_written(opened: *const Opened, running: *mut Running) -> c_int {
     let store = unsafe { &(*opened).store };
-    guard_store(store, || done(store.log_written(unsafe { &(*running).place })))
+    guard_store(store, || done(unsafe { &mut *running }.logged()))
 }
 
 // Transactions the log has by name.
@@ -1070,6 +1085,17 @@ pub unsafe extern "C" fn mysup_log_roll_back(
 ) -> c_int {
     let store = unsafe { &(*opened).store };
     guard_store(store, || done(store.log_roll_back(unsafe { bytes(xid, len) })))
+}
+
+/// # Safety
+/// `xid` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_waits(
+    opened: *const Opened,
+    xid: *const u8,
+    len: usize,
+) -> c_int {
+    c_int::from(unsafe { &(*opened).store }.log_waits(unsafe { bytes(xid, len) }))
 }
 
 /// # Safety

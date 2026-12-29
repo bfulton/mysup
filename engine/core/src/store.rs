@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -288,6 +288,8 @@ pub struct Store {
     readers: Mutex<Readers>,
     /// How often the store was opened again.
     reopened: AtomicU64,
+    /// How often something that had been committed was not there any more then.
+    undone: AtomicU64,
     /// How often a commit that others could see was given up.
     lost: AtomicU64,
     /// Prepared transactions, and where their records lie.
@@ -454,6 +456,7 @@ impl Store {
             committed: AtomicU64::new(last.number),
             readers: Readers::new(template),
             reopened: AtomicU64::new(0),
+            undone: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             prepared: Registry::default(),
             slots: Slots::new(&used, sequence),
@@ -864,6 +867,11 @@ impl Store {
     /// How often the store was opened again after a failure.
     pub fn reopened(&self) -> u64 {
         self.reopened.load(Ordering::Relaxed)
+    }
+
+    /// How often a commit was gone then. Whoever was waiting for it was not answered.
+    pub(super) fn undone(&self) -> u64 {
+        self.undone.load(Ordering::Relaxed)
     }
 
     /// Prepared transactions that are not decided.

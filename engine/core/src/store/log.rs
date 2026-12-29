@@ -98,9 +98,9 @@ pub struct Pieces {
     bytes: u64,
 }
 
-/// Pieces that nothing names yet, and how often the store had been opened again when
-/// the first was written. Nobody waited until they were on the device, so if it has
-/// been since, some may be gone.
+/// Pieces that nothing names yet, and what had been undone (`Store::undone`) when the
+/// first was written. Nobody waited until they were on the device, so if something has
+/// been since, that may be some of these.
 #[derive(Clone, Copy, Debug)]
 pub struct Loose {
     pieces: Pieces,
@@ -147,9 +147,39 @@ struct Begins {
     before: u64,
 }
 
+/// Whether an entry can be refused, where the disk is full or the store fails.
+#[derive(Default)]
+pub(super) enum Word {
+    /// Its transaction is refused with it.
+    #[default]
+    None,
+    /// What it tells of is done already. So room is found for it as long as there is
+    /// any.
+    Done,
+    /// Somebody was told that it would be there: the transaction is prepared, or
+    /// others go on with what it has done. The server does not go on without it.
+    Given(#[allow(dead_code)] Option<Sure>),
+}
+
+/// Bytes that are in the line with nobody waiting to hear that they were refused.
+pub struct Sure(Arc<AtomicU64>, u64);
+
+impl Drop for Sure {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+/// So many can be, at once. Room that is several times that is kept for them, if it
+/// is, and until it is short.
+const SURE: u64 = 1 << 20;
+
 /// What a group is to write to the log for one of its jobs.
 #[derive(Default)]
 pub struct Entry {
+    /// The entries' order.
+    place: u64,
+    pub(super) word: Word,
     /// None where only a file begins.
     value: Option<Vec<u8>>,
     file: u64,
@@ -306,9 +336,13 @@ impl Tail {
 pub(super) struct Writing {
     /// None as long as the store has no log.
     pub tail: Option<Tail>,
-    /// Marks whose entries were not to be. They go with the next.
-    owed: Vec<Mark>,
+    /// Marks whose entries were not to be, with those entries' places. Each goes with
+    /// the first entry behind that.
+    owed: Vec<(u64, Mark)>,
     staged: Option<Staged>,
+    /// The place of the last entry that was written. Not all of it need be on the
+    /// device.
+    written: u64,
 }
 
 struct Staged {
@@ -316,11 +350,25 @@ struct Staged {
     files: Vec<File>,
     xids: Vec<(Vec<u8>, Xid)>,
     anew: bool,
+    last: u64,
+}
+
+impl Staged {
+    fn mark(&mut self, db: &mut Db, mark: &Mark) {
+        let first = self.tail.next;
+        let Some(begins) = mark.begins else {
+            db.put(&dict::log_mark_key(first), &mark.state);
+            return;
+        };
+        db.put(&dict::log_file_key(begins.file), &file_value(first, &begins, &mark.state));
+        let Begins { file: number, made, before } = begins;
+        self.files.push(File { number, first, made, before, size: 0 });
+    }
 }
 
 impl Writing {
     pub fn new(tail: Option<Tail>) -> Writing {
-        Writing { tail, owed: Vec::new(), staged: None }
+        Writing { tail, ..Writing::default() }
     }
 
     /// Put the entries of a group into its batch. Where the log is then.
@@ -332,12 +380,13 @@ impl Writing {
     ) -> Option<Tail> {
         self.staged = None;
         let mut staged: Option<Staged> = None;
+        let mut owed = self.owed.iter().peekable();
         for entry in entries {
-            let owed = if staged.is_none() { &self.owed[..] } else { &[] };
             let tail = self.tail.unwrap_or(Tail { next: 1, file: 0, offset: 0 });
             let none = (Vec::new(), Vec::new());
-            let now = Staged { tail, files: none.0, xids: none.1, anew: false };
+            let now = Staged { tail, files: none.0, xids: none.1, anew: false, last: 0 };
             let now = staged.get_or_insert(now);
+            now.last = entry.place;
             if entry.anew {
                 for file in log.files().iter().chain(&now.files) {
                     db.delete(&dict::log_file_key(file.number));
@@ -345,18 +394,13 @@ impl Writing {
                 now.files.clear();
                 now.anew = true;
             }
-            let owed = if entry.anew { &[] } else { owed };
-            for mark in owed.iter().chain(&entry.mark) {
-                let first = now.tail.next;
-                match mark.begins {
-                    Some(begins) => {
-                        let value = file_value(first, &begins, &mark.state);
-                        db.put(&dict::log_file_key(begins.file), &value);
-                        let Begins { file: number, made, before } = begins;
-                        now.files.push(File { number, first, made, before, size: 0 });
-                    }
-                    None => db.put(&dict::log_mark_key(first), &mark.state),
+            while let Some((_, mark)) = owed.next_if(|(place, _)| *place < entry.place) {
+                if !entry.anew {
+                    now.mark(db, mark);
                 }
+            }
+            if let Some(mark) = &entry.mark {
+                now.mark(db, mark);
             }
             if let Some(value) = &entry.value {
                 db.append(&entry_key(now.tail.next), value);
@@ -383,7 +427,7 @@ impl Writing {
             return;
         };
         self.tail = Some(staged.tail);
-        self.owed.clear();
+        self.written = staged.last;
         let mut files = log.files();
         if staged.anew {
             files.clear();
@@ -393,12 +437,23 @@ impl Writing {
         log.xids.lock().unwrap().extend(staged.xids);
     }
 
+    /// What was written is on the device.
+    pub fn paid(&mut self) {
+        self.owed.retain(|(place, _)| *place > self.written);
+    }
+
+    /// It is not there, after the store was opened again.
+    pub fn undone(&mut self) {
+        self.written = 0;
+    }
+
     /// An entry that is not to be.
     pub fn failed(&mut self, entry: &Entry, log: &Log) {
         if entry.anew {
             return;
         }
-        self.owed.extend(entry.mark.clone());
+        self.owed.extend(entry.mark.clone().map(|mark| (entry.place, mark)));
+        self.owed.sort_by_key(|(place, _)| *place);
         // Those of a prepared transaction stay with it.
         let xids = log.xids.lock().unwrap();
         let kept = |id: Id| xids.values().any(|x| x.pieces.is_some_and(|p| p.id == id));
@@ -409,6 +464,8 @@ impl Writing {
 /// Where whoever commits next gets their place.
 struct End {
     at: At,
+    /// Entries that got a place.
+    places: u64,
     /// Bytes since a state was written down, and the size of that.
     since: u64,
     state: u64,
@@ -426,6 +483,11 @@ pub struct Log {
     files: Mutex<VecDeque<File>>,
     xids: Mutex<Xids>,
     over: Mutex<Over>,
+    /// Whoever forgets files, or all of it. One at a time.
+    forgets: Mutex<()>,
+    /// `Sure`, in all, and whether there is the room for that.
+    sure: Arc<AtomicU64>,
+    pub(super) roomy: AtomicBool,
     /// Pieces of nobody's, to be deleted.
     nobodys: Mutex<Vec<Id>>,
     /// The first half of every `Id` given from here on, and the next second one.
@@ -453,13 +515,16 @@ impl Log {
         let at =
             tail.map_or(At::default(), |t| At { file: t.file, offset: t.offset, ..At::default() });
         // A state at once: whoever starts the server next has that much less to read.
-        let end = End { at, since: u64::MAX / 2, state: 0, most: u64::MAX };
+        let end = End { at, places: 0, since: u64::MAX / 2, state: 0, most: u64::MAX };
         Some(Log {
             durable: AtomicU64::new(next),
             end: Mutex::new(end),
             files: Mutex::new(files),
             xids: Mutex::new(xids),
             over: Mutex::default(),
+            forgets: Mutex::new(()),
+            sure: Arc::default(),
+            roomy: AtomicBool::new(false),
             nobodys: Mutex::new(nobodys),
             epoch,
             ids: AtomicU32::new(0),
@@ -489,14 +554,14 @@ impl Log {
         Some(There { files, xids, nobodys, gone })
     }
 
-    /// The store was opened again, and what others could see may not be there. Nor may
-    /// the deletions be, and nobody commits any more whose pieces were on their way.
-    pub(super) fn read_again(&self, db: &Db, reopened: u64) -> Option<()> {
+    /// The store was opened again, and a commit is not there any more. Nor may the
+    /// deletions be, and nobody commits any more whose pieces were on their way.
+    pub(super) fn read_again(&self, db: &Db, undone: u64) -> Option<()> {
         let there = Log::read(db)?;
         *self.files() = there.files;
         *self.xids.lock().unwrap() = there.xids;
         *self.nobodys.lock().unwrap() = there.nobodys;
-        *self.gone.lock().unwrap() = (there.gone, reopened);
+        *self.gone.lock().unwrap() = (there.gone, undone);
         Some(())
     }
 
@@ -522,6 +587,7 @@ impl Log {
             || self.files.is_poisoned()
             || self.xids.is_poisoned()
             || self.over.is_poisoned()
+            || self.forgets.is_poisoned()
             || self.nobodys.is_poisoned()
             || self.gone.is_poisoned()
     }
@@ -573,14 +639,19 @@ impl Store {
     pub fn log_entry(&self, group: Group) -> Box<Entry> {
         let mut end = self.log.end.lock().unwrap();
         let at = end.next();
-        let mut entry = Entry { mark: end.mark(&at, group.state), ..Entry::default() };
+        let mark = end.mark(&at, group.state);
+        let mut entry = Entry { place: end.place(), mark, ..Entry::default() };
         entry.since = group.pieces.iter().map(|loose| loose.since).min();
         let pieces = group.pieces.iter().map(|loose| loose.pieces).collect();
         let mut head = Head { file: at.file, offset: at.offset, pieces };
         if let Some(xid) = group.xid {
             // One that was prepared has all its events with that.
-            let of = self.log.xids.lock().unwrap().get(xid).and_then(|x| x.pieces);
-            head.pieces.extend(of);
+            if let Some(of) = self.log.xids.lock().unwrap().get(xid) {
+                head.pieces.extend(of.pieces);
+                if of.said == Said::Prepared {
+                    entry.word = Word::Given(None);
+                }
+            }
             let now = Xid { said: Said::Committed, engines: 0, pieces: None };
             self.log.again(xid);
             entry.xid = Some((xid.to_vec(), now));
@@ -610,8 +681,33 @@ impl Store {
         Box::new(entry)
     }
 
+    /// Whether a commit that writes so many bytes will be made, whatever happens from
+    /// now on: then nobody has to wait for it before going on. Else it may be refused,
+    /// and they have to.
+    pub fn log_sure(&self, entry: &mut Entry, bytes: u64) -> bool {
+        if matches!(entry.word, Word::Given(_)) {
+            return true;
+        }
+        let since = entry.since.is_none_or(|since| since == self.undone());
+        if !since || !self.log.roomy.load(Ordering::Relaxed) {
+            return false;
+        }
+        let bytes = bytes + entry.size() as u64;
+        let before = self.log.sure.fetch_add(bytes, Ordering::Relaxed);
+        let sure = Sure(self.log.sure.clone(), bytes);
+        if before + bytes > SURE {
+            return false;
+        }
+        entry.word = Word::Given(Some(sure));
+        true
+    }
+
     /// Write an event group by itself. `log_written` says how that went.
-    pub fn log_write(&self, place: &Place, entry: Box<Entry>) {
+    pub fn log_write(&self, place: &Place, mut entry: Box<Entry>) {
+        // With a name it is a transaction's of other engines, which can still be undone.
+        if matches!(entry.word, Word::None) && entry.xid.is_none() {
+            entry.word = Word::Done;
+        }
         let job = Job::Log(entry);
         let size = job.size();
         self.queue.put(place, job, size);
@@ -640,6 +736,7 @@ impl Store {
 
     /// Forget all of the log, and begin it anew with its first file.
     pub fn log_reset(&self, state: &[u8]) -> Res<()> {
+        let _one = self.log.forgets.lock().unwrap();
         let (entry, was) = {
             let mut end = self.log.end.lock().unwrap();
             let was = (end.at, end.since, end.state);
@@ -656,6 +753,7 @@ impl Store {
 
     /// Forget the files before this one. The last stays in any case.
     pub fn log_purge(&self, first: u64) -> Res<()> {
+        let _one = self.log.forgets.lock().unwrap();
         let gone: Vec<u64> = {
             let files = self.log.files();
             let last = files.back().map_or(0, |f| f.number);
@@ -664,6 +762,7 @@ impl Store {
         if gone.is_empty() {
             return Ok(());
         }
+        race!();
         self.must_write(gone.iter().map(|n| Write::Delete(dict::log_file_key(*n))).collect())?;
         self.log.files().retain(|f| !gone.contains(&f.number));
         self.purge.log();
@@ -794,6 +893,35 @@ impl Store {
         Ok(Some(reader))
     }
 
+    /// Whether every GTID state that is written down is the one before the entry it is
+    /// kept with. `number_of` says of a group's first events how many were before it,
+    /// and of a state how many it has.
+    #[cfg(any(test, power))]
+    pub fn log_states(self: &Arc<Store>, number_of: impl Fn(&[u8]) -> usize) -> Res<usize> {
+        let files = self.log.files_now();
+        let (mut states, first) = (Vec::new(), files.first().map_or(0, |f| f.first));
+        for (i, file) in files.iter().enumerate() {
+            let state = self.state_of(file.number)?.ok_or("a file without a state")?;
+            states.push((file.first, state));
+            states.extend(self.marks_of(file, files.get(i + 1).map_or(u64::MAX, |f| f.first))?);
+        }
+        let group = |entry: u64| -> Res<Option<usize>> {
+            let mut reader = Tailing::new(self.clone(), entry);
+            let there = entry >= first && reader.open()?;
+            Ok(there.then(|| number_of(&reader.value[reader.sofar..])))
+        };
+        for (entry, state) in &states {
+            let (state, before, after) = (number_of(state), group(entry - 1)?, group(*entry)?);
+            if before.is_some_and(|n| n >= state) || after.is_some_and(|n| n < state) {
+                return Err(format!(
+                    "the state before entry {entry} has {state} groups, and around it are \
+                     {before:?} and {after:?}"
+                ));
+            }
+        }
+        Ok(states.len())
+    }
+
     // -- transactions by name ------------------------------------------------
 
     /// The log has all events of a transaction that `engines` engines prepare. On
@@ -801,27 +929,32 @@ impl Store {
     pub fn log_prepare(&self, xid: &[u8], engines: u32, loose: Option<Loose>) -> Res<()> {
         let pieces = loose.map(|loose| loose.pieces);
         let now = Xid { said: Said::Prepared, engines, pieces };
-        let done = self.log_say(xid, now, loose.map(|loose| loose.since));
-        if done.is_err() {
+        self.log.again(xid);
+        let writes = vec![Write::Put(dict::xid_key(xid), now.encode())];
+        let since = loose.map(|loose| loose.since);
+        if let Err(why) = self.call(Job::Aside { writes, sync: true, since }).number {
             self.log.orphans(pieces.iter().map(|p| p.id));
+            return Err(why);
         }
-        done
+        self.log.xids.lock().unwrap().insert(xid.to_vec(), now);
+        Ok(())
+    }
+
+    /// Whether the log only has that this one is prepared, and not what became of it.
+    pub fn log_waits(&self, xid: &[u8]) -> bool {
+        self.log.xids.lock().unwrap().get(xid).is_some_and(|x| x.said == Said::Prepared)
     }
 
     /// It is rolled back.
     pub fn log_roll_back(&self, xid: &[u8]) -> Res<()> {
         let of = self.log.xids.lock().unwrap().get(xid).and_then(|x| x.pieces);
-        self.log_say(xid, Xid { said: Said::RolledBack, engines: 0, pieces: None }, None)?;
+        let now = Xid { said: Said::RolledBack, engines: 0, pieces: None };
+        self.log.again(xid);
+        // The engines roll it back in any case.
+        self.must_write(vec![Write::Put(dict::xid_key(xid), now.encode())])?;
+        self.log.xids.lock().unwrap().insert(xid.to_vec(), now);
         self.log.orphans(of.iter().map(|p| p.id));
         self.purge.log();
-        Ok(())
-    }
-
-    fn log_say(&self, xid: &[u8], now: Xid, since: Option<u64>) -> Res<()> {
-        self.log.again(xid);
-        let writes = vec![Write::Put(dict::xid_key(xid), now.encode())];
-        self.call(Job::Aside { writes, sync: true, since }).number?;
-        self.log.xids.lock().unwrap().insert(xid.to_vec(), now);
         Ok(())
     }
 
@@ -830,6 +963,10 @@ impl Store {
     /// commits on the device and calls `log_forget` with it.
     pub fn log_over(&self, xid: &[u8]) -> Option<u64> {
         let mut over = self.log.over.lock().unwrap();
+        // The server says so too where nothing became of it.
+        if self.log_waits(xid) {
+            return None;
+        }
         let Over { names, last } = &mut *over;
         *last += 1;
         names.insert(xid.to_vec(), *last);
@@ -879,10 +1016,10 @@ impl Store {
     pub(super) fn purge_log(&self, on: impl Fn() -> bool) -> Res<usize> {
         let handle = Handle::default();
         let mut deleted = 0;
-        // Where the store is opened again, what is deleted here may come back, and all
-        // is begun anew. Nothing is to say then that it is gone.
+        // Where a commit is undone, what is deleted here may come back, and all is begun
+        // anew. Nothing is to say then that it is gone.
         let (mut gone, now) = *self.log.gone.lock().unwrap();
-        let on = || on() && self.reopened() == now;
+        let on = || on() && self.undone() == now;
         let aside = |writes| Job::Aside { writes, sync: false, since: Some(now) };
         let first = self.log.files().front().map_or(0, |f| f.first);
         if gone < first {
@@ -919,7 +1056,7 @@ impl Store {
                 let below = Write::Put(dict::LOG_GONE.to_vec(), to.to_le_bytes().to_vec());
                 let writes = writes.chain([below]).collect();
                 let answer = self.call(aside(writes));
-                if self.reopened() != now {
+                if self.undone() != now {
                     return Ok(deleted);
                 }
                 answer.number?;
@@ -961,6 +1098,11 @@ impl Store {
 }
 
 impl End {
+    fn place(&mut self) -> u64 {
+        self.places += 1;
+        self.places
+    }
+
     fn next(&self) -> At {
         let mut at = self.at;
         at.begins = at.offset >= self.most;
@@ -987,7 +1129,8 @@ impl End {
         let at = At { file, offset: 0, begins: true, state: true };
         let mark = self.mark(&at, state);
         self.at = At { file, ..At::default() };
-        Box::new(Entry { file, mark, anew, ..Entry::default() })
+        let (place, word) = (self.place(), Word::Done);
+        Box::new(Entry { place, word, file, mark, anew, ..Entry::default() })
     }
 }
 
@@ -1000,14 +1143,17 @@ pub struct Running {
     id: Option<Id>,
     /// Where each piece ends, counted from the first one's beginning.
     ends: Vec<u64>,
-    /// Pieces that were ever written with this id.
-    written: u32,
+    /// Whether the store knows that there are pieces with this id.
+    known: bool,
     since: u64,
+    /// A group by itself is in the line.
+    queued: bool,
 }
 
 impl Running {
     pub fn new(store: Arc<Store>) -> Running {
-        Running { store, place: Place::default(), id: None, ends: Vec::new(), written: 0, since: 0 }
+        let place = Place::default();
+        Running { store, place, id: None, ends: Vec::new(), known: false, since: 0, queued: false }
     }
 
     /// Write a piece. It is on the device when the entry that names it is.
@@ -1016,17 +1162,36 @@ impl Running {
         let id = *self.id.get_or_insert_with(|| self.store.log.new_id());
         // With the first of them lost, the others would be in nobody's way for good.
         let mut since = Some(self.since);
-        if self.written == 0 {
+        if !self.known {
             since = None;
-            self.since = self.store.reopened();
+            self.since = self.store.undone();
             writes.push(Write::Put(id.owner(), Vec::new()));
         }
-        let part = self.ends.len() as u32;
-        self.written = self.written.max(part + 1);
-        writes.push(Write::Put(id.piece(part), data.to_vec()));
+        writes.push(Write::Put(id.piece(self.ends.len() as u32), data.to_vec()));
         self.store.call(Job::Aside { writes, sync: false, since }).number?;
+        self.known = true;
         self.ends.push(self.ends.last().unwrap_or(&0) + data.len() as u64);
         Ok(())
+    }
+
+    /// Write a group by itself, `sure` if nobody is to wait for how that goes before
+    /// they go on: then this fails where it may be refused later.
+    pub fn log(&mut self, mut entry: Box<Entry>, sure: bool) -> Res<()> {
+        let wait = sure && !self.store.log_sure(&mut entry, 0);
+        self.store.log_write(&self.place, entry);
+        self.queued = true;
+        if wait {
+            return self.logged();
+        }
+        Ok(())
+    }
+
+    /// How that went, if nobody was told yet.
+    pub fn logged(&mut self) -> Res<()> {
+        match std::mem::take(&mut self.queued) {
+            true => self.store.log_written(&self.place),
+            false => Ok(()),
+        }
     }
 
     /// Pieces so far, to come back to.
@@ -1051,14 +1216,14 @@ impl Running {
         let bytes = *self.ends.last().unwrap();
         self.id = None;
         self.ends.clear();
-        self.written = 0;
+        self.known = false;
         Some(Loose { pieces: Pieces { id, count, bytes }, since: self.since })
     }
 
     /// The transaction is over, and what is left here is nobody's.
     pub fn reset(&mut self) {
         self.ends.clear();
-        self.written = 0;
+        self.known = false;
         if let Some(id) = self.id.take() {
             self.store.log.orphans(std::iter::once(id));
             self.store.purge.log();

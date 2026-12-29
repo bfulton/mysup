@@ -69,6 +69,11 @@ impl Reserve {
         WHOLE + self.promised.saturating_sub(SMALL)
     }
 
+    /// Whether nothing of it was given, or it has come back.
+    pub fn is_whole(&self) -> bool {
+        self.held >= self.whole()
+    }
+
     /// Take room up to the whole of it, as far as there is any.
     pub fn fill(&mut self) {
         let whole = self.whole();

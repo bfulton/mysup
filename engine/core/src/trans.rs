@@ -442,6 +442,19 @@ impl Trans {
         self.queued = true;
     }
 
+    /// The same where others go on with what this has done, and do not wait for
+    /// `commit`: when this has answered, the commit is not refused any more. It is
+    /// waited for here where that cannot be known before.
+    pub fn commit_surely(&mut self, mut entry: Box<Entry>) -> Result<(), Stop> {
+        let sound = !self.undone && self.work.began == self.store.lost();
+        let sure = sound && self.store.log_sure(&mut entry, self.work.buffer.to_write());
+        self.commit_logged(entry);
+        if sure {
+            return Ok(());
+        }
+        self.commit()
+    }
+
     /// Whether that was called, and `commit` has not followed yet.
     pub fn is_queued(&self) -> bool {
         self.queued
@@ -478,9 +491,9 @@ impl Trans {
         result
     }
 
-    /// The session ends. If the transaction is prepared, and the client's own, it
-    /// stays, with its locks, for whoever names it.
-    fn leave(&mut self) {
+    /// The session ends, or goes on without its transaction. If that is prepared, and
+    /// the client's own, it stays, with its locks, for whoever names it.
+    pub fn leave(&mut self) {
         match self.promise.take_if(|p| p.own && !p.given) {
             Some(Promise { record: Some(record), name, own, .. }) => {
                 let work = std::mem::take(&mut self.work);

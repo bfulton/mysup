@@ -82,6 +82,10 @@ fn number_of(state: &[u8]) -> usize {
     u64::from_le_bytes(state.try_into().expect("a state")) as usize
 }
 
+fn number_of_first(bytes: &[u8]) -> usize {
+    number_of(&bytes[..8])
+}
+
 fn head(number: usize, of: Of, token: u32, len: u32) -> Vec<u8> {
     let (kind, a, b) = match of {
         Of::Writer(who, nth) => (0, who, nth),
@@ -208,8 +212,12 @@ pub fn commit(
         log.other.lock().unwrap().insert(name.clone(), usize::MAX);
     }
     let loose = running.take();
-    let number = events.place((store, j), loose, name.as_deref(), |entry| {
-        trans.commit_logged(entry);
+    // Where a call fails the server may have to stop for one of these.
+    let surely = !j.faulty && dice.one_in(3);
+    let mut refused = None;
+    let number = events.place((store, j), loose, name.as_deref(), |entry| match surely {
+        true => refused = trans.commit_surely(entry).err(),
+        false => trans.commit_logged(entry),
     });
     if let Some(name) = &name {
         log.other.lock().unwrap().insert(name.clone(), number);
@@ -217,7 +225,14 @@ pub fn commit(
     if dice.one_in(10) {
         thread::sleep(Duration::from_millis(dice.roll(10)));
     }
-    let answer = j.answer(trans.commit());
+    let answer = j.answer(match refused {
+        Some(why) => Err(why),
+        None if trans.is_queued() || !surely => trans.commit(),
+        None => Ok(()),
+    });
+    if surely && matches!(answer, Answer::Failed(_)) {
+        wrong!("a commit that others go on with was refused: {number}, {of:?}");
+    }
     log.line.lock().unwrap()[number].answer = answer;
     if let Some(name) = name {
         log.ended.lock().unwrap().push(name.clone());
@@ -574,6 +589,9 @@ pub fn check(store: &Arc<Store>, j: &Journal, tables: [&Rows1; 3], cut: bool, wh
             wrong!("{what}: who read from {} to {last} did not get {n}", run.goal);
         }
     }
+    if let Err(why) = store.log_states(number_of_first) {
+        wrong!("{what}: {why}");
+    }
     // Every place is found.
     let mut dice = Dice::new(first as u64 + 1);
     for _ in 0..6 {
@@ -666,6 +684,17 @@ pub const ANSWERS: &[Lasts] = &[
             s.log_flush(&state(0)).unwrap();
         },
         |s| s.log_files().len() == 2,
+    ),
+    (
+        "a commit that others went on with",
+        |s| {
+            begin(s);
+            let mut trans = one_row(s);
+            let entry = s.log_entry(Group { first: &one(), ..Group::default() });
+            trans.commit_surely(entry).unwrap();
+            trans.commit().unwrap();
+        },
+        |s| has(s, 1) && has_row(s),
     ),
     (
         "a purge of the log",

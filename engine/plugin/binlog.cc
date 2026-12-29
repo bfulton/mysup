@@ -21,12 +21,18 @@
 #include "log.h"
 #include "mysqld.h"
 #include "rpl_gtid.h"
+#include "rpl_parallel.h"
+#include "rpl_rli.h"
 
 #include "mysup_core.h"
 #include "binlog.h"
 
-/* The server's, for engines that keep its log. It has it in no header. */
+/* The server's, for engines that keep its log. It has them in no header. */
 bool ha_binlog_purge_info(handler_binlog_purge_info *info);
+extern "C" void binlog_get_cache(THD *thd, uint64_t file, uint64_t offset,
+                                 IO_CACHE **cache,
+                                 handler_binlog_event_group_info **info,
+                                 const rpl_gtid **gtid);
 
 namespace binlog {
 namespace {
@@ -183,6 +189,60 @@ struct
   mysup_trx *trx;
 } committing;
 
+/* A statement can write to two caches of the server's, one for the tables that are
+   not transactional, or for a sequence. Then all of both are pieces, and `info` has
+   those of the one. The other's it gets by a call that the server expects of an
+   engine's commit_ordered(). */
+void get_both(THD *thd, handler_binlog_event_group_info *info, uint64_t file,
+              uint64_t offset)
+{
+  if (!thd || !info->out_of_band_offset)
+    return;
+  IO_CACHE *cache;
+  handler_binlog_event_group_info *both;
+  const rpl_gtid *gtid;
+  binlog_get_cache(thd, file, offset, &cache, &both, &gtid);
+  DBUG_ASSERT(!both || both == info);
+}
+
+/* A replica that applies several transactions at once lets the next one commit as
+   soon as this one has its place. Its position is behind both then, and what became of
+   this one it would never ask again. So a transaction of the replica's has its
+   place for good, or has none.
+
+   The last one that got none, of each of the primary's domains that are applied by
+   themselves. Guarded by LOCK_commit_ordered. */
+struct Refused
+{
+  const rpl_parallel_entry *domain;
+  uint64 number;
+};
+std::vector<Refused> refused;
+
+/* The server lets those that wait for a transaction know that it failed, but not
+   those that commit in one group with it. */
+bool follows_a_refused(const rpl_group_info *applied)
+{
+  const rpl_parallel_entry *domain= applied->parallel_entry;
+  for (const Refused &one : refused)
+    if (one.domain == domain)
+      return domain && one.number == applied->wait_commit_sub_id &&
+             one.number > domain->last_committed_sub_id;
+  return false;
+}
+
+void refuse(const rpl_group_info *applied)
+{
+  const rpl_parallel_entry *domain= applied->parallel_entry;
+  for (Refused &one : refused)
+    if (one.domain == domain)
+    {
+      one.number= applied->gtid_sub_id;
+      return;
+    }
+  refused.push_back({domain, applied->gtid_sub_id});
+}
+
 /* A transaction of MySup's, or none: DDL, another engine's, XA COMMIT.
 
    The server would have an engine that keeps the log take the group in
@@ -193,25 +253,40 @@ bool write_direct_ordered(IO_CACHE *cache, handler_binlog_event_group_info *info
                           const rpl_gtid *gtid)
 {
   mysql_mutex_assert_owner(&LOCK_commit_ordered);
+  THD *thd= current_thd;
+  const rpl_group_info *applied= thd ? thd->rgi_slave : nullptr;
+  if (applied && follows_a_refused(applied))
+  {
+    committing= {nullptr, nullptr};
+    refuse(applied);
+    my_error(ER_PRIOR_COMMIT_FAILED, MYF(0));
+    return true;
+  }
   mysup_log_at at;
   mysup_log_next(store, &at);
   info->out_file_no= at.file;
   info->out_offset= at.offset;
+  get_both(thd, info, at.file, at.offset);
   const Group group(at, cache, info);
-  THD *thd= current_thd;
   mysup_trx *trx= thd && committing.thd == thd ? committing.trx : nullptr;
   committing= {nullptr, nullptr};
-  if (trx)
-    mysup_trx_commit_logged(trx, &group.group);
-  else if (mysup_log_write(store, running_of(&info->engine_ptr), &group.group) !=
-           MYSUP_OK)
-    return failed("writing an event group");
+  const bool sure= applied != nullptr;
+  const int answer=
+    trx ? mysup_trx_commit_logged(trx, &group.group, sure)
+        : mysup_log_write(store, running_of(&info->engine_ptr), &group.group, sure);
+  if (answer != MYSUP_OK)
+  {
+    failed("writing an event group");
+    if (applied)
+      refuse(applied);
+    return true;
+  }
   count_in(gtid);
   return false;
 }
 
-/* The same session, without the lock: wait for it. A transaction of MySup's has
-   ended then, one way or the other. */
+/* The same session, without the lock: wait for it, unless that was done. A
+   transaction of MySup's has ended then, one way or the other. */
 bool write_direct(IO_CACHE *, handler_binlog_event_group_info *info,
                   const rpl_gtid *)
 {
@@ -471,7 +546,13 @@ std::vector<mysup_log_file> files()
   return all;
 }
 
-void set_max_size(size_t bytes) { mysup_log_most(store, bytes); }
+/* Not between the two calls that give a group its place. */
+void set_max_size(size_t bytes)
+{
+  mysql_mutex_lock(&LOCK_commit_ordered);
+  mysup_log_most(store, bytes);
+  mysql_mutex_unlock(&LOCK_commit_ordered);
+}
 
 void where_it_ends(uint64_t *file, uint64_t *offset)
 {
@@ -697,6 +778,14 @@ void commit_ordered(THD *thd, mysup_trx *trx)
   committing= {thd, trx};
 }
 
+bool lacks(const StoredName &name)
+{
+  THD *thd= current_thd;
+  return opt_binlog_engine_hton == hton && thd &&
+         !thd->is_current_stmt_binlog_disabled() &&
+         mysup_log_waits(store, name.bytes, name.length);
+}
+
 void recovered()
 {
   if (opt_binlog_engine_hton != hton)
@@ -710,8 +799,13 @@ void recovered()
   }, &done);
   for (const std::string &name : done)
     mysup_log_over(store, (const uint8_t *) name.data(), name.size());
+  /* The server's own names begin again with each start. So these are off the
+     device before one of them can come again. */
   if (!done.empty())
+  {
     forget(0);
+    mysup_reach(store, 1);
+  }
   purge_as_told();
 }
 

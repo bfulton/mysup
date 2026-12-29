@@ -48,7 +48,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 10u
+#define MYSUP_ABI_VERSION 11u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -279,12 +279,17 @@ int mysup_trx_prepare(const mysup_trx *trx, const uint8_t *name,
 void mysup_trx_commit_in_order(const mysup_trx *trx);
 /* The same where the server's log is in the store (see there), for a transaction
    that is not prepared: `group` is what the log has of it, and that and its
-   changes are one commit. */
+   changes are one commit. With `sure`, for a caller that lets others go on before
+   mysup_trx_commit has answered, that commit is not refused any more once this has
+   answered MYSUP_OK; where it might be, it is waited for here. */
 struct mysup_log_group;
-void mysup_trx_commit_logged(const mysup_trx *trx,
-                             const struct mysup_log_group *group);
-/* Whether it was called, and mysup_trx_commit has not followed yet. */
+int mysup_trx_commit_logged(const mysup_trx *trx,
+                            const struct mysup_log_group *group, int sure);
+/* Whether it was called, and nobody has waited for the commit yet. */
 int mysup_trx_in_line(const mysup_trx *trx);
+/* The session goes on without its transaction. One that the client has prepared
+   stays, for mysup_decide, and any other is rolled back. */
+void mysup_trx_leave(const mysup_trx *trx);
 /* Take the view now, and not at the first plain read. */
 int mysup_trx_view(const mysup_trx *trx);
 /* Locks held. */
@@ -546,9 +551,9 @@ void mysup_running_reset(mysup_running *running);
 
 /* A group by itself. mysup_log_written has to follow, and answers when it is on the
    device. `running` may be among the group's pieces, and has no other group under
-   way. */
+   way. `sure` as for mysup_trx_commit_logged. */
 int mysup_log_write(const mysup_store *store, mysup_running *running,
-                    const mysup_log_group *group);
+                    const mysup_log_group *group, int sure);
 int mysup_log_written(const mysup_store *store, mysup_running *running);
 
 /* What the log says of a transaction with a name: all of its events are there
@@ -558,6 +563,8 @@ enum { MYSUP_LOG_PREPARED= 0, MYSUP_LOG_COMMITTED= 1, MYSUP_LOG_ROLLED_BACK= 2 }
 int mysup_log_prepare(const mysup_store *store, const uint8_t *xid, size_t len,
                       uint32_t engines, mysup_running *running);
 int mysup_log_roll_back(const mysup_store *store, const uint8_t *xid, size_t len);
+/* Whether the log has it as prepared, and not what became of it. */
+int mysup_log_waits(const mysup_store *store, const uint8_t *xid, size_t len);
 /* Every engine has done as the log says, though it need not be on the device there.
    Whoever gets another answer than 0 puts every engine's commits on the device and
    then has the log forget all that was over by then: that many, or with 0 all. */
