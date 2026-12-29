@@ -10,6 +10,7 @@ use crate::dict::Table;
 use crate::journal::*;
 use crate::layout::{Move, Recast};
 use crate::locks::Mode;
+use crate::logged::{self, Of};
 use crate::store::{Alter, Part, Refusal, Source, Store};
 use crate::testing::*;
 use crate::trans::{Isolation, Stop, Trans, Want};
@@ -139,7 +140,12 @@ pub fn work(store: &Arc<Store>, j: &Journal, seed: u64, until: impl FnOnce()) {
         (0..2).for_each(|n| spawn(20 + n, viewer, 0));
         spawn(30, numberer, 0);
         spawn(31, definer, 0);
-        spawn(32, purger, 0);
+        if j.inside.is_some() {
+            spawn(32, logged::keeper, 0);
+            (0..2).for_each(|n| spawn(40 + n, logged::follower, 0));
+        } else {
+            spawn(32, purger, 0);
+        }
         spawn(33, alterer, 0);
         until();
         j.stop.store(true, SeqCst);
@@ -154,7 +160,7 @@ fn locked(trans: &mut Trans, table: &Arc<Table>, id: u32) -> Result<Option<Small
     Ok(found.then(|| Small::read(&out)))
 }
 
-fn a_name(j: &Journal) -> Vec<u8> {
+pub fn a_name(j: &Journal) -> Vec<u8> {
     static NAMES: AtomicU64 = AtomicU64::new(0);
     j.count("prepared");
     NAMES.fetch_add(1, SeqCst).to_be_bytes().to_vec()
@@ -162,7 +168,10 @@ fn a_name(j: &Journal) -> Vec<u8> {
 
 /// Commit in one phase or in two, and in two as a server with a log of its own
 /// does, or as a client that goes away in between.
-fn commit(trans: &mut Trans, store: &Arc<Store>, j: &Journal, dice: &mut Dice) -> Answer {
+fn commit(trans: &mut Trans, store: &Arc<Store>, j: &Journal, dice: &mut Dice, of: Of) -> Answer {
+    if j.inside.is_some() {
+        return logged::commit(trans, (store, j), dice, of);
+    }
     let own = match dice.roll(8) {
         0..=3 => return j.answer(trans.commit()),
         4..=6 => false,
@@ -217,6 +226,9 @@ fn commit(trans: &mut Trans, store: &Arc<Store>, j: &Journal, dice: &mut Dice) -
 
 /// Undo it, prepared or not.
 fn give_up(trans: &mut Trans, store: &Arc<Store>, j: &Journal, dice: &mut Dice) {
+    if j.inside.is_some() {
+        return logged::give_up(trans, (store, j), dice);
+    }
     if dice.one_in(2) {
         let (name, own) = (a_name(j), dice.one_in(2));
         match trans.prepare(&name, own) {
@@ -337,7 +349,7 @@ fn writer(store: &Arc<Store>, j: &Journal, who: u32, mut dice: Dice) {
         }
         let tries = &j.tries[who as usize];
         tries.lock().unwrap().push(Try { rows: changed.clone(), answer: Answer::None });
-        let answer = commit(&mut trans, store, j, &mut dice);
+        let answer = commit(&mut trans, store, j, &mut dice, Of::Writer(who, nth));
         tries.lock().unwrap().last_mut().unwrap().answer = answer;
         if let Answer::Done(_) = answer {
             for (place, row) in changed {
@@ -377,7 +389,7 @@ fn raiser(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
         }
         let raised = &j.raised[n];
         raised.tried.fetch_add(1, SeqCst);
-        if let Answer::Done(before) = commit(&mut trans, store, j, &mut dice) {
+        if let Answer::Done(before) = commit(&mut trans, store, j, &mut dice, Of::Hot(n as u32)) {
             raised.done.fetch_add(1, SeqCst);
             raised.sure.fetch_add(u64::from(before), SeqCst);
         }
@@ -466,7 +478,7 @@ fn numberer(store: &Arc<Store>, j: &Journal, _: u32, mut dice: Dice) {
             Err(Stop::Duplicate) => wrong!("a number was given twice, of {ids:?}"),
             Err(why) => j.failed("an insert", &why),
             Ok(()) if !dice.one_in(10) => {
-                let mut commit = || commit(&mut trans, store, j, &mut dice);
+                let mut commit = || commit(&mut trans, store, j, &mut dice, Of::Row(ids[0]));
                 let note = |answer| {
                     ids.iter().for_each(|id| {
                         j.numbers.lock().unwrap().insert(*id, answer);

@@ -21,6 +21,10 @@ libc = "0.2"
 [dev-dependencies]
 supdb = { git = "https://github.com/bfulton/supdb", rev = "7ef42ce221dc1df8f340df6118b7a27c1812db4c", features = ["testing"] }
 
+# Set by the build of `power`, which has these sources in it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(power)'] }
+
 # supdb's own release profile. Panics unwind, so that the boundary can
 # catch one and answer an error instead of taking the server down.
 [profile.release]

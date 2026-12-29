@@ -21,6 +21,6 @@ panic = "unwind"
 opt-level = 3
 debug-assertions = false
 
-# supdb's file layer has it.
+# supdb's file layer has the one, and the core the other.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_tsan)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_tsan)', 'cfg(power)'] }

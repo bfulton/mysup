@@ -42,11 +42,13 @@ pub const RESERVED: u32 = PIECES;
 /// A GTID state is written down after so many bytes of the log, or so many times its
 /// own size where that is more. A reader that looks for its place reads that much
 /// for nothing at most, and so does a server that starts.
-const MARK_EVERY: u64 = if cfg!(test) { 1 << 10 } else { 1 << 20 };
+const MARK_EVERY: u64 = if SMALL { 1 << 10 } else { 1 << 20 };
 const MARK_TIMES: u64 = 16;
 /// Events of an entry that lie in it. More are written as pieces.
-const WHOLE: usize = if cfg!(test) { 1 << 10 } else { 1 << 20 };
-const PIECE: usize = if cfg!(test) { 300 } else { 256 << 10 };
+const WHOLE: usize = if SMALL { 1 << 10 } else { 1 << 20 };
+const PIECE: usize = if SMALL { 300 } else { 256 << 10 };
+/// So that a short test sees all of it.
+const SMALL: bool = cfg!(any(test, power));
 
 fn entry_key(number: u64) -> [u8; 13] {
     let mut key = [0xff; 13];

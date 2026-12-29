@@ -21,4 +21,6 @@ fn main() {
     let to = std::env::var("OUT_DIR").unwrap();
     std::fs::write(Path::new(&to).join("cutfs.rs"), module).unwrap();
     println!("cargo::rerun-if-changed=Cargo.lock");
+    // The core has small sizes then, as in its own tests.
+    println!("cargo::rustc-cfg=power");
 }

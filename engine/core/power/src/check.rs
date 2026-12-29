@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use crate::dict::{self, Table};
 use crate::journal::*;
 use crate::key;
-use crate::store::{Handle, Store};
+use crate::logged;
+use crate::store::{self, Handle, Store};
 use crate::testing::{entries_of, Small};
 
 /// All rows of a table, each with the number of its commit.
-type Rows1 = BTreeMap<u32, (Small, u64)>;
+pub type Rows1 = BTreeMap<u32, (Small, u64)>;
 
-fn dump(store: &Arc<Store>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+pub fn dump(store: &Arc<Store>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     let mut all: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
     let handle = Handle::default();
     let reader = store.handle(&handle).unwrap();
@@ -32,6 +33,9 @@ fn dump(store: &Arc<Store>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
 /// Decide what is prepared, as a server does when it starts: by what its log has.
 /// Of the log a power cut leaves what was in it before.
 pub fn recover(store: &Arc<Store>, j: &Journal, cut: bool, what: &str) {
+    if j.inside.is_some() {
+        return logged::recover(store, j, cut, what);
+    }
     let log = j.log.lock().unwrap();
     let mut names = Vec::new();
     loop {
@@ -78,6 +82,7 @@ pub fn check(store: &Arc<Store>, j: &Journal, cut: bool, what: &str) {
     (0..WRITERS).for_each(|who| written(j, who, [a, b], cut, what));
     raised(j, [a, b], cut, what);
     numbered(j, c, tables["C"].next(), cut, what);
+    logged::check(store, j, [a, b, c], cut, what);
     let there = rows.iter().filter(|(name, _)| name.starts_with('x'));
     let there: Tables = there
         .map(|(name, rows)| {
@@ -99,7 +104,8 @@ fn keys_belong(
     what: &str,
 ) -> u64 {
     let one = |key: &[u8]| all.iter().find(|(k, _)| k == key).map(|(_, values)| &values[0][..]);
-    let last = one(dict::LAST).and_then(dict::Last::decode).expect("the last commit's number").number;
+    let last =
+        one(dict::LAST).and_then(dict::Last::decode).expect("the last commit's number").number;
     let next = one(dict::NEXT_ID).and_then(dict::word).expect("the next index's number");
     let used: BTreeSet<u32> =
         tables.values().flat_map(|t| t.indexes.iter().map(|i| i.id)).collect();
@@ -118,6 +124,8 @@ fn keys_belong(
             0 if key.starts_with(dict::TALLY) => primaries.contains(&dict::id_of(key).unwrap()),
             0 if key.starts_with(dict::COUNTS) => used.contains(&dict::id_of(key).unwrap()),
             0 => true,
+            // `logged::anew` looks at those.
+            _ if id >= store::log::RESERVED => true,
             _ => known.contains(&id) && id < next,
         };
         if !good {

@@ -9,7 +9,9 @@
 //! alters and drops tables, and counts their indexes; one puts new indexes in the place
 //! of old ones beside those who write; two hold views, and read them again and again. Half of the
 //! commits are in two phases, with a log beside the store as a server has one, and
-//! one thread has the store sync now and then and forgets what the log had. Then, by
+//! one thread has the store sync now and then and forgets what the log had. Or, in
+//! every other round, the log is in the store (`logged`): every commit writes a group
+//! to it, some for another engine too, one thread purges it, and two follow it. Then, by
 //! supdb's own file layer for tests (`tests/cutfs` in its repository):
 //!
 //! - `cut`: at some step of the store the power goes. What no sync had covered is
@@ -24,7 +26,8 @@
 //!
 //! Everything answered has to be there, everything that failed must not, every
 //! transaction whole; each index and each count as its table's rows have it; no key
-//! that belongs to nothing.
+//! that belongs to nothing. A log in the store has just what the tables have, and all
+//! that somebody has read from it before the power went.
 
 // Of the core not everything is used here.
 #![allow(dead_code)]
@@ -47,6 +50,7 @@ macro_rules! wrong {
 
 mod check;
 mod journal;
+mod logged;
 mod work;
 
 // supdb's `tests/cutfs`, wherever cargo has put it.
@@ -92,6 +96,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use journal::Journal;
+use logged::InStore;
 use store::{Host, Level, Store};
 use testing::{Dice, ENDS};
 
@@ -122,6 +127,17 @@ fn open(dir: &Path, options: &supdb::Options, what: &str) -> Arc<Store> {
         .unwrap_or_else(|why| wrong!("{what}: the store does not open: {why}"))
 }
 
+/// Where the log is in this round.
+fn begin_log(store: &Store, seed: u64) -> Option<InStore> {
+    (seed / 2 % 2 == 1).then(|| {
+        store.log_most(FILE);
+        InStore::begin(store)
+    })
+}
+
+/// The largest a file of it becomes.
+const FILE: u64 = 100_000;
+
 fn some_mode(dice: &mut Dice) -> cutfs::Mode {
     if dice.one_in(3) {
         cutfs::Mode::Drop
@@ -138,8 +154,8 @@ fn cut(root: &Path, seed: u64) {
     let dir = root.join("store");
     let store = open(&dir, &options, "new");
     work::make(&store);
+    let j = Journal::new(session.flag(), false, begin_log(&store, seed));
     session.cut_at(session.steps() + 1 + dice.roll(6_000));
-    let j = Journal::new(session.flag(), false);
     let began = Instant::now();
     work::work(&store, &j, seed, || {
         while !session.taken() && began.elapsed() < Duration::from_secs(60) {
@@ -158,6 +174,7 @@ fn cut(root: &Path, seed: u64) {
     check::check(&store, &j, true, &what);
     check::purged(&store, &what);
     check::check(&store, &j, true, &format!("{what}, after the purge"));
+    logged::anew(&store, &j, &what);
     store.close().unwrap_or_else(|why| wrong!("{what}: {why}"));
     drop(store);
     let store = open(&dir, &options, &what);
@@ -176,6 +193,7 @@ fn birth(root: &Path, seed: u64) {
         session.cut_at(step);
         let store = open(&dir.join("store"), &options, "new");
         store.create("A", &ENDS, 1, false).unwrap();
+        store.log_flush(&[7; 8]).unwrap();
         store.crash();
         drop(store);
         if !session.taken() {
@@ -188,6 +206,12 @@ fn birth(root: &Path, seed: u64) {
         let store = open(&dir.join("store"), &options, &what);
         if store.table("A").is_none() {
             store.create("A", &ENDS, 1, false).unwrap_or_else(|why| wrong!("{what}: {why:?}"));
+        }
+        if !store.log_begun() {
+            store.log_flush(&[7; 8]).unwrap_or_else(|why| wrong!("{what}: {why}"));
+        }
+        if store.log_files().len() != 1 || store.log_first_state() != Ok(vec![7; 8]) {
+            wrong!("{what}: the log has {:?}", store.log_files());
         }
         store.close().unwrap_or_else(|why| wrong!("{what}: {why}"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -313,7 +337,7 @@ fn fault(root: &Path, seed: u64) {
     let dir = root.join("store");
     let store = open(&dir, &options, "new");
     work::make(&store);
-    let j = Journal::new(session.flag(), true);
+    let j = Journal::new(session.flag(), true, begin_log(&store, seed));
     let rule: Arc<Mutex<Option<Rule>>> = Arc::default();
     let hits = Arc::new(Mutex::new(0u64));
     let (the, count) = (rule.clone(), hits.clone());
@@ -379,6 +403,7 @@ fn fault(root: &Path, seed: u64) {
     check::check(&store, &j, cut, &what);
     check::purged(&store, &what);
     check::check(&store, &j, cut, &format!("after the purge, {what}"));
+    logged::anew(&store, &j, &what);
     println!("{} faults={} reopened={}", j.counts(), hits.lock().unwrap(), reopened);
 }
 

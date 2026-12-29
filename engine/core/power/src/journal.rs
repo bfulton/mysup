@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::logged::InStore;
 use crate::testing::Small;
 
 pub const WRITERS: u32 = 4;
@@ -69,6 +70,8 @@ pub struct Logged {
 }
 
 pub struct Journal {
+    /// The log is in the store. If not, it is beside it, and `log` is what it has.
+    pub inside: Option<InStore>,
     /// What a server has in a log of its own: the names of the transactions that
     /// were prepared and have the word to commit. It is on the device at once.
     pub log: Mutex<BTreeMap<Vec<u8>, Logged>>,
@@ -89,8 +92,9 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn new(cut: Arc<AtomicBool>, faulty: bool) -> Journal {
+    pub fn new(cut: Arc<AtomicBool>, faulty: bool, inside: Option<InStore>) -> Journal {
         Journal {
+            inside,
             log: Mutex::default(),
             tries: (0..WRITERS).map(|_| Mutex::default()).collect(),
             raised: HOT.map(|_| Raised::default()).collect(),
@@ -102,6 +106,10 @@ impl Journal {
             stop: AtomicBool::new(false),
             counts: Mutex::default(),
         }
+    }
+
+    pub fn inside(&self) -> &InStore {
+        self.inside.as_ref().expect("a log in the store")
     }
 
     pub fn over(&self) -> bool {
