@@ -232,6 +232,20 @@ def same(server, plugin):
         check("nor after a stop", files(y)[0] == "binlog-000000.sup"
               and "0-1-5" in str(y.sql(state)), (files(y), y.sql(state)))
         names(y)
+        y.sql("SET gtid_domain_id = 7")
+        y.sql("INSERT INTO d.m (id, k) VALUES (80, 1)")
+        y.sql("SET gtid_domain_id = 0")
+        y.sql("FLUSH BINARY LOGS")
+        y.sql(f"PURGE BINARY LOGS TO '{files(y)[-1]}'")
+        was = str(y.sql(state))
+        y.sql("FLUSH BINARY LOGS DELETE_DOMAIN_ID = (7)")
+        now = y.sql(state)[0][0]
+        b.kill()
+        b.start()
+        y = Session(b.sock)
+        check("a domain that was deleted does not come back", "7-1-1" in was
+              and "7-" not in now and y.sql(state)[0][0] == now,
+              (was, now, y.sql(state)))
     finally:
         for inst in (a, b):
             inst.kill()
