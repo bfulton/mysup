@@ -1,0 +1,40 @@
+# The tests of the server's suite binlog_in_engine that a log in MySup does not
+# answer as InnoDB's does (binlog.py). Which test; the engine of the tables it is
+# so with, or both; `not`: it is not run, `differs`: it runs to its end and its
+# answers are others; and why.
+#
+# -- they look at InnoDB's files, or have the client read them from the directory
+binlog_flush_purge       both     not      opens the log's files by name
+binlog_legacy_pos        both     not      expects InnoDB's error where a file is cut short
+binlog_oob_reset_purge   both     not      asks for files by InnoDB's numbers, after a purge that InnoDB refuses
+binlog_purge_stale_refusal_cache both not  waits for a file of InnoDB's to appear
+mysqlbinlog              both     not      mariadb-binlog reads the files
+recovery                 both     not      cuts InnoDB's files short
+recovery_no_prealloc     both     not      removes the files
+rpl_dual_cache           both     not      mariadb-binlog reads the files
+rpl_mysqlbinlog_slave_consistency_basic both not copies the files
+rpl_mysqlbinlog_slave_consistency_oob both not copies the files
+xa_restart               both     not      removes the files
+binlog_restart           both     not      sizes values by InnoDB's pages, to 1 MB; counts its files
+# -- they make InnoDB's log fail
+crash_safe_slave2        both     not      stops InnoDB between two of its steps
+disk_full                both     not      has InnoDB find the disk full; phases.py and full.py do for MySup
+xa_innodb_crash          both     not      waits for a point in InnoDB's log that is never reached
+innodb_log_check         mysup    not      64 MB in one value, for InnoDB's redo log
+# -- a purge that InnoDB refuses as a transaction still needs the file; MySup keeps
+#    what a transaction has written, whatever is purged
+purge_dump_thread        both     not      a purge is refused
+purge_restart            both     not      a purge is refused, and values of 256 kB
+# -- they need a program or an engine that is not here
+mariabackup_slave_provision_binlog_dir both not needs mariabackup
+spider                   both     not      needs Spider
+# -- by what the tables are
+crash_safe_slave         innodb   not      innodb_flush_log_at_trx_commit=0: InnoDB's own rows are lost, which its own log would have shown
+nontrans                 mysup    not      binlog_format=STATEMENT
+online_alter             mysup    not      MySup has no copy made online by the server (docs/m4.md)
+rpl_oob                  mysup    not      a value of 1 MB
+savepoint                mysup    not      a value longer than MySup's rows
+xa                       mysup    not      a temporary table
+xa                       innodb   differs  InnoDB refuses RESET MASTER while a transaction has written to the log
+binlog_in_engine         mysup    differs  the log is of rows
+binlog_in_engine_restart both     differs  InnoDB makes the next file ahead and names it
