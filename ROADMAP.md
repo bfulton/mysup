@@ -24,8 +24,20 @@ Not begun, and M5 does not need it:
 ## supdb
 
 MySup is built on a branch of supdb, `claude/reads-past-memory`, which is not in
-supdb's main yet. It goes after supdb's pull request #167: main merged in,
-supdb's performance gates run again, then a pull request of its own.
+supdb's main yet. Main is merged into it, with what was pull request #167. The branch
+brings:
+
+- **Reads that ask the disk for what a scan will need**, by how often its reads miss.
+- **Small files merged with each other first.** Four small files over a range of keys had
+  the range's table file written again, however little they held. Now they are merged with
+  each other until they are a quarter of it. supdb's own bursts of writes past memory are
+  1.3 to 2.5 times as fast where they write all of the keys or a tenth, and as fast as
+  before where they write a hundredth. Its other timings are the same with it and
+  without. Why MySup needs it is in
+  [`docs/binlog.md`](docs/binlog.md#why-the-log-costs-more-past-memory).
+
+Before a pull request: supdb's count of instructions for an encrypted store, its gates
+that time the branch and main by turns, and the owner's word.
 
 Three improvements to supdb came up while MySup was built. None is begun, and none
 holds up M4. Each has to be on by default and faster for supdb's users at large, with
