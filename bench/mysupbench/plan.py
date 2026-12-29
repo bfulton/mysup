@@ -127,6 +127,10 @@ BINLOG = [("log-bin", "binlog"), ("sync_binlog", 1),
 BINLOG_IN_INNODB = [("log-bin", None), ("binlog_storage_engine", "innodb"),
                     ("binlog_format", "ROW"), ("server_id", 1)]
 
+# And in MySup's store, one commit with MySup's rows.
+BINLOG_IN_MYSUP = [("log-bin", None), ("binlog_storage_engine", "mysup"),
+                   ("binlog_format", "ROW"), ("server_id", 1)]
+
 ARMS = {
     "innodb": {
         "engine": "innodb",
@@ -302,6 +306,13 @@ ARMS = {
         "table_of": "mysup",
         "against": "innodb-binlog",
     },
+    "mysup-binlog-inside": {
+        "engine": "mysup",
+        "title": "MySup, binary log inside MySup",
+        "settings": mysup_settings("{mysup}") + BINLOG_IN_MYSUP,
+        "table_of": "mysup",
+        "against": "innodb-binlog-inside",
+    },
     # No lookup, no row: what a query costs before any engine.
     "blackhole": {
         "engine": "blackhole",
@@ -322,7 +333,8 @@ CANDIDATE_ARMS = ("mysup", "mysup-off", "mysup-always", "mysup-prefetch",
                   "mysup-always-prefetch", "mysup-scanahead",
                   "mysup-always-scanahead", "mysup-main", "mysup-review",
                   "mysup-m3", "innodb-nodive", "innodb-binlog",
-                  "innodb-binlog-inside", "mysup-binlog")
+                  "innodb-binlog-inside", "mysup-binlog",
+                  "mysup-binlog-inside")
 
 
 def rival_of(arm):

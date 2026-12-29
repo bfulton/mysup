@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use supdb::{Db, ErrorKind, Isolation, Options, Reader, SyncPolicy, Upkeep};
 
 use crate::buffer::{Batch, Buffer};
-use crate::dict::{self, Index, Table};
+use crate::dict::{self, Index, Last, Table};
 use crate::key::{past, Key};
 use crate::locks::{Client, Locks, Mode, Owner, Patience};
 use crate::prepared::{self, Alone, Record, Registry, Slots};
@@ -42,12 +42,15 @@ mod alter;
 mod commit;
 #[path = "store/counts.rs"]
 mod counts;
+#[path = "store/log.rs"]
+pub mod log;
 
 pub use alter::{Alter, Part, Source};
 pub use commit::Answer;
 use commit::{Job, Step, Write, Writer};
 use counts::count_all;
 pub use counts::{estimate, own};
+use log::{Entry, Log};
 
 /// What went wrong, in words.
 pub type Res<T> = Result<T, String>;
@@ -68,6 +71,9 @@ pub trait Host: Send + Sync {
     fn log(&self, level: Level, message: &str);
     /// The server must not go on. Where there is one, this does not return.
     fn die(&self, message: &str);
+    /// There is more to read of the server's log, for whoever waits for that. In
+    /// the thread that commits, which is not to be held up.
+    fn log_grew(&self) {}
 }
 
 /// Times a group's commit, or its sync, is made before it is given up. supdb
@@ -99,6 +105,8 @@ pub struct Work {
     pub folds: Vec<(Key, usize)>,
     /// The tables changed.
     pub tables: Vec<Arc<Table>>,
+    /// What the server's log says of it, where the store keeps that.
+    pub log: Option<Box<Entry>>,
     /// How often something that others could see had been lost when the
     /// transaction began (`Store::lost`).
     pub began: u64,
@@ -109,6 +117,7 @@ impl Work {
         self.buffer.clear();
         self.folds.clear();
         self.tables.clear();
+        self.log = None;
     }
 }
 
@@ -283,6 +292,7 @@ pub struct Store {
     /// Prepared transactions, and where their records lie.
     pub prepared: Registry,
     slots: Slots,
+    log: Log,
     names: Mutex<Names>,
     /// Held by whoever changes `names`, from before its commit to after it. That
     /// can wait long, behind an OPTIMIZE, and tables are opened meanwhile.
@@ -310,6 +320,8 @@ struct Purge {
 #[derive(Default)]
 struct Dropped {
     ids: VecDeque<u32>,
+    /// The server's log has something, too.
+    log: bool,
     stop: bool,
 }
 
@@ -344,9 +356,8 @@ fn patiently(mut open: impl FnMut() -> supdb::Result<Db>) -> supdb::Result<Db> {
     }
 }
 
-/// The numbers of the last commit and of the last group, as the store has them.
-fn last_of(db: &Db) -> Res<Option<(u64, u64)>> {
-    Ok(one(db, dict::LAST)?.as_deref().and_then(dict::last))
+fn last_of(db: &Db) -> Res<Option<Last>> {
+    Ok(one(db, dict::LAST)?.as_deref().and_then(Last::decode))
 }
 
 fn one(db: &Db, key: &[u8]) -> Res<Option<Vec<u8>>> {
@@ -392,7 +403,7 @@ impl Store {
             None if db.scan(&[], 1, |_, _| {}).map_err(text)? == 0 => {
                 db.put(dict::VERSION, &dict::FORMAT.to_le_bytes());
                 db.put(dict::NEXT_ID, &1u32.to_le_bytes());
-                db.put(dict::LAST, &dict::encode_last(0, 0));
+                db.put(dict::LAST, &Last::default().encode());
                 db.commit().map_err(text)?;
                 db.sync().map_err(text)?;
             }
@@ -401,7 +412,7 @@ impl Store {
         let damaged = |what: &str| format!("the store's dictionary is damaged: {what}");
         let next_id = one(&db, dict::NEXT_ID)?.as_deref().and_then(dict::word);
         let next_id = next_id.ok_or_else(|| damaged("no next index number"))?;
-        let (last, group) = last_of(&db)?.ok_or_else(|| damaged("no commit number"))?;
+        let last = last_of(&db)?.ok_or_else(|| damaged("no commit number"))?;
         let mut tables = HashMap::new();
         for (key, value) in under(&db, dict::TABLES)? {
             let name = String::from_utf8(key[dict::TABLES.len()..].to_vec())
@@ -429,24 +440,27 @@ impl Store {
         }
         let used = found.iter().map(|p| p.record.slot).collect();
         let sequence = found.iter().map(|p| p.record.sequence).max().unwrap_or(0);
+        let log = Log::open(&db, last.group, last.log);
+        let log = log.ok_or_else(|| damaged("the binary log's"))?;
         let template = db.reader().map_err(text)?;
         let store = Arc::new(Store {
             dir: dir.to_path_buf(),
             options,
             host,
             locks: Locks::new(256),
-            writer: Mutex::new(Writer::new(db, group, Reserve::open(dir))),
+            writer: Mutex::new(Writer::new(db, &last, Reserve::open(dir))),
             queue: Queue::default(),
-            committed: AtomicU64::new(last),
+            committed: AtomicU64::new(last.number),
             readers: Readers::new(template),
             reopened: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             prepared: Registry::default(),
             slots: Slots::new(&used, sequence),
+            log,
             names: Mutex::new(Names { tables, next_id }),
             defining: Mutex::new(()),
             purge: Arc::new(Purge {
-                state: Mutex::new(Dropped { ids: dropped, stop: false }),
+                state: Mutex::new(Dropped { ids: dropped, log: true, stop: false }),
                 wake: Condvar::new(),
             }),
             threads: Mutex::new(Vec::new()),
@@ -537,6 +551,7 @@ impl Store {
             || self.queue.poisoned()
             || self.prepared.poisoned()
             || self.locks.poisoned()
+            || self.log.poisoned()
     }
 
     // -- reading ----------------------------------------------------------
@@ -580,7 +595,20 @@ impl Store {
     /// Commit a transaction's work. When this answers it is on the device, or
     /// nothing of it is there.
     pub fn commit(&self, place: &Place, work: Box<Work>) -> Answer {
-        let answer = self.run(place, Job::Commit(work));
+        self.put_commit(place, work);
+        self.commit_done(place)
+    }
+
+    /// The same in two halves: a place in the line, for which nothing is waited for,
+    /// and the answer.
+    pub fn put_commit(&self, place: &Place, work: Box<Work>) {
+        let job = Job::Commit(work);
+        let size = job.size();
+        self.queue.put(place, job, size);
+    }
+
+    pub fn commit_done(&self, place: &Place) -> Answer {
+        let answer = self.finish(place);
         if let (Ok(_), Some(work)) = (&answer.number, &answer.work) {
             work.tell();
         }
@@ -746,7 +774,7 @@ impl Store {
         if let Some(old) = &old {
             self.may_go(old)?;
         }
-        let next = first + ends.len() as u32;
+        let next = number_indexes(first, ends.len())?;
         let indexes = (first..next).zip(ends).map(|(id, ends)| Index::new(id, ends)).collect();
         let table = Table::new(indexes, auto);
         let tally = [0u64, table.next()].map(u64::to_le_bytes).concat();
@@ -897,6 +925,12 @@ impl Drop for Store {
     }
 }
 
+/// The number after those of `n` new indexes.
+fn number_indexes(first: u32, n: usize) -> Res<u32> {
+    let next = first.checked_add(n as u32).filter(|next| *next <= log::RESERVED);
+    next.ok_or("the store has no more numbers for new indexes".to_string())
+}
+
 fn drop_writes(table: &Table, writes: &mut Vec<Write>) {
     let id = table.primary().id;
     writes.push(Write::Delete(dict::tally_key(id)));
@@ -916,6 +950,12 @@ impl Purge {
         self.wake.notify_all();
     }
 
+    /// The server's log has something to delete.
+    fn log(&self) {
+        self.state().log = true;
+        self.wake.notify_all();
+    }
+
     fn stop(&self) {
         self.state().stop = true;
         self.wake.notify_all();
@@ -930,6 +970,9 @@ impl Purge {
             }
             if let Some(id) = state.ids.front() {
                 return Next::Index(*id);
+            }
+            if std::mem::take(&mut state.log) {
+                return Next::Log;
             }
             let (now, waited) = self.wake.wait_timeout(state, QUIET).unwrap();
             if waited.timed_out() {
@@ -960,6 +1003,7 @@ impl Purge {
 
 enum Next {
     Index(u32),
+    Log,
     Nothing,
     Stop,
 }
@@ -973,6 +1017,22 @@ fn purge_all(store: &Weak<Store>, purge: &Purge) {
     loop {
         match purge.next() {
             Next::Index(id) => held += purge_index(store, purge, id),
+            Next::Log => {
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                match store.purge_log(|| !purge.stops()) {
+                    Ok(deleted) => held += deleted,
+                    Err(why) => {
+                        let what =
+                            format!("purging the binary log failed, and is tried again: {why}");
+                        store.host.log(Level::Warning, &what);
+                        drop(store);
+                        purge.pause(Duration::from_secs(10));
+                        purge.log();
+                    }
+                }
+            }
             Next::Nothing => {
                 let Some(store) = store.upgrade() else {
                     return;

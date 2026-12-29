@@ -32,6 +32,7 @@
 #include "mysqld.h"
 
 #include "mysup_core.h"
+#include "binlog.h"
 
 /* The server's, for engines: of replicas that apply in parallel. It has them in
    no header. */
@@ -253,6 +254,12 @@ uint64_t patience(THD *thd)
   return seconds * 1000;
 }
 
+/* Whether the server keeps its log inside an engine, and that is not this one. */
+bool log_elsewhere()
+{
+  return opt_binlog_engine_hton && opt_binlog_engine_hton != mysup_hton;
+}
+
 /* The server names a transaction by the number of its query, and those begin at 1
    with each start. A log inside another engine goes on over a start. After a
    crash the server then takes a transaction that never came to the log for
@@ -265,7 +272,7 @@ Atomic_counter<ulonglong> next_number;
 void name_anew(THD *thd)
 {
   XID &name= thd->transaction->implicit_xid;
-  if (opt_binlog_engine_hton && name.get_my_xid() < first_number)
+  if (log_elsewhere() && name.get_my_xid() < first_number)
     name.set(next_number++);
 }
 
@@ -318,37 +325,13 @@ mysup_trx *begin(THD *thd)
   return trx;
 }
 
-/* A transaction's name in the store: what the server knows it by. */
-struct Name
-{
-  uchar bytes[2 + 8 + XIDDATASIZE];
-  size_t length;
-
-  explicit Name(const XID &xid)
-  {
-    const size_t data= xid.gtrid_length + xid.bqual_length;
-    bytes[0]= (uchar) xid.gtrid_length;
-    bytes[1]= (uchar) xid.bqual_length;
-    int8store(bytes + 2, (longlong) xid.formatID);
-    memcpy(bytes + 10, xid.data, data);
-    length= 10 + data;
-  }
-
-  static void read(const uint8_t *from, size_t length, XID *xid)
-  {
-    DBUG_ASSERT(length == size_t(10) + from[0] + from[1]);
-    xid->set((long) sint8korr(from + 2), (const char *) from + 10, from[0],
-             (const char *) from + 10 + from[0], from[1]);
-  }
-};
-
 /* Where the server keeps its log inside another engine, that log is on the
    device only once that engine says so. What it has of a transaction must be
    there before the transaction is here: it can be repeated from the log, and
    the log not from it. */
 void log_first()
 {
-  if (opt_binlog_engine_hton && opt_binlog_engine_hton->flush_logs)
+  if (log_elsewhere() && opt_binlog_engine_hton->flush_logs)
     opt_binlog_engine_hton->flush_logs(opt_binlog_engine_hton);
 }
 
@@ -362,7 +345,7 @@ int prepare(THD *thd, bool all)
      hands: the server's log has it by the server's. */
   const bool own= thd->transaction->xid_state.is_explicit_XA() &&
                   thd_sql_command(thd) == SQLCOM_XA_PREPARE;
-  const Name name(own ? *thd->transaction->xid_state.get_xid()
+  const StoredName name(own ? *thd->transaction->xid_state.get_xid()
                       : thd->transaction->implicit_xid);
   switch (mysup_trx_prepare(trx, name.bytes, name.length, own)) {
   case MYSUP_OK:
@@ -379,10 +362,14 @@ int prepare(THD *thd, bool all)
 void commit_ordered(THD *thd, bool)
 {
   mysup_trx *trx= trx_of(thd);
+  if (!trx)
+    return;
+  if (!opt_binlog_engine_hton)
+    mysup_trx_commit_in_order(trx);
   /* A log inside another engine gets the transaction only after this. Then
      commit() does it all. */
-  if (trx && !opt_binlog_engine_hton)
-    mysup_trx_commit_in_order(trx);
+  else if (!log_elsewhere() && !mysup_trx_is_prepared(trx))
+    binlog::commit_ordered(thd, trx);
 }
 
 /* The server would forget what its log has up to now. */
@@ -398,7 +385,7 @@ void commit_checkpoint_request(void *cookie)
 int recover(XID *list, uint room)
 {
   auto each= [](void *to, const uint8_t *name, size_t length) {
-    Name::read(name, length, (*static_cast<XID **>(to))++);
+    StoredName::read(name, length, (*static_cast<XID **>(to))++);
   };
   return (int) mysup_prepared(store, room, each, &list);
 }
@@ -409,7 +396,7 @@ enum { X_DONE= 0, X_ERROR= -3, X_UNKNOWN= -4 };
 int decide(const XID &xid, bool commit)
 {
   log_first();
-  const Name name(xid);
+  const StoredName name(xid);
   switch (mysup_decide(store, name.bytes, name.length, commit)) {
   case MYSUP_OK:
     return X_DONE;
@@ -439,7 +426,8 @@ int commit(THD *thd, bool all)
      until commit_checkpoint_request has its answer. One inside another engine is
      done with the transaction as soon as this returns. And with no log the
      server keeps a file for two engines at once, but does not look into it
-     after a crash, and rolls back whatever it finds prepared (12.3.4). */
+     after a crash, and rolls back whatever it finds prepared (12.3.4). With the
+     log in this store nothing is prepared but for a client. */
   const bool sync= mysup_trx_is_prepared(trx) &&
                    (opt_binlog_engine_hton || !opt_bin_log);
   if (sync)
@@ -634,7 +622,8 @@ int check_version(handlerton *, const char *path, const LEX_CUSTRING *,
 }
 
 const mysup_host host= {wait_begins, wait_ends,   is_killed, wants_to_know,
-                        waits_for,   log_message, die};
+                        waits_for,   log_message, die,
+                        binlog::log_grew};
 
 /* -- altering a table without a copy ------------------------------------------ */
 
@@ -2096,6 +2085,7 @@ int show_stats(THD *, struct st_mysql_show_var *var, void *,
    as #sql-backup. */
 int ddl_recovery_done(handlerton *)
 {
+  binlog::recovered();
   std::vector<std::string> lost;
   mysup_tables(store, [](void *to, const char *name, size_t length) {
     static_cast<std::vector<std::string> *>(to)->emplace_back(name, length);
@@ -2126,6 +2116,7 @@ int stop(handlerton *, enum ha_panic_function what)
   mysup_store *last= store;
   store= nullptr;
   mysql_mutex_unlock(&stat_lock);
+  binlog::end();
   if (mysup_stop(last) == MYSUP_OK)
     return 0;
   char why[512];
@@ -2232,6 +2223,7 @@ int mysup_init(void *p)
   hton->signal_ddl_recovery_done= ddl_recovery_done;
   hton->panic= stop;
   hton->update_optimizer_costs= costs;
+  binlog::begin(hton, store);
   return 0;
 }
 

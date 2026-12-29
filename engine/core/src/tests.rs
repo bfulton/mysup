@@ -32,6 +32,7 @@ extern "C" fn die(message: *const c_char, length: usize) {
     std::process::abort();
 }
 
+extern "C" fn log_grew() {}
 extern "C" fn wants_to_know(_: *mut c_void) -> c_int {
     1
 }
@@ -40,7 +41,7 @@ extern "C" fn waits_for(session: *mut c_void, other: *mut c_void) {
 }
 
 const HOST: HostCalls =
-    HostCalls { wait_begins, wait_ends, killed, wants_to_know, waits_for, log, die };
+    HostCalls { wait_begins, wait_ends, killed, wants_to_know, waits_for, log, die, log_grew };
 const REPEATABLE: c_int = 1;
 const NO_WAIT: u64 = 0;
 const PLAIN: WantOf = WantOf { lock: 0, skip: 0, wait_ms: NO_WAIT };

@@ -22,7 +22,7 @@ set(CMAKE_CXX_STANDARD 17)
 
 # The libraries after the core are what Rust's standard library asks of
 # the platform (`cargo rustc -- --print native-static-libs`).
-MARIADB_ADD_PLUGIN(mysup ha_mysup.cc
+MARIADB_ADD_PLUGIN(mysup ha_mysup.cc binlog.cc
   STORAGE_ENGINE MODULE_ONLY
   VERSION 0.1
   AUTHOR "The MySup authors"

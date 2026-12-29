@@ -427,7 +427,7 @@ fn readers_are_lent_beside_a_reopening() {
                 let read = |handle: &Handle| {
                     let look = home.store.handle(handle).unwrap();
                     let mut last = 0;
-                    look.read_all(dict::LAST, |v| last = dict::last(v).unwrap().0).unwrap();
+                    look.read_all(dict::LAST, |v| last = Last::decode(v).unwrap().number).unwrap();
                     last
                 };
                 let ask = |handle: &Handle| {

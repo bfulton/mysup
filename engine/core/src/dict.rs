@@ -4,7 +4,8 @@
 //! ```text
 //! 00 v          the format
 //! 00 n          the next index number
-//! 00 l          the last commit's number, and the last group's
+//! 00 l          the last commit's number, and the last group's; and where the
+//!               binary log goes on, if there is one
 //! 00 p <slot>   a prepared transaction, in parts (prepared.rs)
 //! 00 t <name>   a table's indexes, the primary key's first; how often it was
 //!               altered; and its layout
@@ -12,6 +13,7 @@
 //! 00 c <id>     what is known of an index for the optimizer (`stats`)
 //! 00 d <id>     a dropped index whose keys are still to be deleted, or one that
 //!               is being made
+//! 00 b, 00 m, 00 o, 00 x, 00 g   what goes with the binary log (store/log.rs)
 //! ```
 //!
 //! What is under `l` is written with every commit, and what is under `r` with
@@ -25,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use crate::key::push_index;
 use crate::layout::Layout;
 use crate::stats::Stats;
+use crate::store::log::Tail;
 
 pub const FORMAT: u32 = 1;
 
@@ -36,6 +39,11 @@ pub const TALLY: &[u8] = b"\0r";
 pub const COUNTS: &[u8] = b"\0c";
 pub const DROPPED: &[u8] = b"\0d";
 pub const PREPARED: &[u8] = b"\0p";
+pub const LOG_FILES: &[u8] = b"\0b";
+pub const LOG_MARKS: &[u8] = b"\0m";
+pub const LOG_GONE: &[u8] = b"\0g";
+pub const PIECED: &[u8] = b"\0o";
+pub const XIDS: &[u8] = b"\0x";
 
 pub fn table_key(name: &str) -> Vec<u8> {
     [TABLES, name.as_bytes()].concat()
@@ -77,21 +85,54 @@ pub fn prepared_of(key: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes(slot.try_into().ok()?), u32::from_be_bytes(part.try_into().ok()?)))
 }
 
-/// What lies under `LAST`: the number of the last commit that changed what
-/// others see, and that of the last group, which may have changed nothing of
-/// the kind.
-pub fn encode_last(number: u64, group: u64) -> [u8; 16] {
-    let mut value = [0; 16];
-    value[..8].copy_from_slice(&number.to_le_bytes());
-    value[8..].copy_from_slice(&group.to_le_bytes());
-    value
+pub fn log_file_key(file: u64) -> Vec<u8> {
+    [LOG_FILES, &file.to_be_bytes()].concat()
 }
 
-pub fn last(value: &[u8]) -> Option<(u64, u64)> {
-    let (number, group) = value.split_at_checked(8)?;
-    // Before there were prepared transactions a group was a commit.
-    let group = if group.is_empty() { 0 } else { long(group)? };
-    Some((long(number)?, group))
+pub fn log_mark_key(number: u64) -> Vec<u8> {
+    [LOG_MARKS, &number.to_be_bytes()].concat()
+}
+
+pub fn log_mark_of(key: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(key.get(2..)?.try_into().ok()?))
+}
+
+pub fn xid_key(xid: &[u8]) -> Vec<u8> {
+    [XIDS, xid].concat()
+}
+
+/// What lies under `LAST`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Last {
+    /// Of the last commit that changed what others see.
+    pub number: u64,
+    /// Of the last group, which may have changed nothing of the kind.
+    pub group: u64,
+    pub log: Option<Tail>,
+}
+
+impl Last {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut value = Vec::with_capacity(40);
+        value.extend_from_slice(&self.number.to_le_bytes());
+        value.extend_from_slice(&self.group.to_le_bytes());
+        if let Some(log) = &self.log {
+            value.extend_from_slice(&log.encode());
+        }
+        value
+    }
+
+    pub fn decode(value: &[u8]) -> Option<Last> {
+        let (number, rest) = value.split_at_checked(8)?;
+        let number = long(number)?;
+        if rest.is_empty() {
+            // Before there were prepared transactions a group was a commit.
+            return Some(Last { number, ..Last::default() });
+        }
+        let (group, rest) = rest.split_at_checked(8)?;
+        let log = if rest.is_empty() { None } else { Some(Tail::decode(rest)?) };
+        Some(Last { number, group: long(group)?, log })
+    }
 }
 
 pub fn word(value: &[u8]) -> Option<u32> {

@@ -50,6 +50,7 @@ use cursor::{Cursor, Shape};
 use dict::Table;
 use layout::{Bit, Move, Recast};
 use locks::{Client, For, Mode, Owner, Refused};
+use store::log::{Group, Running, Tailing};
 use store::{text, Alter, Host, Level, Part, Refusal, Res, Source, Store};
 use trans::{Isolation, Stop, Trans, Want};
 
@@ -68,7 +69,7 @@ const NEW_TABLE: c_int = -7;
 const FULL: c_int = -8;
 const DAMAGED: c_int = -9;
 
-const ABI_VERSION: u32 = 9;
+const ABI_VERSION: u32 = 10;
 /// Kept beside the dependency in Cargo.toml; a test holds the two together.
 const SUPDB_REV: &str = "7ef42ce221dc1df8f340df6118b7a27c1812db4c\0";
 
@@ -169,6 +170,7 @@ pub struct HostCalls {
     waits_for: extern "C" fn(*mut c_void, *mut c_void),
     log: extern "C" fn(c_int, *const c_char, usize),
     die: extern "C" fn(*const c_char, usize),
+    log_grew: extern "C" fn(),
 }
 
 impl Host for HostCalls {
@@ -178,6 +180,9 @@ impl Host for HostCalls {
     fn die(&self, message: &str) {
         (self.die)(message.as_ptr().cast(), message.len());
         std::process::abort();
+    }
+    fn log_grew(&self) {
+        (self.log_grew)();
     }
 }
 
@@ -770,6 +775,17 @@ pub unsafe extern "C" fn mysup_trx_commit_in_order(trx: *const Trx) {
 }
 
 /// # Safety
+/// As `mysup_trx_commit_in_order`, and `group` must be valid, with all it points to.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_commit_logged(trx: *const Trx, group: *const GroupOf) {
+    let trx = unsafe { &*trx };
+    trx.with_nothing(|trans| {
+        let entry = trx.store.log_entry(unsafe { (*group).read() });
+        trans.commit_logged(entry);
+    });
+}
+
+/// # Safety
 /// As `mysup_trx_begin`.
 #[no_mangle]
 pub unsafe extern "C" fn mysup_trx_commit(trx: *const Trx, sync: c_int) -> c_int {
@@ -788,6 +804,412 @@ pub unsafe extern "C" fn mysup_trx_rollback(trx: *const Trx) {
 #[no_mangle]
 pub unsafe extern "C" fn mysup_trx_is_prepared(trx: *const Trx) -> c_int {
     c_int::from(unsafe { (*(*trx).trans.get()).is_prepared() })
+}
+
+/// # Safety
+/// As `mysup_trx_commit_in_order`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_trx_in_line(trx: *const Trx) -> c_int {
+    let mut queued = false;
+    unsafe { &*trx }.with_nothing(|trans| queued = trans.is_queued());
+    c_int::from(queued)
+}
+
+// -- the server's binary log --
+
+/// `mysup_log_at` of the header.
+#[repr(C)]
+pub struct AtOf {
+    file: u64,
+    offset: u64,
+    state: c_int,
+}
+
+/// `mysup_log_group` of the header.
+#[repr(C)]
+pub struct GroupOf {
+    first: *const u8,
+    first_len: usize,
+    rest: *const u8,
+    rest_len: usize,
+    pieces: [*mut Running; 2],
+    state: *const u8,
+    state_len: usize,
+    xid: *const u8,
+    xid_len: usize,
+}
+
+impl GroupOf {
+    /// # Safety
+    /// The pointers must be valid for their lengths, and what is in `pieces` nobody
+    /// else's, or null.
+    unsafe fn read<'a>(&self) -> Group<'a> {
+        unsafe {
+            let running = self.pieces.iter().filter(|p| !p.is_null());
+            Group {
+                first: bytes(self.first, self.first_len),
+                rest: bytes(self.rest, self.rest_len),
+                pieces: running.filter_map(|p| (**p).take()).collect(),
+                state: bytes(self.state, self.state_len),
+                xid: (!self.xid.is_null()).then(|| bytes(self.xid, self.xid_len)),
+            }
+        }
+    }
+}
+
+type Each = extern "C" fn(*mut c_void, *const u8, usize) -> c_int;
+
+fn done(result: Res<()>) -> c_int {
+    result.map_or_else(fail, |()| OK)
+}
+
+/// # Safety
+/// `opened` must be open: so for every call below. `out` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_next(opened: *const Opened, out: *mut AtOf) {
+    let at = unsafe { &(*opened).store }.log_at();
+    let at = AtOf { file: at.file, offset: at.offset, state: c_int::from(at.state) };
+    unsafe { *out = at };
+}
+
+/// # Safety
+/// As `mysup_log_next`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_most(opened: *const Opened, bytes: u64) {
+    unsafe { &(*opened).store }.log_most(bytes);
+}
+
+/// # Safety
+/// As `mysup_log_next`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_begun(opened: *const Opened) -> c_int {
+    c_int::from(unsafe { &(*opened).store }.log_begun())
+}
+
+/// # Safety
+/// `state` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_flush(
+    opened: *const Opened,
+    state: *const u8,
+    len: usize,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || done(store.log_flush(unsafe { bytes(state, len) })))
+}
+
+/// # Safety
+/// `state` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_reset(
+    opened: *const Opened,
+    state: *const u8,
+    len: usize,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || done(store.log_reset(unsafe { bytes(state, len) })))
+}
+
+/// # Safety
+/// As `mysup_log_next`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_purge(opened: *const Opened, first: u64) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || done(store.log_purge(first)))
+}
+
+/// `mysup_log_file` of the header.
+#[repr(C)]
+pub struct FileOf {
+    number: u64,
+    size: u64,
+    made: u64,
+}
+
+/// # Safety
+/// `each` is handed `to` and a file that is valid while it runs.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_files(
+    opened: *const Opened,
+    each: extern "C" fn(*mut c_void, *const FileOf),
+    to: *mut c_void,
+) {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        for file in store.log_files() {
+            each(to, &FileOf { number: file.number, size: file.size, made: file.made });
+        }
+        OK
+    });
+}
+
+/// # Safety
+/// `each` is handed `to` and bytes that are valid while it runs.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_first_state(
+    opened: *const Opened,
+    each: Each,
+    to: *mut c_void,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || match store.log_first_state() {
+        Ok(state) => each(to, state.as_ptr(), state.len()),
+        Err(why) => fail(why),
+    })
+}
+
+// What is written while a transaction runs, and a group that is written by itself.
+
+/// # Safety
+/// As `mysup_log_next`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_running_new(opened: *const Opened) -> *mut Running {
+    Box::into_raw(Box::new(Running::new(unsafe { (*opened).store.clone() })))
+}
+
+/// # Safety
+/// `running` must be from `mysup_running_new` or null, and freed once.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_running_free(running: *mut Running) {
+    if !running.is_null() {
+        guard(|| {
+            drop(unsafe { Box::from_raw(running) });
+            OK
+        });
+    }
+}
+
+/// # Safety
+/// `running` must be from `mysup_running_new` and nobody else's now: so for every
+/// call with one. `data` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_running_write(
+    running: *mut Running,
+    data: *const u8,
+    len: usize,
+) -> c_int {
+    let running = unsafe { &mut *running };
+    guard(|| done(running.write(unsafe { bytes(data, len) })))
+}
+
+/// # Safety
+/// As `mysup_running_write`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_running_savepoint(running: *const Running) -> usize {
+    unsafe { &*running }.savepoint()
+}
+
+/// # Safety
+/// As `mysup_running_write`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_running_back_to(running: *mut Running, savepoint: usize) {
+    unsafe { &mut *running }.back_to(savepoint);
+}
+
+/// # Safety
+/// As `mysup_running_write`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_running_reset(running: *mut Running) {
+    let running = unsafe { &mut *running };
+    guard(|| {
+        running.reset();
+        OK
+    });
+}
+
+/// # Safety
+/// `group` must be valid, with all it points to; `running` may be in it.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_write(
+    opened: *const Opened,
+    running: *mut Running,
+    group: *const GroupOf,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let entry = store.log_entry(unsafe { (*group).read() });
+        store.log_write(unsafe { &(*running).place }, entry);
+        OK
+    })
+}
+
+/// # Safety
+/// As `mysup_log_write`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_written(opened: *const Opened, running: *mut Running) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || done(store.log_written(unsafe { &(*running).place })))
+}
+
+// Transactions the log has by name.
+
+/// # Safety
+/// `xid` must be valid for `len` bytes, and `running` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_prepare(
+    opened: *const Opened,
+    xid: *const u8,
+    len: usize,
+    engines: u32,
+    running: *mut Running,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let pieces = unsafe { running.as_mut() }.and_then(Running::take);
+        done(store.log_prepare(unsafe { bytes(xid, len) }, engines, pieces))
+    })
+}
+
+/// # Safety
+/// `xid` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_roll_back(
+    opened: *const Opened,
+    xid: *const u8,
+    len: usize,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || done(store.log_roll_back(unsafe { bytes(xid, len) })))
+}
+
+/// # Safety
+/// `xid` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_over(opened: *const Opened, xid: *const u8, len: usize) -> u64 {
+    let store = unsafe { &(*opened).store };
+    let mut all = 0;
+    guard_store(store, || {
+        all = store.log_over(unsafe { bytes(xid, len) }).unwrap_or(0);
+        OK
+    });
+    all
+}
+
+/// # Safety
+/// `opened` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_forget(opened: *const Opened, all: u64) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || done(store.log_forget(if all == 0 { store.log_all_over() } else { all })))
+}
+
+/// # Safety
+/// `each` is handed `to`, bytes that are valid while it runs, what the log says and
+/// how many engines there are.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_xids(
+    opened: *const Opened,
+    each: extern "C" fn(*mut c_void, *const u8, usize, c_int, u32),
+    to: *mut c_void,
+) {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        for (name, xid) in store.log_xids() {
+            each(to, name.as_ptr(), name.len(), xid.said as c_int, xid.engines);
+        }
+        OK
+    });
+}
+
+// Reading it.
+
+/// A reader for the caller, or what became of it.
+fn hand_over(reader: Res<Option<Tailing>>, out: *mut *mut Tailing) -> c_int {
+    match reader {
+        Ok(Some(reader)) => {
+            // SAFETY: the callers say that it is valid.
+            unsafe { *out = Box::into_raw(Box::new(reader)) };
+            FOUND
+        }
+        Ok(None) => ABSENT,
+        Err(why) => fail(why),
+    }
+}
+
+/// # Safety
+/// `test` is handed `to` and bytes that are valid while it runs, and `out` must be
+/// valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_find(
+    opened: *const Opened,
+    test: Each,
+    to: *mut c_void,
+    out: *mut *mut Tailing,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || {
+        let test = |state: &[u8]| match test(to, state.as_ptr(), state.len()) {
+            OK => Ok(false),
+            FOUND => Ok(true),
+            _ => Err("a GTID state cannot be read".to_string()),
+        };
+        hand_over(store.log_find(test), out)
+    })
+}
+
+/// # Safety
+/// `out` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_seek(
+    opened: *const Opened,
+    first: c_int,
+    file: u64,
+    offset: u64,
+    out: *mut *mut Tailing,
+) -> c_int {
+    let store = unsafe { &(*opened).store };
+    guard_store(store, || hand_over(store.log_seek((first == 0).then_some(file), offset), out))
+}
+
+/// # Safety
+/// `reader` must be from one of the two above or null, and closed once.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_close(reader: *mut Tailing) {
+    if !reader.is_null() {
+        drop(unsafe { Box::from_raw(reader) });
+    }
+}
+
+/// # Safety
+/// `reader` must be open and nobody else's: so for every call with one. `buf` must
+/// be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_read(reader: *mut Tailing, buf: *mut u8, len: usize) -> i64 {
+    let (reader, mut got) = (unsafe { &mut *reader }, 0);
+    let answer = guard(|| match reader.read(unsafe { room(buf, len) }.unwrap_or_default()) {
+        Ok(n) => {
+            got = n as i64;
+            OK
+        }
+        Err(why) => fail(why),
+    });
+    if answer == OK {
+        got
+    } else {
+        -1
+    }
+}
+
+/// # Safety
+/// As `mysup_log_read`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_available(reader: *const Tailing) -> c_int {
+    c_int::from(unsafe { &*reader }.available())
+}
+
+/// # Safety
+/// `out` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_where(reader: *const Tailing, out: *mut AtOf) {
+    let reader = unsafe { &*reader };
+    unsafe { *out = AtOf { file: reader.file, offset: reader.offset, state: 0 } };
+}
+
+/// # Safety
+/// As `mysup_log_read`.
+#[no_mangle]
+pub unsafe extern "C" fn mysup_log_only_this_file(reader: *mut Tailing) {
+    unsafe { &mut *reader }.only_this_file();
 }
 
 // -- what is prepared and has no session --

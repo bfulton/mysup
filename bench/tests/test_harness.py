@@ -357,7 +357,8 @@ class OneTableManySettings(unittest.TestCase):
         from mysupbench.run import Run
         for arm, owner in (("innodb-binlog", "innodb"),
                            ("innodb-binlog-inside", "innodb"),
-                           ("mysup-binlog", "mysup")):
+                           ("mysup-binlog", "mysup"),
+                           ("mysup-binlog-inside", "mysup")):
             for limit in (None, 2**30):
                 self.assertEqual(Run._table_arm(self.Stub(limit), arm), owner)
             # Its settings are the other's, and the log's.
@@ -369,6 +370,8 @@ class OneTableManySettings(unittest.TestCase):
     def test_what_has_a_log_is_held_against_what_has_one(self):
         self.assertEqual(plan.rival_of("mysup-binlog"), "innodb-binlog")
         self.assertEqual(plan.rival_of("innodb-binlog-inside"), "innodb-binlog")
+        self.assertEqual(plan.rival_of("mysup-binlog-inside"),
+                         "innodb-binlog-inside")
         for arm in ("mysup", "mysup-m3", "innodb-binlog"):
             self.assertEqual(plan.rival_of(arm), "innodb")
 

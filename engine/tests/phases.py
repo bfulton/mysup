@@ -4,19 +4,26 @@ in a client's own hands.
 
     python3 engine/tests/phases.py SERVER PLUGIN crash DEBUG_SERVER DEBUG_PLUGIN
     python3 engine/tests/phases.py SERVER PLUGIN xa
-    python3 engine/tests/phases.py SERVER PLUGIN replica [SECONDS] [SEED] [ENGINE]
+    python3 engine/tests/phases.py SERVER PLUGIN count [ROUNDS]
+    python3 engine/tests/phases.py SERVER PLUGIN replica [SECONDS] [SEED] [ENGINE] [LOG]
 
 SERVER  a MariaDB server's packages unpacked, as for engine/test.py
 PLUGIN  where ha_mysup.so is
 
 crash   The debug server is crashed at each point of a commit it has a name for,
-        with its log in files, with its log inside InnoDB, and with none but two
-        engines. Then the log, MySup and InnoDB must all have the
+        with its log in files, inside InnoDB and inside MySup, and with none but
+        two engines. Then the log, MySup and InnoDB must all have the
         transaction, or none of them.
 xa      What sessions say of XA transactions, over disconnects and kills, held
         against what they say of InnoDB's.
-replica A primary under load and a replica that applies in parallel. Both are
-        killed again and again, and in the end hold the same.
+count   Sessions commit in InnoDB, and in both engines at once, as fast as they can,
+        until the server is killed. What its log has is then in the tables, and
+        nothing else is. With the log in each place, one after the other. Best with
+        a server's debug build, whose InnoDB takes longer over its own log.
+replica A primary under load, with its log where LOG says (files, innodb or
+        mysup), and replicas that apply in parallel, with their logs in each of
+        the three places. All are killed again and again, and in the end hold the
+        same.
 """
 
 import glob
@@ -40,7 +47,9 @@ WORK = "/var/tmp/mysup-bench/engine-phases"
 IN_FILES = [("log-bin", "log"), ("sync_binlog", "1")]
 IN_INNODB = [("log-bin", None), ("binlog_storage_engine", "innodb"),
              ("max_binlog_size", "16M")]
-LOGS = {"files": IN_FILES, "innodb": IN_INNODB, "none": []}
+IN_MYSUP = [("log-bin", None), ("binlog_storage_engine", "mysup"),
+            ("max_binlog_size", "1M")]
+LOGS = {"files": IN_FILES, "innodb": IN_INNODB, "mysup": IN_MYSUP, "none": []}
 
 
 def instance(server, plugin, name, settings):
@@ -51,6 +60,7 @@ def instance(server, plugin, name, settings):
                     ("plugin-load-add", "ha_mysup.so"),
                     ("server_id", "1"), ("binlog_format", "ROW"),
                     ("innodb_buffer_pool_size", "64M"), *settings])
+    inst.log_in = dict(settings).get("binlog_storage_engine")
     return inst
 
 
@@ -88,6 +98,17 @@ def at_once(work):
 
 def in_log(inst, text):
     """Whether the server's log has a whole transaction with this in it."""
+    if inst.log_in == "mysup":
+        s = Session(inst.sock)
+        for name, *_ in reversed(s.sql("SHOW BINARY LOGS")):
+            events = [(e[2], e[5]) for e in
+                      s.sql(f"SHOW BINLOG EVENTS IN '{name}'")]
+            for i, (_, info) in enumerate(events):
+                if text in info:
+                    ends = [what for what, _ in events[i:]
+                            if what in ("Xid", "Gtid")]
+                    return ends[:1] == ["Xid"]
+        return False
     fl = inst.flavor
     files = sorted(glob.glob(f"{inst.datadir}/log.*[0-9]")
                    + glob.glob(f"{inst.datadir}/binlog-*.ibb"))
@@ -117,6 +138,7 @@ POINTS = {
 }
 # Those that are not on the way, with each log.
 NOT_IN = {"files": (), "innodb": ("crash_before_writing_xid",),
+          "mysup": ("crash_before_writing_xid",),
           "none": ("crash_before_writing_xid", "crash_before_engine_commit")}
 
 
@@ -214,6 +236,78 @@ def crash(server, plugin):
             print("   WRONG", w)
         bad = bad or wrong
     print(f"{time.monotonic() - began:.0f} s")
+    return bad
+
+
+# -- count --------------------------------------------------------------------
+
+class Inserter(threading.Thread):
+    """One row in InnoDB, or a row in each engine, a transaction."""
+
+    def __init__(self, sock, both):
+        super().__init__(daemon=True)
+        self.sock, self.both = sock, both
+
+    def run(self):
+        try:
+            s = Session(self.sock, "d")
+            while True:
+                if self.both:
+                    s.sql("BEGIN")
+                    s.sql("SET @id = UUID_SHORT()")
+                    s.sql("INSERT INTO m VALUES (@id, 1)")
+                    s.sql("INSERT INTO b VALUES (@id, 1)")
+                    s.sql("COMMIT")
+                else:
+                    s.sql("INSERT INTO i (k) VALUES (1)")
+        except (Gone, OSError):
+            pass
+
+
+def count(server, plugin, rounds=20):
+    bad = []
+    for name in ("files", "innodb", "mysup"):
+        inst = make(server, plugin, {name: LOGS[name]})[name]
+        began, wrong = time.monotonic(), 0
+        try:
+            inst.start()
+            s = Session(inst.sock)
+            s.sql("CREATE DATABASE d")
+            s.sql("CREATE TABLE d.i (id BIGINT AUTO_INCREMENT PRIMARY KEY, k INT) "
+                  "ENGINE=InnoDB")
+            for t, engine in (("m", "MYSUP"), ("b", "InnoDB")):
+                s.sql(f"CREATE TABLE d.{t} (id BIGINT PRIMARY KEY, k INT) "
+                      f"ENGINE={engine}")
+
+            def logged():
+                at = s.sql("SELECT @@gtid_binlog_pos")[0][0]
+                return int(at.rsplit("-", 1)[1])
+            before, rows, off = logged(), 0, 0
+            for _ in range(rounds):
+                load = [Inserter(inst.sock, i % 2) for i in range(12)]
+                for c in load:
+                    c.start()
+                time.sleep(random.uniform(0.3, 1))
+                inst.kill()
+                for c in load:
+                    c.join(30)
+                inst.start()
+                s = Session(inst.sock)
+                i, m, b = (int(s.sql(f"SELECT COUNT(*) FROM d.{t}")[0][0])
+                           for t in "imb")
+                rows = i + m
+                # What one kill lost is still away after the next.
+                if (rows - (logged() - before), b - m) != (off, 0):
+                    off = rows - (logged() - before)
+                    wrong += 1
+                    bad.append(f"log {name}: {logged() - before} transactions, "
+                               f"{i} rows in InnoDB, {m} and {b} in both")
+            inst.stop()
+        finally:
+            inst.kill()
+            inst.cgroup.destroy()
+        print(f"log {name}: killed {rounds} times, {wrong} wrong, {rows} "
+              f"transactions, {time.monotonic() - began:.0f} s", flush=True)
     return bad
 
 
@@ -475,25 +569,30 @@ def xa(server, plugin):
 
 # -- replica ------------------------------------------------------------------
 
-def replica(server, plugin, seconds=40, seed=None, engine="MYSUP"):
+def replica(server, plugin, seconds=40, seed=None, engine="MYSUP", log="files"):
     seed = random.randrange(10**6) if seed is None else seed
     dice = random.Random(seed)
-    print(f"seed {seed}, {engine}")
+    print(f"seed {seed}, {engine}, the primary's log: {log}")
     fast = [("log_slave_updates", "1"), ("gtid_strict_mode", "1"),
             ("innodb_flush_log_at_trx_commit", "2"),
             # A replica with its log inside InnoDB cannot read what it was sent
             # with checksums once it was killed, whatever the tables (12.3.4).
             ("skip-slave-start", None), ("binlog_checksum", "NONE")]
-    names = {"primary": IN_FILES + fast,
+    names = {"primary": LOGS[log] + fast,
              "files": IN_FILES + fast + [
                  ("server_id", "2"), ("slave_parallel_threads", "6"),
                  ("slave_parallel_mode", "optimistic"),
                  ("gtid_pos_auto_engines", engine)],
              "innodb": IN_INNODB + fast + [
                  ("server_id", "3"), ("slave_parallel_threads", "6"),
-                 ("slave_parallel_mode", "aggressive")]}
+                 ("slave_parallel_mode", "aggressive")],
+             "mysup": IN_MYSUP + fast + [
+                 ("server_id", "4"), ("slave_parallel_threads", "6"),
+                 ("slave_parallel_mode", "optimistic"),
+                 ("gtid_pos_auto_engines", engine)]}
     insts = make(server, plugin, names)
-    primary, others = insts["primary"], [insts["files"], insts["innodb"]]
+    replicas = [name for name in insts if name != "primary"]
+    primary, others = insts["primary"], [insts[name] for name in replicas]
     # The replicas reach the primary by a port of its own.
     port = 33300 + seed % 100
     with open(primary.cnf) as f:
@@ -545,7 +644,7 @@ def replica(server, plugin, seconds=40, seed=None, engine="MYSUP"):
             defining = end - time.monotonic() > seconds / 2
             name = "primary" if defining or dice.random() < 0.2 or \
                 len(clients) > killed.MOVERS + 1 else \
-                dice.choice(("files", "innodb"))
+                dice.choice(replicas)
             insts[name].kill()
             kills[name] += 1
             if name == "primary":
@@ -588,7 +687,7 @@ def replica(server, plugin, seconds=40, seed=None, engine="MYSUP"):
         wrong = []
         tables = [r[0] for r in s.sql("SHOW TABLES")]
         want = state(s, tables)
-        for name in ("files", "innodb"):
+        for name in replicas:
             r = s_of(insts[name])
             r.sql("USE d")
             came = r.sql(f"SELECT MASTER_GTID_WAIT('{at}', 60)")
@@ -641,6 +740,10 @@ def main():
         bad = crash(more[0], os.path.abspath(more[1]))
     elif what == "xa":
         bad = xa(server, plugin)
+    elif what == "count":
+        bad = count(server, plugin, *map(int, more[:1]))
+        for w in bad:
+            print("WRONG", w)
     else:
         bad = replica(server, plugin, *map(int, more[:2]), *more[2:])
         for w in bad:

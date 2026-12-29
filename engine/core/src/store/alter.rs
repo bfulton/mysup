@@ -376,7 +376,7 @@ impl Store {
     ) -> Res<Arc<Build>> {
         let _defining = self.defining.lock().unwrap();
         let first = self.names().next_id;
-        let next = first + fresh.len() as u32;
+        let next = number_indexes(first, fresh.len())?;
         let fresh: Vec<Fresh> = (first..next)
             .zip(fresh)
             .map(|(id, parts)| {

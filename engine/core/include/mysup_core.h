@@ -48,7 +48,7 @@ extern "C" {
 
 /* Changes whenever anything below changes its meaning. The plugin refuses
    to start against a core of another version. */
-#define MYSUP_ABI_VERSION 9u
+#define MYSUP_ABI_VERSION 10u
 uint32_t mysup_abi_version(void);
 
 /* The commit of supdb the core was built on: static, NUL-terminated. */
@@ -84,6 +84,8 @@ typedef struct mysup_host
   void (*waits_for)(void *session, void *other);
   void (*log)(int level, const char *message, size_t length);
   void (*die)(const char *message, size_t length); /* does not return */
+  /* There is more of the binary log to be read, if somebody waits for that. */
+  void (*log_grew)(void);
 } mysup_host;
 
 /* An option of supdb's, for a store opened from now on: an error for a name
@@ -229,8 +231,8 @@ int mysup_table_is(const mysup_store *store, const char *name, size_t name_len,
 /* -- transactions ------------------------------------------------------
 
    A mysup_trx is a session's, for one transaction after another. All calls
-   with it but mysup_trx_kill and mysup_trx_commit_in_order come from whichever
-   thread has the session. */
+   with it but mysup_trx_kill, mysup_trx_commit_in_order and
+   mysup_trx_commit_logged come from whichever thread has the session. */
 typedef struct mysup_trx mysup_trx;
 
 enum { MYSUP_READ_COMMITTED= 0, MYSUP_REPEATABLE_READ= 1 };
@@ -275,6 +277,14 @@ int mysup_trx_prepare(const mysup_trx *trx, const uint8_t *name,
    session waits for it. After this mysup_trx_rollback commits too. Nothing,
    for a transaction that is not prepared. */
 void mysup_trx_commit_in_order(const mysup_trx *trx);
+/* The same where the server's log is in the store (see there), for a transaction
+   that is not prepared: `group` is what the log has of it, and that and its
+   changes are one commit. */
+struct mysup_log_group;
+void mysup_trx_commit_logged(const mysup_trx *trx,
+                             const struct mysup_log_group *group);
+/* Whether it was called, and mysup_trx_commit has not followed yet. */
+int mysup_trx_in_line(const mysup_trx *trx);
 /* Take the view now, and not at the first plain read. */
 int mysup_trx_view(const mysup_trx *trx);
 /* Locks held. */
@@ -450,6 +460,138 @@ int mysup_check(mysup_cursor *cursor, const mysup_trx *trx, size_t row_len,
                 void (*keys_of)(void *arg, const uint8_t *row, uint8_t *key,
                                 uint8_t *runs),
                 void *arg, char *why, size_t cap);
+
+/* -- the server's binary log --------------------------------------------
+
+   For a server whose log the store keeps. It is made of event groups, each with
+   a place: a file and an offset in it, as the server names them, though there are
+   no files. A place is counted in the bytes that a reader gets.
+
+   A group gets its place when it is handed over, by mysup_trx_commit_logged or
+   mysup_log_write. Those two, mysup_log_next, mysup_log_flush and mysup_log_reset
+   are for one thread at a time, and the caller sees to that.
+
+   A GTID state is the caller's own bytes. The store writes one down where a file
+   begins, and every so often between. */
+
+/* Pieces of a group that is too long to be kept until it commits, and what a
+   group that is written by itself waits by. */
+typedef struct mysup_running mysup_running;
+
+typedef struct mysup_log_at
+{
+  uint64_t file;
+  uint64_t offset;
+  /* Of mysup_log_next: the state is to be handed over with the group. */
+  int state;
+} mysup_log_at;
+
+/* A reader gets `first`, `rest`, the pieces of the one and those of the other. */
+typedef struct mysup_log_group
+{
+  const uint8_t *first;
+  size_t first_len;
+  const uint8_t *rest;
+  size_t rest_len;
+  mysup_running *pieces[2]; /* or null. They are begun anew */
+  const uint8_t *state;     /* the GTID state before the group */
+  size_t state_len;
+  /* Or null: the group commits a transaction of this name, which is to be known
+     until mysup_log_forget. Where mysup_log_prepare had pieces for it, they are the
+     group's. */
+  const uint8_t *xid;
+  size_t xid_len;
+} mysup_log_group;
+
+/* Where the next group goes. With `state`, that is a new file or it is time again. */
+void mysup_log_next(const mysup_store *store, mysup_log_at *out);
+/* How large a file becomes, about. */
+void mysup_log_most(const mysup_store *store, uint64_t bytes);
+/* Whether there is a log: mysup_log_flush makes one. */
+int mysup_log_begun(const mysup_store *store);
+/* Another file begins here. */
+int mysup_log_flush(const mysup_store *store, const uint8_t *state, size_t len);
+/* The log is forgotten, and begins anew with file 0. */
+int mysup_log_reset(const mysup_store *store, const uint8_t *state, size_t len);
+/* The files before `first` are forgotten, but never the last. Their space comes back
+   later. */
+int mysup_log_purge(const mysup_store *store, uint64_t first);
+
+typedef struct mysup_log_file
+{
+  uint64_t number;
+  uint64_t size;
+  uint64_t made; /* seconds since 1970 */
+} mysup_log_file;
+/* Oldest first. */
+void mysup_log_files(const mysup_store *store,
+                     void (*each)(void *arg, const mysup_log_file *file),
+                     void *arg);
+/* The state where the first file begins, handed to `each`, whose answer this gives
+   back. */
+int mysup_log_first_state(const mysup_store *store,
+                          int (*each)(void *arg, const uint8_t *state,
+                                      size_t len),
+                          void *arg);
+
+mysup_running *mysup_running_new(const mysup_store *store);
+void mysup_running_free(mysup_running *running);
+/* Not on the device when it answers, but before a group that has it is. */
+int mysup_running_write(mysup_running *running, const uint8_t *data, size_t len);
+/* The pieces so far, and back to that. */
+size_t mysup_running_savepoint(const mysup_running *running);
+void mysup_running_back_to(mysup_running *running, size_t savepoint);
+/* They are nobody's. */
+void mysup_running_reset(mysup_running *running);
+
+/* A group by itself. mysup_log_written has to follow, and answers when it is on the
+   device. `running` may be among the group's pieces, and has no other group under
+   way. */
+int mysup_log_write(const mysup_store *store, mysup_running *running,
+                    const mysup_log_group *group);
+int mysup_log_written(const mysup_store *store, mysup_running *running);
+
+/* What the log says of a transaction with a name: all of its events are there
+   and `engines` engines are to prepare it, or it is rolled back. On the device when
+   these answer. */
+enum { MYSUP_LOG_PREPARED= 0, MYSUP_LOG_COMMITTED= 1, MYSUP_LOG_ROLLED_BACK= 2 };
+int mysup_log_prepare(const mysup_store *store, const uint8_t *xid, size_t len,
+                      uint32_t engines, mysup_running *running);
+int mysup_log_roll_back(const mysup_store *store, const uint8_t *xid, size_t len);
+/* Every engine has done as the log says, though it need not be on the device there.
+   Whoever gets another answer than 0 puts every engine's commits on the device and
+   then has the log forget all that was over by then: that many, or with 0 all. */
+uint64_t mysup_log_over(const mysup_store *store, const uint8_t *xid, size_t len);
+int mysup_log_forget(const mysup_store *store, uint64_t all);
+void mysup_log_xids(const mysup_store *store,
+                    void (*each)(void *arg, const uint8_t *xid, size_t len,
+                                 int said, uint32_t engines),
+                    void *arg);
+
+/* A reader reads on from its place through every file. It gets nothing that is not
+   on the device. */
+typedef struct mysup_log_reader mysup_log_reader;
+
+/* From the last place whose state passes `test` (MYSUP_FOUND, or MYSUP_OK for one that
+   does not). A state before one that passes has to pass too. The last call of
+   `test` is with the state there. MYSUP_ABSENT where not even the first passes. */
+int mysup_log_find(const mysup_store *store,
+                   int (*test)(void *arg, const uint8_t *state, size_t len),
+                   void *arg, mysup_log_reader **out);
+/* From the first group that begins at this offset or behind it, in the `first` file or
+   in this one. MYSUP_ABSENT where there is no such file. */
+int mysup_log_seek(const mysup_store *store, int first, uint64_t file,
+                   uint64_t offset, mysup_log_reader **out);
+void mysup_log_close(mysup_log_reader *reader);
+/* How many bytes: 0 where there is no more for now, less than that after an
+   error. */
+int64_t mysup_log_read(mysup_log_reader *reader, uint8_t *buf, size_t len);
+/* Whether there may be something to read. */
+int mysup_log_available(const mysup_log_reader *reader);
+/* The place of the next byte. */
+void mysup_log_where(const mysup_log_reader *reader, mysup_log_at *out);
+/* The reader ends with the file it is in. */
+void mysup_log_only_this_file(mysup_log_reader *reader);
 
 #ifdef __cplusplus
 }

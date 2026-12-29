@@ -13,6 +13,7 @@
 //! prepared.
 
 use super::alter::{Build, Fed, Records};
+use super::log::Writing;
 use super::*;
 
 pub(super) enum Write {
@@ -21,6 +22,15 @@ pub(super) enum Write {
     /// commit it is made in.
     PutNumbered(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
+}
+
+impl Write {
+    pub fn size(&self) -> usize {
+        match self {
+            Write::Put(_, value) | Write::PutNumbered(_, value) => value.len() + 64,
+            Write::Delete(_) => 64,
+        }
+    }
 }
 
 pub(super) enum Job {
@@ -42,6 +52,15 @@ pub(super) enum Job {
         work: Box<Work>,
         commit: bool,
         sync: bool,
+    },
+    /// An event group for the server's log, by itself, or a file of that begins.
+    Log(Box<Entry>),
+    /// What nobody sees but the store. On the device when it is answered if it is to
+    /// `sync`. `since` is of the pieces it names (`log::Loose`).
+    Aside {
+        writes: Vec<Write>,
+        sync: bool,
+        since: Option<u64>,
     },
     Write(Vec<Write>),
     /// The same of what must not fail for want of room. By itself, so that no
@@ -77,8 +96,10 @@ impl Job {
     pub fn size(&self) -> usize {
         match self {
             Job::Commit(work) | Job::Prepare { work, .. } | Job::Decide { work, .. } => {
-                work.buffer.size()
+                work.buffer.size() + work.log.as_ref().map_or(0, |entry| entry.size())
             }
+            Job::Log(entry) => entry.size(),
+            Job::Aside { writes, .. } => writes.iter().map(Write::size).sum(),
             Job::Write(writes) | Job::Build(_, Step::Begin(writes) | Step::Enter(writes)) => {
                 writes.len() * 64
             }
@@ -100,16 +121,42 @@ impl Job {
     }
 
     fn writes(&self) -> bool {
-        self.shows() || matches!(self, Job::Prepare { .. } | Job::Decide { .. } | Job::Build(..))
+        let unseen = matches!(
+            self,
+            Job::Prepare { .. }
+                | Job::Decide { .. }
+                | Job::Build(..)
+                | Job::Log(_)
+                | Job::Aside { .. }
+        );
+        self.shows() || unseen
+    }
+
+    /// What it writes to the server's log.
+    fn entry(&self) -> Option<&Entry> {
+        match self {
+            Job::Commit(work) | Job::Decide { work, commit: true, .. } => work.log.as_deref(),
+            Job::Log(entry) => Some(entry),
+            _ => None,
+        }
     }
 
     /// Whether its answer says that it is on the device.
     fn syncs(&self) -> bool {
         match self {
-            Job::Decide { sync, .. } | Job::Reach { sync } => *sync,
+            Job::Decide { sync, .. } | Job::Reach { sync } | Job::Aside { sync, .. } => *sync,
             // Lost, they are lost with the build.
             Job::Build(_, Step::Runs(_)) => false,
             _ => true,
+        }
+    }
+
+    /// How often the store had been opened again when what the job relies on was
+    /// written, which is not on the device yet.
+    fn relies(&self) -> Option<u64> {
+        match self {
+            Job::Aside { since, .. } => *since,
+            _ => self.entry().and_then(|entry| entry.since),
         }
     }
 
@@ -164,6 +211,7 @@ pub(super) struct Writer {
     pub db: Option<Db>,
     /// The number of the last group.
     pub group: u64,
+    log: Writing,
     owed: Vec<Owed>,
     /// Indexes that are being made.
     builds: Vec<Fed>,
@@ -175,10 +223,11 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub fn new(db: Db, group: u64, reserve: Reserve) -> Writer {
+    pub fn new(db: Db, last: &Last, reserve: Reserve) -> Writer {
         Writer {
             db: Some(db),
-            group,
+            group: last.group,
+            log: Writing::new(last.log),
             owed: Vec::new(),
             builds: Vec::new(),
             run: Run::default(),
@@ -269,7 +318,7 @@ fn tallies<'a>(jobs: impl Iterator<Item = &'a Job>) -> Vec<Tally> {
     moved(jobs).into_iter().filter_map(tally).collect()
 }
 
-fn stage(number: u64, db: &mut Db, writes: &[Write]) {
+pub(super) fn stage(number: u64, db: &mut Db, writes: &[Write]) {
     for write in writes {
         match write {
             Write::Put(key, value) => db.put(key, value),
@@ -402,7 +451,7 @@ impl Store {
     fn write_group(&self, writer: &mut Writer, mut group: Group) -> bool {
         let lost = self.lost.load(Ordering::Relaxed);
         let before = |job: &Job| job.began().is_some_and(|began| began != lost);
-        group.answer(&Err(LOST.to_string()), before, |_| {});
+        group.answer(&Err(LOST.to_string()), before, |job| self.unlogged(writer, job));
         group.answer_each(|job| match job {
             Job::Prepare { room, .. } if !writer.reserve.promise(*room) => Some(Err(ROOM.into())),
             _ => None,
@@ -423,11 +472,15 @@ impl Store {
         let mut until = None;
         loop {
             group.answer_each(|job| job.spoiled().map(Err));
+            // Each time, as the last try may have ended with that.
+            let now = self.reopened();
+            let gone = |job: &Job| job.relies().is_some_and(|since| since != now);
+            group.answer(&Err(LOST.to_string()), gone, |job| self.unlogged(writer, job));
             if group.left().next().is_none() {
                 break;
             }
             if writer.db.is_none() {
-                group.answer(&Err(CLOSED.to_string()), |_| true, |_| {});
+                group.answer(&Err(CLOSED.to_string()), |_| true, |job| self.unlogged(writer, job));
                 break;
             }
             let Err(e) = self.try_group(writer, &mut group) else {
@@ -455,7 +508,11 @@ impl Store {
                 self.lost.fetch_add(1, Ordering::Relaxed);
             }
             let failed = Err(format!("the commit failed: {e}"));
-            group.answer(&failed, |job| !job.decides(), |job| unpromised(writer, job));
+            let also = |job: &Job| {
+                unpromised(writer, job);
+                self.unlogged(writer, job);
+            };
+            group.answer(&failed, |job| !job.decides(), also);
             if !group.any(Job::decides) {
                 break;
             }
@@ -471,6 +528,13 @@ impl Store {
             std::thread::sleep(BREATH);
         }
         gave
+    }
+
+    /// What a job would have written to the log is not to be.
+    fn unlogged(&self, writer: &mut Writer, job: &Job) {
+        if let Some(entry) = job.entry() {
+            writer.log.failed(entry, &self.log);
+        }
     }
 
     /// One commit of supdb's for what is left of the group, and those answered
@@ -494,6 +558,7 @@ impl Store {
                 }
                 synced = true;
             }
+            writer.log.done(&self.log);
             race!();
             // Before anybody lets a lock go.
             self.committed.store(number, Ordering::Release);
@@ -505,6 +570,7 @@ impl Store {
                 tally.table.tallied(tally.by, tally.next);
             }
             if synced {
+                self.log_reached(writer);
                 self.answer_done(writer, group, number, |_| true);
                 return Ok(());
             }
@@ -534,8 +600,16 @@ impl Store {
         }
         self.syncs.fetch_add(1, Ordering::Relaxed);
         writer.paid();
+        self.log_reached(writer);
         self.answer_done(writer, group, number, |_| true);
         Ok(())
+    }
+
+    /// All that is written to the log is on the device.
+    fn log_reached(&self, writer: &Writer) {
+        if writer.log.tail.is_some_and(|tail| self.log.reached(tail.next)) {
+            self.host.log_grew();
+        }
     }
 
     /// Answer jobs that are done.
@@ -576,7 +650,8 @@ impl Store {
         for (run, record) in fed.iter() {
             db.append(run, record);
         }
-        db.put(dict::LAST, &dict::encode_last(number, writer.group));
+        let log = writer.log.stage(db, group.left().filter_map(Job::entry), &self.log);
+        db.put(dict::LAST, &Last { number, group: writer.group, log }.encode());
         for tally in tallies {
             db.put(&dict::tally_key(tally.table.primary().id), &tally.value);
         }
@@ -595,6 +670,7 @@ impl Store {
                 Some(
                     Job::Write(writes)
                     | Job::Must(writes)
+                    | Job::Aside { writes, .. }
                     | Job::Build(_, Step::Begin(writes) | Step::Enter(writes)),
                 ) => stage(number, db, writes),
                 Some(Job::Build(build, Step::Runs(runs))) => {
@@ -606,7 +682,8 @@ impl Store {
                     }
                 }
                 Some(Job::Build(_, Step::End)) => {}
-                Some(Job::Reach { .. } | Job::Flush | Job::Settle | Job::Close) | None => {}
+                Some(Job::Log(_) | Job::Reach { .. } | Job::Flush | Job::Settle | Job::Close)
+                | None => {}
             }
         }
         // After every change of the group: a fold is of the run as it is then.
@@ -677,7 +754,7 @@ impl Store {
     /// The store opened, every word that was answered in it, and all of that on
     /// the device.
     fn open_again(&self, writer: &mut Writer) -> Result<(u64, Reader, Db), Failed> {
-        let Writer { reserve, owed, .. } = writer;
+        let Writer { reserve, owed, log, .. } = writer;
         let needed = owed.iter().filter(|o| o.commit).map(|o| o.record.room).sum();
         let mut failed = |e: supdb::Error| {
             reserve.give(&e, needed);
@@ -685,7 +762,14 @@ impl Store {
             Failed { passes, why: text(e) }
         };
         let mut db = Db::open(&self.dir, self.options.clone()).map_err(&mut failed)?;
-        let (_, there) = last_of(&db)?.ok_or("no commit number".to_string())?;
+        let last = last_of(&db)?.ok_or("no commit number".to_string())?;
+        // Those that were staged with a group that is not there are not, either.
+        log.tail = last.log;
+        self.log
+            .read_again(&db, self.reopened())
+            .ok_or("the binary log's records are damaged".to_string())?;
+        self.purge.log();
+        let there = last.group;
         let number = self.committed.load(Ordering::Relaxed) + 1;
         let (mut again, mut shows, mut tables) = (false, false, Vec::new());
         for Owed { record, commit } in owed.iter() {
@@ -713,7 +797,7 @@ impl Store {
                 }
             }
             // The group's number stays, for whoever asks what is there.
-            db.put(dict::LAST, &dict::encode_last(number, there));
+            db.put(dict::LAST, &Last { number, ..last }.encode());
             db.commit().map_err(&mut failed)?;
         }
         // What was read came from the kernel's memory perhaps, and not from the

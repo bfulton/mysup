@@ -99,7 +99,7 @@ fn keys_belong(
     what: &str,
 ) -> u64 {
     let one = |key: &[u8]| all.iter().find(|(k, _)| k == key).map(|(_, values)| &values[0][..]);
-    let last = one(dict::LAST).and_then(dict::last).expect("the last commit's number").0;
+    let last = one(dict::LAST).and_then(dict::Last::decode).expect("the last commit's number").number;
     let next = one(dict::NEXT_ID).and_then(dict::word).expect("the next index's number");
     let used: BTreeSet<u32> =
         tables.values().flat_map(|t| t.indexes.iter().map(|i| i.id)).collect();

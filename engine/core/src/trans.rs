@@ -20,6 +20,7 @@ use crate::layout::{Layout, OWN};
 use crate::locks::{Client, For, Mode, Owner, Patience, Refused, Taken};
 use crate::prepared::{Alone, Record};
 use crate::run::{says, weigh, Grown};
+use crate::store::log::Entry;
 use crate::store::{estimate, own, text, Handle, Look, Place, Store, Work};
 
 /// How long a view is held, once a plain read has taken one. While it is held,
@@ -134,6 +135,8 @@ pub struct Trans {
     loose: Vec<(u64, usize)>,
     copying: Option<Copying>,
     promise: Option<Promise>,
+    /// It is not prepared, and its commit is in the line already.
+    queued: bool,
     /// Runs that grew, to be looked at before the commit.
     grown: Vec<(Key, usize)>,
     /// How many runs were read whole to see whether they want a fold.
@@ -260,6 +263,7 @@ impl Trans {
             loose: Vec::new(),
             copying: None,
             promise: None,
+            queued: false,
             grown: Vec::new(),
             #[cfg(test)]
             read_whole: 0,
@@ -277,10 +281,12 @@ impl Trans {
     /// A statement begins, and with it a transaction if none is open. `alone`
     /// says that the statement is all of it.
     pub fn begin(&mut self, isolation: Isolation, alone: bool, most: usize) {
+        // The server had a failure of its own after it had given the word, and
+        // did not come back for the answer.
         if self.committing() {
-            // The server had a failure of its own after it had given the word, and
-            // did not come back for the answer.
             let _ = self.decided(true, false);
+        } else if self.queued {
+            let _ = self.commit_and(false);
         }
         if !self.active {
             self.active = true;
@@ -338,7 +344,11 @@ impl Trans {
         // The view first: the store keeps for it what others replace, and a
         // commit may take a while.
         self.end_view();
-        let result = if self.undone { Err(Stop::Undone) } else { self.write_out() };
+        let result = match std::mem::take(&mut self.queued) {
+            true => self.write_done().map_err(|e| if self.undone { Stop::Undone } else { e }),
+            false if self.undone => Err(Stop::Undone),
+            false => self.write_out(),
+        };
         race!();
         self.end();
         result
@@ -354,6 +364,10 @@ impl Trans {
         if self.promise.is_some() {
             let commit = self.committing();
             let _ = self.decided(commit, false);
+            return;
+        }
+        if self.queued {
+            let _ = self.commit_and(false);
             return;
         }
         self.end();
@@ -409,6 +423,28 @@ impl Trans {
                 self.store.decide(&self.place, *record, work, true, false);
             }
         }
+    }
+
+    /// The same where the store keeps the server's log, and `entry` is what that has
+    /// of this transaction: it and the changes are one commit. `commit` has to
+    /// follow. The transaction is not prepared: the log of one that is the server
+    /// writes by itself.
+    pub fn commit_logged(&mut self, entry: Box<Entry>) {
+        assert!(self.promise.is_none() && !self.queued, "its commit is in the line already");
+        self.look_at_grown();
+        let mut work = std::mem::take(&mut self.work);
+        work.log = Some(entry);
+        if self.undone {
+            // So that it is refused, and with it what the log would have said.
+            work.began = u64::MAX;
+        }
+        self.store.put_commit(&self.place, work);
+        self.queued = true;
+    }
+
+    /// Whether that was called, and `commit` has not followed yet.
+    pub fn is_queued(&self) -> bool {
+        self.queued
     }
 
     /// The word on a prepared transaction, unless it was given, and its end.
@@ -537,11 +573,17 @@ impl Trans {
 
     fn write_work(&mut self) -> Result<(), Stop> {
         self.look_at_grown();
-        let mut work = std::mem::take(&mut self.work);
+        let work = std::mem::take(&mut self.work);
+        self.store.put_commit(&self.place, work);
+        self.write_done()
+    }
+
+    /// The answer to a commit that is in the line.
+    fn write_done(&mut self) -> Result<(), Stop> {
         self.client.wait_begins(For::Commit);
-        let answer = self.store.commit(&self.place, work);
+        let answer = self.store.commit_done(&self.place);
         self.client.wait_ends(For::Commit);
-        work = answer.work.unwrap_or_default();
+        let mut work = answer.work.unwrap_or_default();
         work.clear();
         self.work = work;
         #[cfg(test)]
