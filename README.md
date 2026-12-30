@@ -8,34 +8,37 @@ engine can make them, on the same server and host.
 
 ## Status
 
-M3, transactions, is built: row locks, a write buffer with savepoints,
-InnoDB's isolation and its errors, commits in groups with one sync, and
-recovery after a crash. A client written for InnoDB gets the same answers,
-but for nine differences that [`docs/m3.md`](docs/m3.md) lists.
+MySup has transactions as InnoDB has them (M3), and a server can replicate
+from it (M4): row locks, InnoDB's isolation and its errors, commits in groups
+with one sync, recovery after a crash, prepared transactions and XA, a binary
+log that agrees with the tables, schema changes with writes going on, and
+statistics kept for the optimizer. A client written for InnoDB gets the same
+answers, but for nine differences that [`docs/m3.md`](docs/m3.md) lists.
 
-Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four
-([`docs/m3.md`](docs/m3.md#the-write-tests-against-innodb) has every figure and
-what it does not say):
+Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four, no binary log
+([`docs/m4.md`](docs/m4.md#how-fast-it-is) has every figure and how sure it is):
 
 | | Table larger than memory | Table in memory |
 |---|---|---|
-| Reads, 12 tests | all ahead, 11% to 43% | 11 ahead, 6% to 107%; one cannot be told |
-| Reads and writes mixed | +28%, +34% | +7%, +15% |
-| Writes: `oltp_write_only` | +24%, +151% | +14%, +17% |
-| Updates of an indexed column | +75%, +123% | +11%, +6% |
-| Updates of a plain column | +34%, +97% | +3%, -3% |
-| Inserts | -4%, -5% | 0%, -3% |
+| Reads, 12 tests | all ahead, 9% to 45% | 11 ahead, 7% to 107%; one cannot be told |
+| Reads and writes mixed | +30%, +42% | +6%, -4% |
+| Writes: `oltp_write_only` | +26%, +150% | +7%, +8% |
+| Updates of an indexed column | +72%, +194% | +15%, +10% |
+| Updates of a plain column | +34%, +97% (M3) | +3%, -3% |
+| Inserts | -4%, -5% (M3) | 0%, -6% |
+
+With the binary log on, MySup can keep it in its own store
+(`binlog_storage_engine=mysup`), where a transaction and its events are one commit
+([`docs/binlog.md`](docs/binlog.md)). Against InnoDB with the log in the server's files, which
+is the default, that is 30% to 135% ahead past memory and 21% to 139% in memory. InnoDB can keep
+the log inside too. Against that MySup is 29% to 117% ahead past memory and about level in it, with
+inserts at four clients 9% behind.
 
 Over ten minutes of writes on end, with a table larger than memory and four
-clients, MySup does 2.7 times InnoDB's mixed writes and 2.3 times its updates
-of a plain column.
+clients, MySup did 2.7 times InnoDB's mixed writes and 2.3 times its updates
+of a plain column (M3).
 
-Built since, and not measured whole yet: prepared transactions,
-schema changes with writes going on, and statistics kept for the optimizer
-([`docs/m4.md`](docs/m4.md)), and the server's binary log, in its files or in MySup's own
-store, where a transaction and its events are one commit
-([`docs/binlog.md`](docs/binlog.md)). [`ROADMAP.md`](ROADMAP.md) has what is left, with
-four improvements to supdb.
+[`ROADMAP.md`](ROADMAP.md) has what is left, with four improvements to supdb.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.
