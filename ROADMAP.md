@@ -15,9 +15,10 @@ What is left to do. The milestones and why they stand in this order are in
 
 Not begun, and M5 does not need it:
 
-- **More schema changes with writes going on.** Four kinds still copy the table and
+- **More schema changes with writes going on.** Five kinds still copy the table and
   hold writes up until it is copied: another primary key, a column that may be NULL no
-  more, a new CHECK, and `FORCE`. InnoDB lets others write in all but the CHECK. The
+  more, another type that is not a wider one of the same kind, a new CHECK, and `FORCE`.
+  InnoDB lets others write in all but the CHECK. The
   server's own online copy is not the way: it loses changes
   ([`docs/m4.md`](docs/m4.md#a-copy-and-why-not-the-servers-online-one)).
 
