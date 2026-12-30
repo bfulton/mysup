@@ -13,7 +13,7 @@ from it (M4): row locks, InnoDB's isolation and its errors, commits in groups
 with one sync, recovery after a crash, prepared transactions and XA, a binary
 log that agrees with the tables, schema changes with writes going on, and
 statistics kept for the optimizer. A client written for InnoDB gets the same
-answers, but for nine differences that [`docs/m3.md`](docs/m3.md) lists.
+answers, but for eight differences that [`docs/m3.md`](docs/m3.md) lists.
 
 Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four, no binary log
 ([`docs/m4.md`](docs/m4.md#how-fast-it-is) has every figure and how sure it is):
