@@ -138,21 +138,20 @@ And two things to know:
 ## What it gives
 
 sysbench's writing tests, each server with its own way to keep the log: throughput of MySup with
-the log inside, with one client and with four. Runs are under
-[`bench/runs/m4-inside/`](../bench/runs/m4-inside).
+the log inside, with one client and with four, three passes each, in
+[`bench/runs/m4-final/`](../bench/runs/m4-final).
 
-In memory, a million rows, three passes:
+In memory, a million rows:
 
 | Test | against InnoDB with the log inside InnoDB | against InnoDB with the log in files, which is the default |
 |---|---|---|
-| `oltp_write_only` | +10%, +2% | +60%, +39% |
-| `oltp_read_write` | +2%, +3% | +14%, +33% |
-| `oltp_update_index` | +12%, +7% | +121%, +111% |
-| `oltp_update_non_index` | -8%, +4% | +74%, +102% |
-| `oltp_insert` | -4%, -7% | +94%, +91% |
+| `oltp_write_only` | +17%, +2% | +68%, +40% |
+| `oltp_read_write` | +5%, -12% | +18%, +24% |
+| `oltp_update_index` | +14%, +10% | +127%, +99% |
+| `oltp_update_non_index` | -2%, -6% | +102%, +120% |
+| `oltp_insert` | +3%, -6% | +91%, +100% |
 
-16 million rows, which is more than memory, three passes, in
-[`bench/runs/m4-final/`](../bench/runs/m4-final):
+16 million rows, which is more than memory:
 
 | Test | against InnoDB with the log inside InnoDB | against InnoDB with the log in files |
 |---|---|---|
@@ -160,11 +159,12 @@ In memory, a million rows, three passes:
 | `oltp_read_write` | +38%, +29% | +49%, +30% |
 | `oltp_update_index` | +59%, +117% | +135%, +115% |
 
-- **Most of the gain is of keeping the log in an engine at all**, and InnoDB has it too: its own
-  writes in memory go up by 12% to 104% when its log moves inside.
+- **Most of the gain in memory is of keeping the log in an engine at all**, and InnoDB has it too:
+  its own writes go up by 13% to 134% when its log moves inside.
 - **In memory the two engines are then about level.** The sync is most of a transaction and both
-  make one. Only updates of an indexed column with one client, and `oltp_write_only` with one,
-  are 10% ahead or more, and inserts are behind.
+  make one. MySup is ahead by 10% or more in updates of an indexed column, and in `oltp_write_only`
+  with one client. It is behind by 12% in `oltp_read_write` with four (-19%, -13%, -5%). This host's
+  speed doubles and halves within a run, so these small ones are being measured again by turns.
 - **Past memory MySup is ahead in each test of each pass**, by 23% at the least. The disk decides
   there: with the log inside, a transaction of `oltp_write_only` has MySup write 14 to 16 KB and InnoDB
   125, one of `oltp_update_index` 7 against 55. InnoDB's figures move the most from pass to pass, since

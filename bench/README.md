@@ -196,6 +196,18 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
         --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 10 --out runs/m4-final
 ```
 
+In memory the arms of a pass are minutes apart and the host's speed doubles and halves within a run,
+so the writes there are measured by turns too: without a log beside M3's engine
+(`runs/m4-turns-writes`), and with it (`runs/m4-turns-log`). A cell that writes is the last its
+servers see; the next one has them started again from the table as it was loaded.
+
+```sh
+python3 -m mysupbench run --server $S --condition mem --suite write --turns 10 --passes 2 --time 3 --warmup 3 \
+        --arms mysup-binlog-inside,innodb-binlog-inside,innodb-binlog --out runs/m4-turns-log
+python3 -m mysupbench run --server $S --condition mem --suite write --turns 10 --passes 2 --time 3 --warmup 3 \
+        --arms innodb,mysup-m3,mysup --out runs/m4-turns-writes
+```
+
 `mysup-m3` is commit `3753503` built into `engine/build-m3`.
 
 **A table larger than memory is read to rest before it is measured.** supdb builds a more

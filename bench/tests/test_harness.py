@@ -5,7 +5,9 @@
 
 import math
 import os
+import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -462,10 +464,31 @@ class ByTurns(unittest.TestCase):
         for arms, cell, prof in (
                 (["mysup"], "sum100", []),
                 (["mysup", "mysup"], "sum100", []),
-                (["innodb", "mysup"], "oltp_write_only", []),
                 (["innodb", "mysup"], "sum100", ["sum100"])):
             with self.assertRaises(SystemExit):
                 check_turns(arms, [(cell, 1)], prof)
+
+    def test_a_cell_that_writes_is_the_last_its_servers_see(self):
+        from mysupbench.run import _by_table
+        read, write, range_ = ("sum100", 1), ("oltp_insert", 4), ("range100", 1)
+        self.assertEqual(_by_table([read, range_]), [[read, range_]])
+        self.assertEqual(_by_table([read, write, write, range_]),
+                         [[read, write], [write], [range_]])
+        self.assertEqual(_by_table([write]), [[write]])
+
+    def test_a_turn_waits_for_the_servers_to_be_quiet(self):
+        from mysupbench.run import _quiet
+        busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+        idle = subprocess.Popen(["sleep", "60"])
+        try:
+            time.sleep(0.3)
+            self.assertTrue(_quiet([idle.pid], most=1, every=0.05))
+            self.assertFalse(_quiet([idle.pid, busy.pid], most=0.3,
+                                    every=0.05))
+        finally:
+            for p in (busy, idle):
+                p.kill()
+                p.wait()
 
     def test_the_interval_is_student_s(self):
         from mysupbench.report import interval

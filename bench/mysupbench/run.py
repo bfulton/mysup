@@ -432,31 +432,36 @@ class Run:
         a few seconds later, where the arms of a pass (`measure`) are
         minutes apart. Arms that read one table have a copy of it each, and
         change copies from one start to the next, since where a copy lies
-        on the disk is not the arm's doing."""
+        on the disk is not the arm's doing. A cell that writes is the last
+        its servers see: the next one has them started again, from the
+        table as it was loaded."""
         loads = {arm: self.prepare(arm)[1] for arm in arms}
         self.doc["turns"] = {"arms": arms, "rounds": rounds,
                              "starts": starts}
         for start in range(starts):
             self.floors(f"before start {start}")
-            insts = {arm: self.instance(arm, copy)
-                     for arm, copy in self._copies(arms, start).items()}
-            try:
-                for arm in arms:
-                    self._start(insts[arm], arm, restore=True)
-                    if start == 0:
-                        self._arm_info(insts[arm], arm, loads[arm])
-                        self._know(insts[arm], arm, loads[arm], cells)
-                for seq, (workload, threads) in enumerate(cells):
-                    self._turns_cell(insts, arms, workload, threads, rounds,
-                                     start, seq)
+            seq = 0
+            for group in _by_table(cells):
+                insts = {arm: self.instance(arm, copy)
+                         for arm, copy in self._copies(arms, start).items()}
+                try:
+                    for arm in arms:
+                        self._start(insts[arm], arm, restore=True)
+                        if arm not in self.doc["arms"]:
+                            self._arm_info(insts[arm], arm, loads[arm])
+                            self._know(insts[arm], arm, loads[arm], cells)
+                    for i, (workload, threads) in enumerate(group):
+                        self._turns_cell(insts, arms, workload, threads,
+                                         rounds, start, seq, fresh=i == 0)
+                        seq += 1
+                    for inst in insts.values():
+                        inst.stop()
+                except BaseException:
+                    for inst in insts.values():
+                        inst.kill()
+                    raise
                 for inst in insts.values():
-                    inst.stop()
-            except BaseException:
-                for inst in insts.values():
-                    inst.kill()
-                raise
-            for inst in insts.values():
-                inst.cgroup.destroy()
+                    inst.cgroup.destroy()
 
     def _copies(self, arms, start):
         """Which copy of its table each arm opens at a start, by number."""
@@ -468,15 +473,18 @@ class Run:
         return out
 
     def _turns_cell(self, insts, arms, workload, threads, rounds, start,
-                    seq):
+                    seq, fresh):
         # A server just started has the whole of its cache to fill.
-        warm = self.cond["warmup"] * (1 if seq else 4)
+        warm = self.cond["warmup"] * (4 if fresh else 1)
+        writes = plan.WORKLOADS[workload]["writes"]
         for arm in arms if warm else ():
             sysbench.run(self._cmd(insts[arm], arm, workload, threads,
                                    warm, 99 + start))
         for rnd in range(rounds):
             for place in range(len(arms)):
                 arm = arms[(rnd + place) % len(arms)]
+                if writes:
+                    _quiet([inst.pid for inst in insts.values()])
                 # One seed a round: every arm is asked for the same rows.
                 row = sysbench.measured(
                     insts[arm], self.dev,
@@ -821,16 +829,38 @@ def cells_named(text):
     return cells
 
 
+def _by_table(cells):
+    """The cells in runs that may share one start of the servers: each run
+    ends with the first cell that writes."""
+    groups = [[]]
+    for cell in cells:
+        groups[-1].append(cell)
+        if plan.WORKLOADS[cell[0]]["writes"]:
+            groups.append([])
+    return [g for g in groups if g]
+
+
+def _quiet(pids, most=5, every=0.2, share=0.05):
+    """Waits until none of the servers does more than `share` of a CPU's
+    work: what an engine puts off until after its turn is not to be done in
+    the next one's. Not longer than `most` seconds."""
+    end = time.monotonic() + most
+    while True:
+        a, t = [probes.proc_cpu_ns(p) for p in pids], time.monotonic()
+        time.sleep(every)
+        b, u = [probes.proc_cpu_ns(p) for p in pids], time.monotonic()
+        if max(y - x for x, y in zip(a, b)) < share * (u - t) * 1e9:
+            return True
+        if u > end:
+            return False
+
+
 def check_turns(arms, cells, prof):
-    """By turns, a server lives through every cell, so none may write."""
+    """What can be measured by turns: two arms or more, and no profile."""
     if len(arms) < 2 or len(set(arms)) < len(arms):
         sys.exit("--turns: two arms or more, each once")
     if prof:
         sys.exit("--turns profiles nothing")
-    for workload, _threads in cells:
-        if plan.WORKLOADS[workload]["writes"]:
-            sys.exit(f"--turns: {workload} writes, and the cells after it "
-                     "would read what it left")
 
 
 def main_run(args):
