@@ -269,9 +269,12 @@ class Run:
         ranges, for `least` seconds at least, until the engine has decided
         which form it reads the table in (`_undecided`) and the table's
         files have not changed for `quiet` seconds. What the engine built
-        in that time is in the snapshot, and in the bytes on disk."""
+        in that time is in the snapshot, and in the bytes on disk. The
+        load's pages go from the cache first: they are not counted to this
+        server's group, so that it would read them all from memory."""
         engine = plan.ARMS[arm]["engine"]
         before = _sizes(inst.datadir, engine)["table"]
+        drop_page_cache()
         inst.start(limit=self.cond["limit"])
         reader = subprocess.Popen(
             self._cmd(inst, arm, "oltp_read_only", 1, most + 60, 3),
