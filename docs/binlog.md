@@ -35,8 +35,9 @@ ff ff ff ff fe <id> <part>       a piece of a large one, written while its trans
 ```
 
 - **A group is one record**, under a number that goes up by one. The numbers lie above
-  every table's keys. New ones go behind everything else, so merging the tables
-  does not touch the log, and most of its files are never written a second time.
+  every table's keys, and new ones go behind everything else. So the log soon has files of
+  its own, which merging the tables does not touch: they are written once, but for the
+  first few, which are merged with the last of the tables'.
   A reader asks for the next number and scans nothing.
 - **There are no files.** The server names files and places in them, so each group says
   which file it is of and where it begins there. `binlog-000003.sup` is a number.
@@ -171,15 +172,27 @@ Data larger than memory, two passes:
 ### Why the log costs more past memory
 
 supdb collects writes in memory and writes them out in one small file for each range of keys.
-Four small files over a range are merged with that range's table file, whatever their size. The log
-fills the memory three times as fast, so the tables' share of each small file is thin: 1.4 MB of
-changes had a table file of 45 MB written again. Over three minutes that was 10.1 GB written again
-for 590 MB of changes, and 3.3 GB for 276 MB without the log. While such a round runs, 10
-to 20 seconds, the server makes 2,500 to 6,500 transactions a second, and between rounds 9,300
-to 13,000.
+The log fills the memory three times as fast, so the tables' share of each small file is thin.
+Four small files over a range used to be merged with that range's table file, whatever their size,
+and 1.4 MB of changes had a table file of 45 MB written again. Over three minutes that was 10.1 GB
+written again for 590 MB of changes, and 3.3 GB for 276 MB without the log.
 
-A run of 30 seconds sees one round or none, so the 55% above says as much of when a run began as of
-the engine. Over three minutes MySup with the log inside makes 80% of what it makes without.
+supdb's branch now merges small files with each other first, until together they are a quarter of
+the table file or of its keys. Updates of an indexed column, four clients, the log inside, the same
+table by turns with supdb before and after, twice for three minutes:
+
+| | before | after |
+|---|---|---|
+| transactions a second | 8,661 and 9,249 | 9,328 and 10,222 |
+| written a transaction | 25.2 and 23.9 KB | 8.8 and 8.4 KB |
+| CPU a transaction | 205 and 188 µs | 175 and 156 µs |
+
+In one-minute runs the writes and the CPU go down as much, and the throughput is level. In memory
+nothing changes. Without the log the tables' share is larger, and there was less to save.
+
+In memory, with one client, the log costs an update of one row 18 µs of CPU. 10 of them are the
+server's, which makes the events and copies them into the group, 3 are MySup's commit, and 5 are
+writing memory out and merging.
 
 ## What was tried to make it faster
 
