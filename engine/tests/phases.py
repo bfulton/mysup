@@ -754,7 +754,7 @@ def refused(server, plugin):
             ("skip-slave-start", None), ("gtid_pos_auto_engines", "MYSUP"),
             ("debug_dbug", "+d,mysup_refuse_some")]
         for i, mode in enumerate(modes)})
-    port, wrong = 33300, []
+    port, wrong, tried = 33300, [], {}
     with open(insts["primary"].cnf) as f:
         text = f.read().replace("skip-networking\n",
                                 f"port={port}\nbind-address=127.0.0.1\n")
@@ -802,19 +802,35 @@ def refused(server, plugin):
                     r.sql("STOP SLAVE")
                     r.sql("START SLAVE")
             got = gtids(r)
-            tried = int(r.sql("SHOW GLOBAL STATUS LIKE "
-                              "'Slave_retried_transactions'")[0][1])
+            tried[mode] = int(r.sql(
+                "SHOW GLOBAL STATUS LIKE 'Slave_retried_transactions'")[0][1])
             print(f"{mode}: {len(got)} transactions, stopped {stops} times, "
-                  f"{tried} tried once more")
+                  f"{tried[mode]} tried once more")
             if got != want:
                 first = [i for i, two in enumerate(zip(want, got))
                          if two[0] != two[1]][:1] or [min(len(want), len(got))]
                 wrong.append(f"{mode}: another order from {first[0]} on: "
                              f"{want[first[0]:first[0] + 5]} are "
                              f"{got[first[0]:first[0] + 5]}")
-            if stops + tried < 20:
+            if stops + tried[mode] < 20:
                 wrong.append(f"{mode}: hardly any was refused")
         at_once([lambda m=m: follow(m) for m in modes])
+        if not wrong:
+            # One after the other: one that is refused has nobody with it, stands when
+            # it is tried once more, and keeps nobody from what comes next.
+            r = s_of(insts["optimistic"])
+            for n in range(50):
+                s.sql(f"INSERT INTO d.t0 VALUES ({n + 1000}, 0)")
+                at = s.sql("SELECT @@gtid_binlog_pos")[0][0]
+                if r.sql(f"SELECT MASTER_GTID_WAIT('{at}', 20)") != [["0"]]:
+                    wrong.append(f"alone: it stopped at {at}: " + r.sql(
+                        "SELECT last_sql_error FROM "
+                        "information_schema.slave_status")[0][0])
+                    break
+            again = int(r.sql("SHOW GLOBAL STATUS LIKE "
+                              "'Slave_retried_transactions'")[0][1])
+            if not wrong and again == tried["optimistic"]:
+                wrong.append("alone: none was refused")
     finally:
         for inst in insts.values():
             inst.kill()

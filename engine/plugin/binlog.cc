@@ -274,18 +274,12 @@ bool write_direct_ordered(IO_CACHE *cache, handler_binlog_event_group_info *info
   mysql_mutex_assert_owner(&LOCK_commit_ordered);
   THD *thd= current_thd;
   const rpl_group_info *applied= thd ? thd->rgi_slave : nullptr;
+  mysup_trx *trx= thd && committing.thd == thd ? committing.trx : nullptr;
+  committing= {nullptr, nullptr};
   if (applied && follows_a_refused(applied))
   {
-    committing= {nullptr, nullptr};
     refuse(applied);
     my_error(ER_PRIOR_COMMIT_FAILED, MYF(0));
-    return true;
-  }
-  if (applied && DBUG_IF("mysup_refuse_some") && gtid && comes_in_vain(gtid->seq_no))
-  {
-    committing= {nullptr, nullptr};
-    refuse(applied);
-    my_error(ER_ERROR_ON_WRITE, MYF(0), "the log", ENOSPC);
     return true;
   }
   mysup_log_at at;
@@ -294,12 +288,12 @@ bool write_direct_ordered(IO_CACHE *cache, handler_binlog_event_group_info *info
   info->out_offset= at.offset;
   get_both(thd, info, at.file, at.offset);
   const Group group(at, cache, info);
-  mysup_trx *trx= thd && committing.thd == thd ? committing.trx : nullptr;
-  committing= {nullptr, nullptr};
   const bool sure= applied && applied->is_parallel_exec;
   const int answer=
-    trx ? mysup_trx_commit_logged(trx, &group.group, sure)
-        : mysup_log_write(store, running_of(&info->engine_ptr), &group.group, sure);
+    applied && DBUG_IF("mysup_refuse_some") && gtid && comes_in_vain(gtid->seq_no)
+        ? MYSUP_ERR
+    : trx ? mysup_trx_commit_logged(trx, &group.group, sure)
+          : mysup_log_write(store, running_of(&info->engine_ptr), &group.group, sure);
   if (answer != MYSUP_OK)
   {
     failed("writing an event group");
