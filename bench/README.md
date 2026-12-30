@@ -194,6 +194,7 @@ python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup-m3,mys
         --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 5 --out runs/m4-final
 python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
         --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 10 --out runs/m4-final
+python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m4-final > ../docs/tables/m4-final.md
 ```
 
 In memory the arms of a pass are minutes apart and the host's speed doubles and halves within a run,
