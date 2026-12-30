@@ -1,14 +1,10 @@
 # Roadmap
 
 What is left to do. The milestones and why they stand in this order are in
-[`docs/brief.md`](docs/brief.md#milestones); what is built is in the README.
+[`docs/brief.md`](docs/brief.md#milestones); what is built, M0 to M4, is in the README.
 
 ## Milestones
 
-- **M4.** Prepared transactions, the binary log, in the server's files or in MySup's own
-  store, schema changes with writes going on, and statistics kept for the optimizer. All of
-  it is built ([`docs/m4.md`](docs/m4.md), [`docs/binlog.md`](docs/binlog.md)); the last
-  measurements are being taken.
 - **M5.** The full benchmark and the post.
 
 ## MySup
@@ -37,8 +33,8 @@ brings:
   without. Why MySup needs it is in
   [`docs/binlog.md`](docs/binlog.md#why-the-log-costs-more-past-memory).
 
-Before a pull request: supdb's count of instructions for an encrypted store, its gates
-that time the branch and main by turns, and the owner's word.
+Before a pull request: supdb's gate that times the branch and main at once, and the
+owner's word. Its count of instructions and its tests are green on the branch.
 
 Four improvements to supdb came up while MySup was built. None is begun, and none
 holds up M4. Each has to be on by default and faster for supdb's users at large, with
