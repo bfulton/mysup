@@ -400,6 +400,22 @@ class OneTableManySettings(unittest.TestCase):
                 self.assertEqual(a.get("prepare"),
                                  plan.ARMS[owner].get("prepare"))
 
+    def test_a_table_rests_until_supdb_has_chosen_its_form(self):
+        from mysupbench.run import _undecided
+
+        class Server:
+            def __init__(self, phase):
+                self.rows = [["Mysup_z_phase", str(phase)]]
+
+            def sql(self, _statement):
+                return self.rows
+        self.assertEqual(
+            {name: _undecided(Server(at), "mysup")
+             for at, name in enumerate(report.PHASES)},
+            {"FITS": False, "SUSPECT": True, "building": True,
+             "COMPACT": False, "trial": False})
+        self.assertFalse(_undecided(Server(1), "innodb"))
+
 
 class CellsInOrder(unittest.TestCase):
     """A server carries what one cell left into the next, so the order of

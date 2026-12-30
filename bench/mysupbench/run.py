@@ -265,23 +265,25 @@ class Run:
 
     def _rest_under_limit(self, inst, arm, least=30, quiet=15, most=1800):
         """Bring a loaded table to the form it is measured in. The server
-        is started under the condition's limit and sysbench reads rows by
-        id, for `least` seconds at least and until the table's files have
-        not changed for `quiet` seconds. What the engine built in that
-        time is in the snapshot, and in the bytes on disk."""
+        is started under the condition's limit and sysbench reads rows and
+        ranges, for `least` seconds at least, until the engine has decided
+        which form it reads the table in (`_undecided`) and the table's
+        files have not changed for `quiet` seconds. What the engine built
+        in that time is in the snapshot, and in the bytes on disk."""
         engine = plan.ARMS[arm]["engine"]
         before = _sizes(inst.datadir, engine)["table"]
         inst.start(limit=self.cond["limit"])
         reader = subprocess.Popen(
-            self._cmd(inst, arm, "oltp_point_select", 1, most + 60, 3),
+            self._cmd(inst, arm, "oltp_read_only", 1, most + 60, 3),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             t0 = time.monotonic()
             last, still = None, 0
-            while still < quiet or time.monotonic() - t0 < least:
+            while (still < quiet or time.monotonic() - t0 < least
+                   or _undecided(inst, engine)):
                 if time.monotonic() - t0 > most:
-                    sys.exit(f"{arm}: its files were still changing "
-                             f"{most} s after the load")
+                    sys.exit(f"{arm}: it was still changing the table's "
+                             f"form {most} s after the load")
                 if reader.poll() is not None:
                     sys.exit(f"{arm}: sysbench stopped reading while the "
                              "table came to rest")
@@ -731,6 +733,17 @@ def _rocksdb_levels(inst):
             elif parts and parts[0] in ("Int", "**"):
                 break
     return out
+
+
+def _undecided(inst, engine):
+    """Whether the engine may yet change the form a table is read in: supdb
+    counts what a more compact one would save (phase 1), and builds it (2)
+    once reads have paid for that. A minute of reads or ten: it depends on
+    the reads, and a table saved before is measured in a form it does not
+    keep."""
+    return engine == "mysup" and any(
+        value in ("1", "2") for _name, value in
+        inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup_z_phase'"))
 
 
 def _files(datadir):
