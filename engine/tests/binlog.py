@@ -310,6 +310,7 @@ def purges(inst, s, state):
           and sum(k.startswith("Write_rows") for k, _ in got) > 3,
           [k for k, _ in got])
     by_itself(s)
+    held(inst, s)
     # One prepared, and one with much of it in the log, over a reset.
     t.sql("XA START 'p'")
     t.sql("INSERT INTO d.m SELECT seq + 500000, seq, '' FROM seq_1_to_3000")
@@ -336,6 +337,50 @@ def purges(inst, s, state):
           re.fullmatch("Annotate_rows Table_map (W ){4,}Query ", got[0])
           and re.fullmatch("Annotate_rows Table_map (W ){4,}Xid", got[1])
           and "0-1-5" in str(s.sql(state)), (got, s.sql(state)))
+
+
+def held(inst, s):
+    """A file that somebody still reads stays, and those after it."""
+    s.sql("USE d")
+    s.sql("FLUSH BINARY LOGS")
+    before = s.sql("SELECT @@gtid_binlog_pos")[0][0]
+    # More than what the server has to send can wait on its way.
+    s.sql("CREATE TABLE h (id INT PRIMARY KEY, c VARCHAR(2000)) ENGINE=MYSUP")
+    for i in range(4):
+        s.sql("INSERT INTO h SELECT seq, REPEAT('x', 2000) FROM "
+              f"seq_{i * 1000 + 1}_to_{i * 1000 + 1000}")
+    reads_it = files(s)[-1]
+    for i in range(2):
+        s.sql("FLUSH BINARY LOGS")
+        s.sql(f"INSERT INTO h VALUES ({i + 5000}, '')")
+    fl = inst.flavor
+    reader = subprocess.Popen(
+        [fl._find("mariadb-binlog"), "--no-defaults", "-R", "-uroot", "-S",
+         inst.sock, f"--start-position={before}", "--to-last-log", reads_it],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=fl.env())
+    try:
+        # It takes nothing until it is asked below.
+        until = time.time() + 20
+        while time.time() < until and not s.sql(
+                "SELECT 1 FROM information_schema.processlist WHERE "
+                "command = 'Binlog Dump' AND state = 'Writing to net'"):
+            time.sleep(0.05)
+        was = files(s)
+        said = refused(s, f"PURGE BINARY LOGS TO '{was[-1]}'")
+        now = files(s)
+        check("a file that is read stays", "1378" in said
+              and now == was[was.index(reads_it):] and len(now) == 3,
+              (said, reads_it, was, now))
+        out = reader.communicate(timeout=60)[0].decode(errors="replace")
+    finally:
+        reader.kill()
+    first = int(before.split(",")[0].split("-")[2]) + 1
+    got = [int(n) for n in re.findall(r"GTID 0-1-(\d+)", out)]
+    check("and who reads it gets all of it", reader.returncode == 0
+          and got == list(range(first, first + 7)), (got, first, out[-300:]))
+    s.sql(f"PURGE BINARY LOGS TO '{was[-1]}'")
+    check("then it is purged", files(s) == was[-1:], files(s))
+    s.sql("DROP TABLE h")
 
 
 def names(s):
