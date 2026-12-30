@@ -207,6 +207,9 @@ python3 -m mysupbench run --server $S --condition mem --suite write --turns 10 -
         --arms mysup-binlog-inside,innodb-binlog-inside,innodb-binlog --out runs/m4-turns-log
 python3 -m mysupbench run --server $S --condition mem --suite write --turns 10 --passes 2 --time 3 --warmup 3 \
         --arms innodb,mysup-m3,mysup --out runs/m4-turns-writes
+for r in m4-turns-log m4-turns-writes; do
+        python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/$r > ../docs/tables/$r.md
+done
 ```
 
 `mysup-m3` is commit `3753503` built into `engine/build-m3`.
