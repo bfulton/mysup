@@ -151,7 +151,9 @@ In memory, a million rows, three passes:
 | `oltp_update_non_index` | -8%, +4% | +74%, +102% |
 | `oltp_insert` | -4%, -7% | +94%, +91% |
 
-Data larger than memory, two passes:
+Data larger than memory, two passes. **These are being measured again**: supdb had not built its
+compact form of the table when some of them began, as a server that has run for some minutes
+has it, which cost `oltp_read_write` the most.
 
 | Test | against InnoDB with the log inside InnoDB | against InnoDB with the log in files |
 |---|---|---|
