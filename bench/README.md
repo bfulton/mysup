@@ -180,6 +180,33 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
 python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/m3-long > ../docs/tables/m3-long.md
 ```
 
+M4: writes without a binary log, with it in the server's files, and with it inside the
+engine, then the read tests by turns, beside the engine as M3 left it (`runs/m4-final`):
+
+```sh
+A=innodb,mysup,innodb-binlog,mysup-binlog,innodb-binlog-inside,mysup-binlog-inside
+W=oltp_write_only:1,oltp_write_only:4,oltp_update_index:1,oltp_update_index:4,oltp_read_write:1,oltp_read_write:4
+python3 -m mysupbench run --server $S --condition limit --arms $A --cells $W \
+        --passes 3 --reps 1 --warmup 30 --time 30 --out runs/m4-final
+python3 -m mysupbench run --server $S --condition mem --arms $A --suite write \
+        --passes 3 --reps 1 --warmup 20 --time 15 --out runs/m4-final
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup-m3,mysup \
+        --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 5 --out runs/m4-final
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup \
+        --suite micro,micro4,read --turns 6 --passes 2 --time 5 --warmup 10 --out runs/m4-final
+```
+
+`mysup-m3` is commit `3753503` built into `engine/build-m3`.
+
+**A table larger than memory is read to rest before it is measured.** supdb builds a more
+compact form of such a table once reads have paid for it, which took 173 s of
+`oltp_read_only` by one client here, and a server that runs for a day has it. The harness
+reads the loaded table under the limit, from the disk, until supdb has decided, and every
+cell begins there. **The rows past memory in `runs/m4-turns` and `runs/m4-inside` are not
+to be used**: up to commit `71b112c` it read for 30 s and with the load's page cache. That
+was enough while supdb built the form during the load, as up to M3, and from M4 on it was
+not: some cells ran without the form, some built it on the way.
+
 **Quote a difference of a few percent from turns and from nothing else.** In
 `runs/m2-asks-beside` the arms of a pass are ten minutes apart, and the host
 moved by more than they differ: it has the build with the asks at -5% to +2%
