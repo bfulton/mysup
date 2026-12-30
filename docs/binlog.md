@@ -185,6 +185,26 @@ starts, with the interval that holds the mean 19 times in 20
 - **With both logs in the server's files**, MySup is 24% to 37% ahead of InnoDB past memory, but level
   in `oltp_write_only` with one client: +14%, -14% and +10% in the three passes.
 
+### Where a commit waits in memory
+
+Four clients that insert, the log inside, timed step by step (looked at and not kept as rows). About
+1.7 transactions share a commit, and one commit after the other takes 92 µs:
+
+| Step | |
+|---|---|
+| the sync | 67 to 71 µs |
+| the thread that makes the next commit is woken | 14 µs |
+| the rows and the events are put into supdb and written to its log | 8 to 9 µs |
+
+By what the disk was given to write in the runs above, a round is 98 µs in MySup and 83 in InnoDB.
+InnoDB's sessions write their changes to its log side by side, where MySup has one thread at a time do
+it: that is 8 of the 15 µs between them, and where the others go is not known. So there is less
+than a tenth to be won by it.
+
+Letting the next group sync while the one before it still does is no way out. In a small program
+that does nothing but write and sync on this disk, two syncs at a time cost 4 clients a sixth of
+their commits and 16 a twentieth, and a sync for each client by itself a third and more than half.
+
 ### Why the log costs more past memory
 
 supdb collects writes in memory and writes them out in one small file for each range of keys.
