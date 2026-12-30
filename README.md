@@ -35,7 +35,7 @@ schema changes with writes going on, and statistics kept for the optimizer
 ([`docs/m4.md`](docs/m4.md)), and the server's binary log, in its files or in MySup's own
 store, where a transaction and its events are one commit
 ([`docs/binlog.md`](docs/binlog.md)). [`ROADMAP.md`](ROADMAP.md) has what is left, with
-three improvements to supdb.
+four improvements to supdb.
 
 The goal was against both InnoDB and MyRocks until 2026-11-27. MyRocks'
 rows and its arms in the harness stay as a reference.

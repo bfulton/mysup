@@ -40,11 +40,27 @@ brings:
 Before a pull request: supdb's count of instructions for an encrypted store, its gates
 that time the branch and main by turns, and the owner's word.
 
-Three improvements to supdb came up while MySup was built. None is begun, and none
+Four improvements to supdb came up while MySup was built. None is begun, and none
 holds up M4. Each has to be on by default and faster for supdb's users at large, with
 no option that only MySup would set. In the order to take them:
 
-1. **Read a range in one go.** `scan_range` and `scan_prefix` are told where a
+1. **One small scan must not hold back the compact form.** A store larger than memory is
+   read fastest in a compact form, which supdb makes ahead, as each file lands. It stops
+   making it from the first scan on until two stores' worth of writes have gone by, however
+   little that scan read.
+   - Seen: MySup's counting thread looks at 256 rows each time a table has doubled, to know
+     how long its rows are. 16 million rows loaded under 1 GiB with that thread: no compact
+     file at the end. Without it: 52, all of them, and the load took as long (158 s, 163
+     with it). Reads then pay for the form instead, which took one client's
+     `oltp_read_only` 173 s, and one client that reads single rows more than ten minutes
+     ([`docs/m4.md`](docs/m4.md#the-read-tests-again)).
+   - To try: scans hold the builds back by what they have read, so that one over the whole
+     store counts as today and a look at 256 rows for nothing. supdb counts the blocks its
+     scans walk already.
+   - Done when a load with a few small scans in it ends in the compact form, and supdb's
+     stores that are scanned and never read by key build no more files ahead than now.
+     Not on supdb's roadmap yet.
+2. **Read a range in one go.** `scan_range` and `scan_prefix` are told where a
    range ends and not how many keys that is, so they walk 16 keys, then 32, 64 and
    up to 1,024 at a time, and each piece asks the disk for its own pages.
    - Seen: a range of a hundred rows cost three walks and 2.3 disk reads, and one of
@@ -56,7 +72,7 @@ no option that only MySup would set. In the order to take them:
    - MySup gains little: it asks by count already.
    - Done when a range past memory is read as fast as a scan of as many keys, and a
      short one no slower than now. On supdb's roadmap, in the branch, as "A range's asks".
-2. **Give memory back after a file is written.** Each file is written on a new
+3. **Give memory back after a file is written.** Each file is written on a new
    thread, which holds the file's blocks until its keys are written. glibc then
    keeps what was freed, in an arena that the next such thread does not use.
    - Seen: under 512 MiB the kernel killed a server whose arenas held 252 MiB, 197
@@ -67,7 +83,7 @@ no option that only MySup would set. In the order to take them:
    - Done when a store that writes for ten minutes holds no more freed memory at the
      end than after the first files, and MySup needs no allocator of its own for it.
      Not on supdb's roadmap yet.
-3. **A cache of decoded blocks that finds its size.** Each reader keeps up to
+4. **A cache of decoded blocks that finds its size.** Each reader keeps up to
    8 MiB of blocks decoded, less where many share a memory limit.
    - Seen, in supdb's own benchmark, 1 MiB against 8: 1.06 to 1.55 times the speed in
      the six scrambled mixes at ten million keys under 1 GiB, 1.10 to 1.19 times in
