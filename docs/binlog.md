@@ -174,9 +174,8 @@ In memory, a million rows, three passes:
 - **The log costs MySup** 2% to 6% there with one client. With four it is 9% of `oltp_read_write`, 17%
   of `oltp_write_only` and 20% of `oltp_update_index`. InnoDB's rates without a log move too much
   between passes to say what its log costs.
-- **MySup's log in the server's files is no use past memory with one client**: `oltp_write_only` is then
-  level with InnoDB's (+14%, -14%, +10%), since two syncs are most of its time. With the log inside it
-  is ahead.
+- **With both logs in the server's files**, MySup is 24% to 37% ahead of InnoDB past memory, but level
+  in `oltp_write_only` with one client: +14%, -14% and +10% in the three passes.
 
 ### Why the log costs more past memory
 
