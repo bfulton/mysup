@@ -389,6 +389,9 @@ engine is to have its best within these terms.
   InnoDB locks no gap but for a row that is not there. At READ COMMITTED neither does.
 - InnoDB checks a page each time it reads it from the disk. supdb checks a block the
   first time after it opens the file: what the disk returns wrong later is not caught.
+  In the read tests that go to the disk the checksum (`crc32_avx512`) is 1.0% to 3.1% of
+  the CPU samples of InnoDB's server, by the profiles in `runs/m1`, `runs/m2-kernel` and
+  `runs/supdb/innodb`. What it is in the write tests has not been looked at.
 - InnoDB does not take all of the 1 GiB unless its buffer pool is made larger than the
   condition's `cache`; MySup reads through the kernel's page cache and always does.
 

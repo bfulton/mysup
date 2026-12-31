@@ -21,13 +21,14 @@ What is left to do. The milestones and why they stand in this order are in
        - Memory: past memory both servers are held to 1 GiB. InnoDB's settings use at the most
          777 MiB of it; MySup reads through the kernel's page cache and fills all of it. So
          MySup has about a third more. InnoDB's cache has to grow until it uses its limit too.
-         In memory no limit is set at all, and one is needed.
+         In memory no limit was set; it is 3 GiB now.
        - Isolation: both run at REPEATABLE READ, but MySup takes no gap locks there, so InnoDB
          does more and promises more. Both are to run at READ COMMITTED as well, where InnoDB
          takes none for these statements either.
        - Damage on the disk: InnoDB checks a page each time it reads it from there. supdb
          checks once after it opens a file, and a page the disk returns wrong later is not
-         caught. What InnoDB's checks cost has to be measured, and the difference said.
+         caught. In the read tests InnoDB's checks are 1% to 3% of its CPU. In the write
+         tests that is to be measured, and the difference said beside the results.
        - A commit is on the device before it is answered, in both, and InnoDB keeps its
          doublewrite buffer. That stays, whatever turning it off would gain.
        - A larger InnoDB log puts off writing pages. So a run has to go on until the log has
@@ -35,8 +36,9 @@ What is left to do. The milestones and why they stand in this order are in
      - To do: tune the cache, the flushing and the size of the log for each condition, say what
        was tried, and take InnoDB's best. MyRocks compressed, as its users run it: the
        harness has it. It is there to compare with. The goal stays against InnoDB alone.
-     - Done when every figure in the post is against that InnoDB, and the harness writes down
-       what each server was held to and what it used, and refuses a run where they differ.
+     - The harness writes down what each server was held to and what it used, and refuses a
+       run where the first differs ([the terms](bench/README.md#the-same-terms)).
+     - Done when every figure in the post is against that InnoDB.
   2. **The slowest answers beside the throughput.** The 99th percentile of every run is
      recorded, and nothing is said of it.
      - Now, in [`tables/m4-final.md`](docs/tables/m4-final.md): past memory MySup's is lower in
