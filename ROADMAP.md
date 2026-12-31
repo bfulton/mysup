@@ -6,11 +6,11 @@ What is left to do. The milestones and why they stand in this order are in
 ## Milestones
 
 - **M5.** The full benchmark and the post. Not begun. What there is so far is sysbench on
-  one table, 30 seconds a run, on one machine. Somebody who doubts it would ask for five more
-  things, in the order to take them:
+  one table, 30 seconds a run, on one kind of machine. Somebody who doubts it would ask for
+  six more things, in the order to take them:
 
-  1. **InnoDB set up as well as it can be, and MyRocks in the same runs.** The other four
-     are read against this one.
+  1. **InnoDB set up as well as it can be, and MyRocks in the same runs.** The others are
+     read against this one.
      - Now: InnoDB has as large a cache as MySup, a log of 1 GiB and `O_DIRECT`, and is otherwise
        as the server ships it. That holds what it writes in the background to
        `innodb_io_capacity` 200, which is little for this disk. MySup's largest leads are
@@ -44,6 +44,16 @@ What is left to do. The milestones and why they stand in this order are in
        graph and what MyRocks was judged by, or its pattern if the program does not run on this
        server. MySup has no partitions, so neither do the tables.
      - Done when both conditions have been measured with a few rows taking most of the work.
+  6. **Other machines.** What is ahead here could be this machine's doing.
+     - Now: every figure is from rented Intel machines with 4 virtual CPUs, 16 GB and one kind of
+       disk. Their neighbours make the speed halve and double within a run, which measuring by
+       turns takes out of a comparison and not out of a figure.
+     - To do: a machine of its own, where nobody else is; one with more CPUs, and with more
+       than four clients; an ARM one, for which MySup has never been built; and a slower disk
+       over the network beside a fast one inside. InnoDB is tuned anew on each.
+     - Somebody has to provide them.
+     - Done when the main tests have been run on each kind, and the post says where MySup is ahead
+       and where it is not.
 
 ## MySup
 
