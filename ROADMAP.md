@@ -77,14 +77,16 @@ brings:
   the range's table file written again, however little they held. Now they are merged with
   each other until they are a quarter of it. supdb's own bursts of writes past memory are
   1.3 to 2.5 times as fast where they write all of the keys or a tenth, and as fast as
-  before where they write a hundredth. Its other timings are the same with it and
-  without. Why MySup needs it is in
+  before where they write a hundredth. Why MySup needs it is in
   [`docs/binlog.md`](docs/binlog.md#why-the-log-costs-more-past-memory).
 
 The pull request waits for the review of supdb that is under way in another session (decided
 2026-12-31). After it: merge main into the branch again, supdb's tests, its count of
 instructions and its gate that times the branch and main at once on the result, and then
-the owner's word. The tests and the count are green on the branch as it is now.
+the owner's word. The tests and the count are green on the branch as it is now. The gate is
+not: 20 minutes of it on 2026-12-31 timed 14 of 468 tests and found one slower, twice. Short scans
+with a few inserts between them (mix E, `supdb-ingest`, 300,000 keys) are 7% behind main.
+That has to be found and mended first.
 
 Four improvements to supdb came up while MySup was built. None is begun, and none
 holds up M4. Each has to be on by default and faster for supdb's users at large, with
