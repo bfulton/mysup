@@ -20,7 +20,7 @@ What is left to do. The milestones and why they stand in this order are in
        a crash may lose. Where that stands on 2026-12-31:
        - Memory: past memory both servers are held to 1 GiB. InnoDB's settings use at the most
          777 MiB of it; MySup reads through the kernel's page cache and fills all of it. So
-         MySup has about a quarter more. InnoDB's cache has to grow until it uses its limit too.
+         MySup has about a third more. InnoDB's cache has to grow until it uses its limit too.
          In memory no limit is set at all, and one is needed.
        - Isolation: both run at REPEATABLE READ, but MySup takes no gap locks there, so InnoDB
          does more and promises more. Both are to run at READ COMMITTED as well, where InnoDB
