@@ -5,7 +5,45 @@ What is left to do. The milestones and why they stand in this order are in
 
 ## Milestones
 
-- **M5.** The full benchmark and the post.
+- **M5.** The full benchmark and the post. Not begun. What there is so far is sysbench on
+  one table, 30 seconds a run, on one machine. Somebody who doubts it would ask for five more
+  things, in the order to take them:
+
+  1. **InnoDB set up as well as it can be, and MyRocks in the same runs.** The other four
+     are read against this one.
+     - Now: InnoDB has as large a cache as MySup, a log of 1 GiB and `O_DIRECT`, and is otherwise
+       as the server ships it. That holds what it writes in the background to
+       `innodb_io_capacity` 200, which is little for this disk. MySup's largest leads are
+       writes past memory at four clients, where that would show.
+     - To do: tune the cache, the flushing and the size of the log for each condition, say what
+       was tried, and take InnoDB's best. MyRocks compressed, as its users run it: the
+       harness has it. It is there to compare with. The goal stays against InnoDB alone.
+     - Done when every figure in the post is against that InnoDB.
+  2. **The slowest answers beside the throughput.** The 99th percentile of every run is
+     recorded, and nothing is said of it.
+     - Now, in [`tables/m4-final.md`](docs/tables/m4-final.md): past memory MySup's is lower in
+       every write test and in all reads but the single row, where it is 3% to 5% higher. In
+       memory at four clients, with both logs inside, it is higher in three of the five
+       write tests, by 36% to 62%. Those are three runs each, minutes apart.
+     - To do: measure it by turns, as the throughput was, find what the waits are, and look at
+       the worst seconds as well: supdb merges files while it is written to.
+     - Done when each throughput in the post has its 99th percentile beside it, and a loss
+       is explained or gone.
+  3. **Hours, not seconds.** Merging, purging and a disk that slows down show late.
+     - Now: ten minutes at the longest, with M3.
+     - To do: writes and mixed tests for hours past memory, with the log on, drawn over time, with
+       bytes on disk and bytes written.
+     - Done when throughput has stopped falling for both engines, and the post says at what.
+  4. **TPC-C.** Orders and payments over nine tables, with transactions of many statements and
+     indexes of several columns: nearer to an application than sysbench's one table.
+     - MySup has no foreign keys, so the tables go without them, for every engine.
+     - Done when it runs in memory and past it, for InnoDB, MySup and MyRocks.
+  5. **Keys that are not all as likely.** Every key is drawn evenly now, which few applications do:
+     some rows are read and written far more than others.
+     - To do: sysbench's own uneven draws first, which is one option. Then LinkBench, a social
+       graph and what MyRocks was judged by, or its pattern if the program does not run on this
+       server. MySup has no partitions, so neither do the tables.
+     - Done when both conditions have been measured with a few rows taking most of the work.
 
 ## MySup
 
