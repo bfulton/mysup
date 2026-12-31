@@ -81,8 +81,10 @@ brings:
   without. Why MySup needs it is in
   [`docs/binlog.md`](docs/binlog.md#why-the-log-costs-more-past-memory).
 
-Before a pull request: supdb's gate that times the branch and main at once, and the
-owner's word. Its count of instructions and its tests are green on the branch.
+The pull request waits for the review of supdb that is under way in another session (decided
+2026-12-31). After it: merge main into the branch again, supdb's tests, its count of
+instructions and its gate that times the branch and main at once on the result, and then
+the owner's word. The tests and the count are green on the branch as it is now.
 
 Four improvements to supdb came up while MySup was built. None is begun, and none
 holds up M4. Each has to be on by default and faster for supdb's users at large, with
