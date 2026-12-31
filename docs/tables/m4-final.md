@@ -4,7 +4,7 @@ Drawn from the rows under `bench/runs/m4-final/` by `python3 -m mysupbench repor
 
 ## In memory
 
-1,000,000 rows, engine cache 2048 MiB, memory limit none.
+1,000,000 rows, engine cache 2048 MiB, memory limit none, REPEATABLE-READ.
 
 ### Server CPU per query, one client thread
 
@@ -552,7 +552,7 @@ Whole-run means per event.
 
 ## Under the memory limit
 
-16,000,000 rows, engine cache 640 MiB, memory limit 1 GiB.
+16,000,000 rows, engine cache 640 MiB, memory limit 1 GiB, REPEATABLE-READ.
 
 ### Server CPU per query, one client thread
 

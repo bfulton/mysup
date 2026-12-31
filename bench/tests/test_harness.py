@@ -334,14 +334,89 @@ class SameTableSameAnswers(unittest.TestCase):
                               {"w": dict(self.ANSWER, asked="x")})
 
 
+class SameTerms(unittest.TestCase):
+    """The check that stops a run whose arms are given or promise different
+    things: memory, processors, isolation, what a commit is worth."""
+
+    CGROUP = {"limit": 1 << 30, "swap": 1 << 30}
+    INNODB = {"innodb_flush_log_at_trx_commit": "1",
+              "innodb_doublewrite": "ON",
+              "innodb_checksum_algorithm": "full_crc32",
+              "transaction_isolation": "REPEATABLE-READ", "log_bin": "OFF"}
+    MYSUP = {"transaction_isolation": "REPEATABLE-READ", "log_bin": "OFF"}
+
+    def held(self, engine, variables, cgroup=(), cpus=(0, 1), **more):
+        from mysupbench.run import held
+        return held(engine, dict(variables, **more),
+                    dict(self.CGROUP, **dict(cgroup)), set(cpus))
+
+    def check(self, mine):
+        from mysupbench.run import Run
+        stub = SameTableSameAnswers.Stub(
+            {"innodb": {"held": self.held("innodb", self.INNODB)},
+             "mysup": {}})
+        Run._same_terms(stub, "mysup", mine)
+
+    def test_arms_on_the_same_terms_pass(self):
+        self.check(self.held("mysup", self.MYSUP))
+
+    def test_other_terms_stop_the_run(self):
+        for mine in (
+                self.held("mysup", self.MYSUP, {"limit": 2 << 30}),
+                self.held("mysup", self.MYSUP, {"limit": None}),
+                self.held("mysup", self.MYSUP, {"swap": None}),
+                self.held("mysup", self.MYSUP, cpus=(0, 1, 2)),
+                self.held("mysup", self.MYSUP,
+                          transaction_isolation="READ-COMMITTED")):
+            with self.assertRaises(SystemExit):
+                self.check(mine)
+
+    def test_an_arm_that_may_lose_a_commit_stops_the_run(self):
+        self.assertTrue(self.held("innodb", self.INNODB)["durable"])
+        for less in ({"innodb_flush_log_at_trx_commit": "2"},
+                     {"innodb_doublewrite": "OFF"},
+                     {"innodb_checksum_algorithm": "none"},
+                     {"log_bin": "ON", "sync_binlog": "0"}):
+            mine = self.held("innodb", self.INNODB, **less)
+            self.assertFalse(mine["durable"], less)
+            with self.assertRaises(SystemExit):
+                self.check(mine)
+        # The engine that keeps the log has it on the device with its own.
+        inside = self.held("mysup", self.MYSUP, log_bin="ON",
+                           sync_binlog="0", binlog_storage_engine="mysup")
+        self.assertTrue(inside["durable"])
+
+    def test_every_condition_holds_its_servers_to_a_limit(self):
+        for name, cond in plan.CONDITIONS.items():
+            self.assertGreater(cond["limit"], cond["cache"], name)
+            self.assertIn(cond["isolation"], plan.ISOLATIONS)
+
+    def test_what_a_run_sets_leaves_the_table_s_settings_alone(self):
+        import tempfile
+        from types import SimpleNamespace
+        from mysupbench.server import Instance
+        with tempfile.TemporaryDirectory() as d:
+            inst = Instance(SimpleNamespace(
+                kind="mariadb", group="mariadbd", settings=lambda: []), d, "t")
+            tables = []
+            for level in plan.ISOLATIONS:
+                inst.write_cnf([("a", 1), ("b", None)],
+                               plan.running_settings({"isolation": level}))
+                self.assertIn(f"\ntransaction-isolation={level}\n",
+                              inst.cnf_text())
+                tables.append(inst.table_cnf())
+            self.assertEqual(tables[0], tables[1])
+            self.assertTrue(tables[0].endswith("a=1\nb\n"))
+
+
 class OneTableManySettings(unittest.TestCase):
     """An arm that differs from MySup's default by one of supdb's options
     opens the default arm's table under a limit, so the option is the only
     difference; in memory it loads its own."""
 
     class Stub:
-        def __init__(self, limit):
-            self.cond = {"limit": limit}
+        def __init__(self, past):
+            self.cond = {"past": bool(past)}
 
     def test_under_a_limit_the_option_arms_open_the_default_s_table(self):
         from mysupbench.run import Run
@@ -444,7 +519,7 @@ class ByTurns(unittest.TestCase):
     so, and the ratio the rounds come to."""
 
     class Stub:
-        cond = {"limit": 2**30}
+        cond = {"past": True}
 
         def _table_arm(self, arm):
             from mysupbench.run import Run

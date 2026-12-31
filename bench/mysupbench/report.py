@@ -53,6 +53,22 @@ def load(runs, conditions):
     return docs
 
 
+def terms(docs, cond):
+    """What the runs drawn for a condition were held to, by their own files:
+    its definition, its memory limit and its isolation level in words. Runs
+    on different terms do not go into one table."""
+    every = {(d["condition_def"].get("limit"),
+              # None was set before 2026-12-31: the server's default.
+              d["condition_def"].get("isolation", "REPEATABLE-READ")): d
+             for d in docs if d["condition"] == cond}
+    if len(every) != 1:
+        raise SystemExit(f"{cond}: runs on different terms: "
+                         + ", ".join(map(str, every)))
+    ((limit, isolation), doc), = every.items()
+    return (doc["condition_def"],
+            f"{limit / 2**30:.0f} GiB" if limit else "none", isolation)
+
+
 def _tag(version_text):
     """The server tag of a row file written before rows carried one."""
     m = re.search(r"Ver (\d+\.\d+\.\d+)", version_text)
@@ -935,11 +951,11 @@ def main_report(args):
     for cond in conds:
         if not any(d["condition"] == cond for d in docs):
             continue
-        cd = plan.CONDITIONS[cond]
-        lim = f"{cd['limit'] / 2**30:.0f} GiB" if cd["limit"] else "none"
+        cd, lim, level = terms(docs, cond)
         out.append(f"## {TITLES.get(cond, cond)}\n")
         out.append(f"{cd['rows']:,} rows, engine cache "
-                   f"{cd['cache'] / 2**20:.0f} MiB, memory limit {lim}.\n")
+                   f"{cd['cache'] / 2**20:.0f} MiB, memory limit {lim}, "
+                   f"{level}.\n")
         out.append("### Server CPU per query, one client thread\n")
         out.append("Microseconds: the best tenth of measured seconds, "
                    "with the median in brackets.\n")

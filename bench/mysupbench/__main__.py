@@ -46,6 +46,9 @@ def main():
     r.add_argument("--warmup", type=int,
                    help="seconds of warm-up per workload "
                         "(default: the condition's)")
+    r.add_argument("--isolation", choices=plan.ISOLATIONS,
+                   help="the level every client runs at "
+                        "(default: the condition's)")
     r.add_argument("--server",
                    help="a directory holding another server's packages "
                         "unpacked; default is the MariaDB on PATH")

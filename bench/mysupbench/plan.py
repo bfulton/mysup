@@ -27,7 +27,11 @@ ENGINE_BUILDS = {"{mysup}": ENGINE_BUILD,
 #         select_random_ranges refuse more than one table, so every test
 #         runs against one table and the two conditions differ in its size.
 # cache:  the engine's own cache (InnoDB buffer pool, RocksDB block cache).
-# limit:  the cgroup memory limit on the server process, or None.
+# limit:  the cgroup memory limit on the server process. Every arm of a run
+#         is held to it, what the kernel caches for it included.
+# past:   whether the table is larger than that. MySup's is then brought to
+#         rest under the limit before it is measured.
+# isolation: the level every client runs at; --isolation names another.
 # warmup: seconds of the workload itself before the first measured run.
 # malloc: arms that run under an allocator other than the C library's,
 #         as the shared library the server is started with.
@@ -44,13 +48,17 @@ ENGINE_BUILDS = {"{mysup}": ENGINE_BUILD,
 JEMALLOC = "libjemalloc.so.2"
 
 CONDITIONS = {
-    "mem": {"rows": 1_000_000, "cache": 2 * GIB, "limit": None,
+    # Until 2026-12-31 no limit was set here.
+    "mem": {"rows": 1_000_000, "cache": 2 * GIB, "limit": 3 * GIB,
+            "past": False, "isolation": "REPEATABLE-READ",
             "warmup": 10, "preload": True, "malloc": {}},
     "limit": {"rows": 16_000_000, "cache": 640 * MIB, "limit": 1 * GIB,
+              "past": True, "isolation": "REPEATABLE-READ",
               "warmup": 60, "preload": False,
               "malloc": {"myrocks": JEMALLOC}},
     # The harness's own check: seconds to run, proves nothing about engines.
     "smoke": {"rows": 50_000, "cache": 256 * MIB, "limit": 1 * GIB,
+              "past": True, "isolation": "REPEATABLE-READ",
               "warmup": 2, "preload": True,
               "malloc": {"myrocks": JEMALLOC}},
 }
@@ -350,6 +358,14 @@ def rival_of(arm):
 MYSQL_COMMON = [("skip-log-bin", None), ("loose-mysqlx", "OFF")]
 MYSQL_RENAMES = {"innodb_log_file_size": "innodb_redo_log_capacity"}
 MYSQL_DROPS = {("plugin-load-add", "ha_blackhole.so")}
+
+
+ISOLATIONS = ("REPEATABLE-READ", "READ-COMMITTED")
+
+
+def running_settings(cond):
+    """What a run sets that has no part in how a table is loaded."""
+    return [("transaction-isolation", cond["isolation"])]
 
 
 def arm_settings(arm, cache, kind="mariadb"):

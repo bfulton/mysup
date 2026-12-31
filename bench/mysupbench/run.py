@@ -88,11 +88,13 @@ class Run:
     """One invocation: one condition, some arms, one file of rows."""
 
     def __init__(self, condition, workdir, outdir, reps, seconds,
-                 warmup=None, server_root=None):
+                 warmup=None, server_root=None, isolation=None):
         self.condition = condition
         self.cond = dict(plan.CONDITIONS[condition])
         if warmup is not None:
             self.cond["warmup"] = warmup
+        if isolation is not None:
+            self.cond["isolation"] = isolation
         self.workdir = workdir
         os.makedirs(workdir, exist_ok=True)
         self.reps = reps
@@ -150,7 +152,7 @@ class Run:
         """The arm whose loaded table this arm reads: its own or the one
         it names, or under a limit the one it names as loaded and rested
         for it."""
-        if self.cond["limit"]:
+        if self.cond["past"]:
             arm = plan.ARMS[arm].get("rested_table_of", arm)
         return plan.ARMS[arm].get("table_of", arm)
 
@@ -167,7 +169,8 @@ class Run:
                         preload=self.cond["malloc"].get(arm))
         inst.snapdir = snapdir
         inst.write_cnf(plan.arm_settings(arm, self.cond["cache"],
-                                         self.flavor.kind))
+                                         self.flavor.kind),
+                       plan.running_settings(self.cond))
         return inst
 
     # -- load -----------------------------------------------------------
@@ -184,7 +187,7 @@ class Run:
         if inst.has_snapshot() and os.path.exists(marker) and not force:
             with open(marker) as f:
                 load = json.load(f)
-            if load.get("cnf") == inst.cnf_text() and \
+            if load.get("cnf") == inst.table_cnf() and \
                     load.get("rows") == self.cond["rows"] and \
                     load.get("loader") == _loader() and \
                     load.get("plugin") == _plugin_of(arm) and \
@@ -250,7 +253,7 @@ class Run:
         if self._rests(arm):
             load["rest"] = self._rest_under_limit(inst, arm)
         load["bytes"] = _sizes(inst.datadir, engine)
-        load["cnf"] = inst.cnf_text()
+        load["cnf"] = inst.table_cnf()
         inst.snapshot()
         with open(marker, "w") as f:
             json.dump(load, f, indent=1)
@@ -260,7 +263,7 @@ class Run:
         return inst, load
 
     def _rests(self, arm):
-        return bool(self.cond["limit"]
+        return bool(self.cond["past"]
                     and plan.ARMS[arm].get("rest_under_limit"))
 
     def _rest_under_limit(self, inst, arm, least=30, quiet=15, most=1800):
@@ -411,11 +414,14 @@ class Run:
             load["fingerprint"] = _fingerprint(inst, engine)
             with open(os.path.join(inst.dir, "load.json"), "w") as f:
                 json.dump(load, f, indent=1)
+        info["variables"] = _variables(inst)
+        info["held"] = held(engine, info["variables"], inst.cgroup.read(),
+                            os.sched_getaffinity(inst.pid))
+        self._same_terms(arm, info["held"])
         self._same_rows(arm, load)
         if engine != "blackhole":
             info["answers"] = self._answers(inst, arm, cells)
             self._same_answers(arm, info["answers"])
-        info["variables"] = _variables(inst)
         if engine == "mysup":
             info["mysup"] = dict(
                 inst.sql("SHOW GLOBAL STATUS LIKE 'Mysup%'"))
@@ -500,6 +506,19 @@ class Run:
                       if r["arm"] == arm] for arm in arms}
         log(f"start {start} {workload} x{threads}: " + ", ".join(
             f"{arm} {sum(v) / len(v):.0f} tps" for arm, v in mine.items()))
+
+    def _same_terms(self, arm, mine):
+        """Every arm of a run has the same machine, memory and isolation, and
+        an answered commit is on the device in each, or the run stops: what
+        an engine gains by being given more or by promising less is no
+        result."""
+        if not mine["durable"]:
+            sys.exit(f"{arm} may lose or tear what it has answered: {mine}")
+        for other, info in self.doc["arms"].items():
+            theirs = info.get("held")
+            if other != arm and theirs and mine != theirs:
+                sys.exit(f"{arm} is held to other terms than {other}: "
+                         f"{mine} against {theirs}")
 
     def _same_rows(self, arm, load):
         """Every arm of a run holds the same rows, or the run stops: an
@@ -709,6 +728,36 @@ class Run:
             f"({res['rooted'] / n:.0%} unwound to the root): {shares}")
 
 
+# What an engine has to be set to for an answered commit to be there after a
+# power cut, and whole. MySup and BLACKHOLE have no setting that says
+# otherwise; what each promises beyond this is in bench/README.md.
+DURABLE = {
+    "innodb": {"innodb_flush_log_at_trx_commit": ("1", "3"),
+               "innodb_doublewrite": ("ON", "1", "fast"),
+               "innodb_checksum_algorithm": (
+                   "full_crc32", "strict_full_crc32", "crc32",
+                   "strict_crc32")},
+    "rocksdb": {"rocksdb_flush_log_at_trx_commit": ("1",)},
+}
+
+
+def held(engine, variables, cgroup, cpus):
+    """The terms a started server runs on, by what it says itself and what
+    the kernel holds it to, and not by what `plan` asked for."""
+    wants = dict(DURABLE.get(engine, {}))
+    if variables.get("log_bin") == "ON" and \
+            not variables.get("binlog_storage_engine"):
+        wants["sync_binlog"] = ("1",)
+    return {
+        "memory": cgroup["limit"],
+        "swap": cgroup["swap"],
+        "processors": sorted(cpus),
+        "isolation": variables.get("transaction_isolation",
+                                   variables.get("tx_isolation")),
+        "durable": all(variables.get(k) in v for k, v in wants.items()),
+    }
+
+
 def _variables(inst):
     keep = ("innodb_", "rocksdb_", "mysup_")
     names = {"version", "version_comment", "character_set_server",
@@ -888,7 +937,7 @@ def main_run(args):
     if args.turns:
         check_turns(arms, cells, prof)
     run = Run(args.condition, args.workdir, args.out, args.reps, args.time,
-              args.warmup, args.server)
+              args.warmup, args.server, args.isolation)
     log(f"writing {run.path}")
     if args.turns:
         run.turns(arms, cells, args.turns, args.passes)

@@ -14,6 +14,10 @@ import time
 CG_ROOT = "/sys/fs/cgroup/memory"
 
 
+# In a my.cnf, before what the run alone sets.
+RUNNING = "# This run's own:\n"
+
+
 class MemCgroup:
     """A cgroup v1 memory group holding the server and nothing else.
 
@@ -45,6 +49,14 @@ class MemCgroup:
                     os.path.join(self.path, "memory.memsw.limit_in_bytes")):
                 self._write("memory.memsw.limit_in_bytes", limit)
 
+    def _swap(self):
+        """The limit on memory and swap together, where the kernel has one."""
+        try:
+            limit = int(self._read("memory.memsw.limit_in_bytes"))
+        except FileNotFoundError:
+            return None
+        return limit if limit < (1 << 60) else None
+
     def destroy(self):
         if not os.path.isdir(self.path):
             return
@@ -71,6 +83,7 @@ class MemCgroup:
         limit = int(self._read("memory.limit_in_bytes"))
         return {
             "limit": limit if limit < (1 << 60) else None,
+            "swap": self._swap(),
             "usage": int(self._read("memory.usage_in_bytes")),
             "peak": int(self._read("memory.max_usage_in_bytes")),
             "failcnt": int(self._read("memory.failcnt")),
@@ -176,8 +189,9 @@ class Instance:
 
     # -- config ---------------------------------------------------------
 
-    def write_cnf(self, settings):
-        """`settings` is a list of (name, value); value None is a flag."""
+    def write_cnf(self, settings, running=()):
+        """Lists of (name, value); value None is a flag. `running` is what
+        the run alone sets: a table loaded without it is the same table."""
         fixed = [
             ("datadir", self.datadir),
             ("socket", self.sock),
@@ -196,10 +210,17 @@ class Instance:
             f.write(f"[{self.flavor.group}]\n")
             for k, v in fixed + self.flavor.settings() + list(settings):
                 f.write(k + "\n" if v is None else f"{k}={v}\n")
+            f.write(RUNNING)
+            for k, v in running:
+                f.write(f"{k}={v}\n")
 
     def cnf_text(self):
         with open(self.cnf) as f:
             return f.read()
+
+    def table_cnf(self):
+        """The settings a table is loaded with."""
+        return self.cnf_text().split(RUNNING)[0]
 
     # -- lifetime -------------------------------------------------------
 

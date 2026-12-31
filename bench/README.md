@@ -366,6 +366,36 @@ condition names another for it in `plan.py`. Under the memory limit MyRocks
 runs with jemalloc; `docs/baselines.md` has why. The run checks the library
 is mapped in the server it started and records it with the arm.
 
+## The same terms
+
+What the engines are given and what they promise is not a setting to tune. A run
+reads it from the started servers and from the kernel, writes it down with each arm
+(`held`), and stops if two arms differ or one may lose an answered commit:
+
+| | Both |
+|---|---|
+| Machine | the same processors, disk and files; the arms take turns |
+| Memory | the condition's limit on the server's cgroup, what the kernel caches for it included, and as much for memory and swap together. What each used of it is in every row (`cgroup`) |
+| Isolation | one level for every client: REPEATABLE READ, or `--isolation READ-COMMITTED` |
+| A commit | on the device before it is answered, and whole after a power cut. InnoDB keeps its doublewrite buffer and page checksums; a server's binary log beside the engine is synced too |
+
+A cache's size, a log's, or how much is written in the background is a setting: each
+engine is to have its best within these terms.
+
+**What still differs**, and no setting here makes alike:
+
+- At REPEATABLE READ InnoDB locks the gaps between rows for a locking read or a write
+  by a range, and MySup does not. sysbench's writes are by whole primary keys, where
+  InnoDB locks no gap but for a row that is not there. At READ COMMITTED neither does.
+- InnoDB checks a page each time it reads it from the disk. supdb checks a block the
+  first time after it opens the file: what the disk returns wrong later is not caught.
+- InnoDB does not take all of the 1 GiB unless its buffer pool is made larger than the
+  condition's `cache`; MySup reads through the kernel's page cache and always does.
+
+Runs before 2026-12-31 have no `held`, and in memory they had no limit: the arms used
+what they did. In the last of them, `runs/m4-final`, that was at the most 584 MiB for
+InnoDB and 760 MiB for MySup without a binary log.
+
 ## What a row holds
 
 One row per measured run. sysbench's own figures (transactions, queries,
