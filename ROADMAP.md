@@ -15,10 +15,28 @@ What is left to do. The milestones and why they stand in this order are in
        as the server ships it. That holds what it writes in the background to
        `innodb_io_capacity` 200, which is little for this disk. MySup's largest leads are
        writes past memory at four clients, where that would show.
+     - **What both get has to be the same before any setting counts**: the machine and its
+       processors, the memory, one sync before a commit is answered, the isolation level, what
+       a crash may lose. Where that stands on 2026-12-31:
+       - Memory: past memory both servers are held to 1 GiB. InnoDB's settings use at the most
+         777 MiB of it; MySup reads through the kernel's page cache and fills all of it. So
+         MySup has about a quarter more. InnoDB's cache has to grow until it uses its limit too.
+         In memory no limit is set at all, and one is needed.
+       - Isolation: both run at REPEATABLE READ, but MySup takes no gap locks there, so InnoDB
+         does more and promises more. Both are to run at READ COMMITTED as well, where InnoDB
+         takes none for these statements either.
+       - Damage on the disk: InnoDB checks a page each time it reads it from there. supdb
+         checks once after it opens a file, and a page the disk returns wrong later is not
+         caught. What InnoDB's checks cost has to be measured, and the difference said.
+       - A commit is on the device before it is answered, in both, and InnoDB keeps its
+         doublewrite buffer. That stays, whatever turning it off would gain.
+       - A larger InnoDB log puts off writing pages. So a run has to go on until the log has
+         filled, and how long each takes to start after a crash belongs beside it.
      - To do: tune the cache, the flushing and the size of the log for each condition, say what
        was tried, and take InnoDB's best. MyRocks compressed, as its users run it: the
        harness has it. It is there to compare with. The goal stays against InnoDB alone.
-     - Done when every figure in the post is against that InnoDB.
+     - Done when every figure in the post is against that InnoDB, and the harness writes down
+       what each server was held to and what it used, and refuses a run where they differ.
   2. **The slowest answers beside the throughput.** The 99th percentile of every run is
      recorded, and nothing is said of it.
      - Now, in [`tables/m4-final.md`](docs/tables/m4-final.md): past memory MySup's is lower in
