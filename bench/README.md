@@ -330,7 +330,9 @@ server started inside a memory cgroup of its own, under the condition's
 limit. Where the table fits in the cache it is read through once on each
 index. Then, per workload: a warm-up run of the workload itself, and `--reps`
 measured runs of `--time` seconds. The cell after one that writes starts from
-the snapshot again, so each test sees the table as loaded.
+the snapshot again, so each test sees the table as loaded. The copy is removed
+when its arm is done, so the disk holds every arm's snapshot and one copy;
+by turns it holds a copy of each.
 
 **What was written.** After a write cell the table has to hold as many rows as
 sysbench's own count of transactions says, and the same ids and values of `k`

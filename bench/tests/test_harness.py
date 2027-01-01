@@ -450,6 +450,39 @@ class SameTerms(unittest.TestCase):
                 [("transaction-isolation", "REPEATABLE-READ")])
 
 
+class OneCopyAtATime(unittest.TestCase):
+    """A run has one arm's working copy on the disk at a time: three of them
+    filled it on 2027-01-01, InnoDB's with a log of 8 GiB in it."""
+
+    def test_an_arm_s_copy_is_gone_before_the_next_arm_starts(self):
+        from unittest import mock
+        from mysupbench.run import Run
+        for how in ("measure", "writes"):
+            on_disk, most, started = set(), [0], []
+            insts = {}
+
+            def start(inst, arm, restore):
+                on_disk.add(arm)
+                started.append(arm)
+                most[0] = max(most[0], len(on_disk))
+
+            for arm in ("innodb", "mysup", "myrocks"):
+                inst = insts[arm] = mock.Mock()
+                inst.discard.side_effect = \
+                    lambda arm=arm: on_disk.discard(arm)
+            run = mock.Mock(doc={"arms": {}})
+            run.prepare.side_effect = lambda arm: (insts[arm], {})
+            run.instance.side_effect = insts.get
+            run._start.side_effect = start
+            if how == "measure":
+                for arm in insts:
+                    Run.measure(run, arm, [("sum100", 1), ("sum100", 4)])
+            else:
+                Run.writes(run, list(insts), [("oltp_insert", 1)])
+            self.assertEqual(started, list(insts), how)
+            self.assertEqual((most[0], on_disk), (1, set()), how)
+
+
 class DiskHeldBack(unittest.TestCase):
     """What tells a pass in which the disk held an engine back, by a run in
     which it did in two passes of three."""

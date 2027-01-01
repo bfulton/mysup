@@ -376,6 +376,8 @@ class Run:
             raise
         inst.stop()
         inst.cgroup.destroy()
+        if engine != "blackhole":
+            inst.discard()
 
     def writes(self, arms, cells, pass_no=0):
         """The cells that write, each from the loaded table and a server
