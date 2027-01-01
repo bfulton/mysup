@@ -450,6 +450,30 @@ class SameTerms(unittest.TestCase):
                 [("transaction-isolation", "REPEATABLE-READ")])
 
 
+class DiskHeldBack(unittest.TestCase):
+    """What tells a pass in which the disk held an engine back, by a run in
+    which it did in two passes of three."""
+
+    def test_the_time_of_a_write_is_kept_for_each_pass(self):
+        import json
+        path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "runs", "m4-final", "limit",
+            "20261230T021410Z-33920b8.json")
+        with open(path) as f:
+            cells = report.cells_of([json.load(f)])
+        key = ("oltp_update_index", 4)
+        innodb, mysup = (cells[("limit", a) + key] for a in ("innodb",
+                                                             "mysup"))
+        self.assertEqual([round(x, 1) for x in
+                          innodb.write_ms_by_pass.values()], [3.5, 4.0, 0.7])
+        self.assertTrue(all(x < 0.1 for x in mysup.write_ms_by_pass.values()))
+        self.assertAlmostEqual(innodb.writes_per_tx, 2.15, places=1)
+        lines = report.write_table(cells, "limit").splitlines()
+        row, = (x for x in lines if x.startswith(
+            "| oltp_update_index | 4 | InnoDB | "))
+        self.assertIn("| 3.52, 3.97, 0.65 |", row)
+
+
 class OneTableManySettings(unittest.TestCase):
     """An arm that differs from MySup's default by one of supdb's options
     opens the default arm's table under a limit, so the option is the only

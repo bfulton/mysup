@@ -150,16 +150,23 @@ class Cell:
         # it is on the CPU sending it and again collecting it.
         self.disk_wait_us = min(self.read_wait_us, self.off_cpu_us)
         self.write_kb = sum(r["block"]["write_sectors"] for r in rs) / q / 2
+        self.writes_per_tx = sum(r["block"]["write_ios"] for r in rs) / tx
         self.flushes = sum(r["block"]["flush_ios"] for r in rs) / tx
         self.peak = max(r["cgroup"]["peak"] for r in rs)
         self.p99_ms = statistics.median(r["lat_p99_ms"] for r in rs)
         self.errors = sum(r["ignored_errors"] for r in rs)
         self.passes = sorted({r.get("pass", 0) for r in rs})
         self.by_pass = {}
+        # What the disk took for a write, which tells the passes its limit on
+        # random writes was met in from the others (docs/m5.md).
+        self.write_ms_by_pass = {}
         for p in self.passes:
             mine = [r for r in rs if r.get("pass", 0) == p]
             xs = [x for r in mine for x in r["tps_by_second"]]
             self.by_pass[p] = statistics.median(xs)
+            self.write_ms_by_pass[p] = (
+                sum(r["block"]["write_ms"] for r in mine)
+                / max(1, sum(r["block"]["write_ios"] for r in mine)))
             self.rate_by_pass[p] = (
                 sum(r["transactions"] for r in mine)
                 / sum(r["seconds"] for r in mine)
@@ -308,12 +315,15 @@ def write_table(cells, cond):
             w, t, plan.ARMS[a]["title"], f"{cell.tps_total:.0f}", us(wall),
             us(cell.cpu_us_total * k), us(cell.client_us * k),
             us(wall - cpu), f"{cell.flushes:.2f}",
-            f"{cell.write_kb * k:.1f}", cell.errors])
+            f"{cell.write_kb * k:.1f}", f"{cell.writes_per_tx:.2f}",
+            ", ".join(f"{ms:.2f}" for ms in cell.write_ms_by_pass.values()),
+            cell.errors])
     if not rows:
         return None
     return table(["Test", "Threads", "Arm", "tps", "Thread time per event",
                   "Server CPU", "Client CPU", "Neither (waiting)",
                   "Device flushes per event", "KiB written per event",
+                  "Disk writes per event", "Disk ms per write, by pass",
                   "Errors sysbench retried"], rows)
 
 

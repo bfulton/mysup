@@ -4,7 +4,7 @@ Drawn from the rows under `bench/runs/m3-long/` by `python3 -m mysupbench report
 
 ## Under the memory limit
 
-16,000,000 rows, engine cache 640 MiB, memory limit 1 GiB.
+16,000,000 rows, engine cache 640 MiB, memory limit 1 GiB, REPEATABLE-READ.
 
 ### Server CPU per query, one client thread
 
@@ -38,12 +38,12 @@ In the order the cells ran. The cells of a pass share one server start, so the c
 
 Whole-run means per event.
 
-| Test | Threads | Arm | tps | Thread time per event | Server CPU | Client CPU | Neither (waiting) | Device flushes per event | KiB written per event | Errors sysbench retried |
-|---|---|---|---|---|---|---|---|---|---|---|
-| oltp_write_only | 4 | InnoDB | 1812 | 2.21 ms | 434.6 µs | 100.5 µs | 1.67 ms | 0.00 | 110.2 | 0 |
-| oltp_write_only | 4 | MySup | 4842 | 826.1 µs | 394.8 µs | 103.1 µs | 328.2 µs | 0.00 | 25.0 | 0 |
-| oltp_update_non_index | 4 | InnoDB | 6585 | 607.5 µs | 105.5 µs | 20.1 µs | 481.9 µs | 0.00 | 32.7 | 0 |
-| oltp_update_non_index | 4 | MySup | 15437 | 259.1 µs | 109.4 µs | 20.5 µs | 129.2 µs | 0.00 | 8.1 | 0 |
+| Test | Threads | Arm | tps | Thread time per event | Server CPU | Client CPU | Neither (waiting) | Device flushes per event | KiB written per event | Disk writes per event | Disk ms per write, by pass | Errors sysbench retried |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| oltp_write_only | 4 | InnoDB | 1812 | 2.21 ms | 434.6 µs | 100.5 µs | 1.67 ms | 0.00 | 110.2 | 4.13 | 4.58 | 0 |
+| oltp_write_only | 4 | MySup | 4842 | 826.1 µs | 394.8 µs | 103.1 µs | 328.2 µs | 0.00 | 25.0 | 1.02 | 0.10 | 0 |
+| oltp_update_non_index | 4 | InnoDB | 6585 | 607.5 µs | 105.5 µs | 20.1 µs | 481.9 µs | 0.00 | 32.7 | 1.64 | 3.01 | 0 |
+| oltp_update_non_index | 4 | MySup | 15437 | 259.1 µs | 109.4 µs | 20.5 µs | 129.2 µs | 0.00 | 8.1 | 0.73 | 0.06 | 0 |
 
 ### Every cell
 

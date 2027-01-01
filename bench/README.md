@@ -377,7 +377,7 @@ reads it from the started servers and from the kernel, writes it down with each 
 | Machine | the same processors, disk and files; the arms take turns |
 | Memory | the condition's limit on the server's cgroup, what the kernel caches for it included, and as much for memory and swap together. What each used of it is in every row (`cgroup`) |
 | Isolation | one level for every client: REPEATABLE READ, or `--isolation READ-COMMITTED` |
-| A commit | on the device before it is answered, and whole after a power cut. InnoDB keeps its doublewrite buffer and page checksums; a server's binary log beside the engine is synced too |
+| A commit | on the device before it is answered, and whole after a power cut. InnoDB keeps its doublewrite buffer and page checksums; a server's binary log beside the engine is synced too. The file system of this machine is mounted without barriers: for every engine a sync is a write to the virtual disk, which is not asked to flush what it holds |
 
 A cache's size, a log's, or how much is written in the background is a setting: each
 engine is to have its best within these terms.
@@ -517,7 +517,9 @@ Beyond those in the brief:
 - This machine's disk takes random writes at full speed for a few seconds
   after a rest and at a tenth of that from then on, in swings of about 50 s,
   and a log's writes wait behind them. A test past memory that writes has to
-  run until that is spent, and then for whole swings. `tools/diskwrites.c`
+  run until that is spent, and then for whole swings. The tables have what
+  the disk took for a write in each pass: above 2 ms it held the engine back.
+  `tools/diskwrites.c`
   measures it, and `docs/m5.md` has the figures.
 - `strace -p` stops the server at every system call, traced or not. Times
   it reports are longer than the same calls untraced.
