@@ -850,6 +850,61 @@ fn a_long_run_is_folded_now_and_then() {
     assert_eq!(home.rows(&table).len(), N as usize - 8_000);
 }
 
+/// Rows that are inserted leave nothing to clear away. So the runs they come to are
+/// seldom looked at, and one that only grows is folded all the same. A row that moves
+/// leaves records behind.
+#[test]
+fn a_run_is_looked_at_as_its_rows_come_and_go() {
+    const N: u32 = 6_400;
+    let home = Home::new("come-and-go");
+    let table = home.small("t");
+    // A run of its own in the one index, all in one run in the other.
+    let row = |id: u32| Small { id, k: id as u16, g: 0, pay: 1 };
+    let handle = Handle::default();
+    let records = |row: Small, i| {
+        home.store.handle(&handle).unwrap().count(&row.run(&table, i)).unwrap()
+    };
+    let folds = || home.store.folds.load(Ordering::Relaxed);
+    let mut trans = trans_of(&home);
+    trans.dice = 1;
+    for id in 0..N {
+        trans.begin(Isolation::Committed, false, usize::MAX);
+        row(id).insert(&mut trans, &table, NOW).unwrap();
+        trans.commit().unwrap();
+    }
+    // One in 64 of the 12,800 entries.
+    let looked = trans.read_whole;
+    assert!((120..280).contains(&looked), "{looked}");
+    let long = records(row(0), 2);
+    assert!(folds() >= 4 && long < u64::from(N) / 3, "{} {long}", folds());
+
+    // Those noted stand for the others: what one transaction has made that long
+    // is folded with it.
+    let before = folds();
+    trans.begin(Isolation::Committed, false, usize::MAX);
+    for id in N..N + 4_000 {
+        row(id).insert(&mut trans, &table, NOW).unwrap();
+    }
+    trans.commit().unwrap();
+    assert_eq!((folds() - before, records(row(0), 2)), (1, 1));
+
+    // One in eight of the 3,200 entries of a row that goes to and fro.
+    let (looked, mut longest) = (trans.read_whole, 0);
+    for n in 0..1_600 {
+        trans.begin(Isolation::Committed, false, usize::MAX);
+        let mut out = [0; IMAGE];
+        let want = Want { lock: Some(Mode::Exclusive), most: NOW, skip: false };
+        assert_eq!(trans.get(1, &table, &key(&table, 0), &want, &mut out), Ok(true));
+        let to = Small { k: 1 - (n % 2) as u16, ..row(0) };
+        Small::read(&out).update(&to, &mut trans, &table, NOW).unwrap();
+        trans.commit().unwrap();
+        longest = records(to, 1).max(longest);
+    }
+    let looked = trans.read_whole - looked;
+    assert!((300..500).contains(&looked), "{looked}");
+    assert!(longest < 80, "{longest}");
+}
+
 fn trans_of(home: &Home) -> Trans {
     let mut trans = home.trans();
     trans.begin(Isolation::Repeatable, false, usize::MAX);

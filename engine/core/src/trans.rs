@@ -138,8 +138,9 @@ pub struct Trans {
     promise: Option<Promise>,
     /// It is not prepared, and its commit is in the line already.
     queued: bool,
-    /// Runs that grew, to be looked at before the commit.
-    grown: Vec<(Key, usize)>,
+    /// Runs that grew, to be looked at before the commit: the length of the names
+    /// in them, and how many changes each that is noted stands for.
+    grown: Vec<(Key, usize, u32)>,
     /// How many runs were read whole to see whether they want a fold.
     #[cfg(test)]
     read_whole: usize,
@@ -156,10 +157,15 @@ pub struct Trans {
 
 /// What a lock takes, roughly: its key here, its key and its owner there.
 const LOCK: usize = 128;
-/// One change in so many is followed by a look at how the run has grown.
+/// One change in so many is followed by a look at how the run has grown, where
+/// a row leaves it or comes to it from another: of such a row it keeps records
+/// that say nothing any more.
 const LOOKS: u32 = 8;
-/// Records of a run that is looked at each of those times.
-const EACH_TIME: u64 = 64;
+/// And where the row is a new one. That leaves nothing to clear away, and where
+/// the table is larger than memory a look is a read from the disk.
+const LOOKS_INSERTED: u32 = 64;
+/// Records that are passed over in a look for each change, at most.
+const EACH_TIME: u64 = 8;
 
 fn roll(dice: &mut u32) -> u32 {
     *dice ^= *dice << 13;
@@ -974,7 +980,7 @@ impl Trans {
         let mut runs = runs;
         for index in &table.indexes[1..] {
             let (run, rest) = runs.split_at(index.key_len());
-            self.entry(run, name, true);
+            self.entry(run, name, true, LOOKS_INSERTED);
             runs = rest;
         }
         if copying {
@@ -1034,8 +1040,8 @@ impl Trans {
             }
             let (old, rest) = runs.split_at(index.key_len());
             let (new, rest) = rest.split_at(index.key_len());
-            self.entry(old, &key[skip..], false);
-            self.entry(new, &new_key.unwrap_or(key)[skip..], true);
+            self.entry(old, &key[skip..], false, LOOKS);
+            self.entry(new, &new_key.unwrap_or(key)[skip..], true, LOOKS);
             runs = rest;
         }
         Ok(())
@@ -1054,7 +1060,7 @@ impl Trans {
         let mut runs = runs;
         for index in &table.indexes[1..] {
             let (run, rest) = runs.split_at(index.key_len());
-            self.entry(run, name, false);
+            self.entry(run, name, false, LOOKS);
             runs = rest;
         }
         Ok(())
@@ -1115,10 +1121,12 @@ impl Trans {
         }
     }
 
-    fn entry(&mut self, run: &[u8], name: &[u8], has: bool) {
+    /// A row in the run or out of it, and the run noted to be looked at one time
+    /// in `looks`.
+    fn entry(&mut self, run: &[u8], name: &[u8], has: bool, looks: u32) {
         self.work.buffer.set_entry(run, name, has);
-        if roll(&mut self.dice).is_multiple_of(LOOKS) {
-            self.grown.push((Key::new(run), name.len()));
+        if roll(&mut self.dice).is_multiple_of(looks) {
+            self.grown.push((Key::new(run), name.len(), looks));
         }
     }
 
@@ -1133,7 +1141,8 @@ impl Trans {
         let mut grown = std::mem::take(&mut self.grown);
         grown.sort_unstable();
         for noted in grown.chunk_by(|a, b| a.0 == b.0) {
-            let (key, width) = &noted[0];
+            let (key, width, _) = &noted[0];
+            let changes: u64 = noted.iter().map(|(.., looks)| u64::from(*looks)).sum();
             let roll = u64::from(roll(&mut self.dice));
             let Ok(now) = self.store.handle(&self.now) else {
                 break;
@@ -1141,7 +1150,7 @@ impl Trans {
             let Ok(records) = now.count(key) else {
                 continue;
             };
-            if roll % records.max(1) >= noted.len() as u64 * EACH_TIME {
+            if roll % records.max(1) >= changes * EACH_TIME {
                 continue;
             }
             #[cfg(test)]
@@ -1149,7 +1158,7 @@ impl Trans {
                 self.read_whole += 1;
             }
             // What this transaction is about to write to it, roughly.
-            let own = (noted.len() - 1) * LOOKS as usize + 1;
+            let own = changes as usize - noted[noted.len() - 1].2 as usize + 1;
             let mut run = Grown { folded: 0, loose: own };
             if now.read_all(key, |record| run.add(record, *width)).is_ok() && run.wants_fold() {
                 self.work.folds.push((key.clone(), *width));
