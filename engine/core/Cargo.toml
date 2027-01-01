@@ -14,12 +14,12 @@ crate-type = ["staticlib"]
 # `claude/reads-past-memory`, which is its main at 15b5e3a39, the scans' asks for
 # their pages, what many reader handles share of a store, and thin pieces merged
 # with each other, not merged into main yet. bench/supdbrows measured bbe924f.
-supdb = { git = "https://github.com/bfulton/supdb", rev = "9942100053dc6ea7573d836074a5cc3dfe72c10c" }
+supdb = { git = "https://github.com/bfulton/supdb", rev = "82bd1ff3e5c4eb90805d64c1eb7f50a3414562fb" }
 libc = "0.2"
 
 # With the seams by which its own tests have a sync or a write fail.
 [dev-dependencies]
-supdb = { git = "https://github.com/bfulton/supdb", rev = "9942100053dc6ea7573d836074a5cc3dfe72c10c", features = ["testing"] }
+supdb = { git = "https://github.com/bfulton/supdb", rev = "82bd1ff3e5c4eb90805d64c1eb7f50a3414562fb", features = ["testing"] }
 
 # Set by the build of `power`, which has these sources in it.
 [lints.rust]
