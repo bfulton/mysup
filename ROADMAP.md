@@ -48,12 +48,15 @@ What is left to do. The milestones and why they stand in this order are in
      - Done when every figure in the post is against that InnoDB.
   2. **The slowest answers beside the throughput.** The 99th percentile of every run is
      recorded, and nothing is said of it.
-     - Now, in [`tables/m4-final.md`](docs/tables/m4-final.md): past memory MySup's is lower in
-       every write test and in all reads but the single row, where it is 3% to 5% higher. In
-       memory at four clients, with both logs inside, it is higher in three of the five
-       write tests, by 36% to 62%. Those are three runs each, minutes apart.
-     - To do: measure it by turns, as the throughput was, find what the waits are, and look at
-       the worst seconds as well: supdb merges files while it is written to.
+     - Now: in memory and without a log MySup's is 10% to 15% higher where four clients each write one
+       row, and level or lower in the mixed tests, by turns
+       ([`docs/m5.md`](docs/m5.md#in-memory-against-that-innodb)). Past memory it is lower in
+       every write test and in all reads but the single row, where it is 3% to 5% higher, and in
+       memory at four clients with both logs inside it is higher in three of the five write
+       tests, by 36% to 62% ([`tables/m4-final.md`](docs/tables/m4-final.md)). Those two are three runs
+       each, minutes apart.
+     - To do: the rest by turns too, which the harness now shows; find what the waits are, and
+       look at the worst seconds as well: supdb merges files while it is written to.
      - Done when each throughput in the post has its 99th percentile beside it, and a loss
        is explained or gone.
   3. **Hours, not seconds.** Merging, purging and a disk that slows down show late.

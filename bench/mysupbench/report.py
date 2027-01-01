@@ -705,32 +705,35 @@ def turns_of(docs, cond):
                   for key, rounds in cells.items()}
 
 
-def turns_table(turns):
+# What of two arms' turns is set side by side: its name, where it is in a
+# row, and how it is shown.
+RATE = ("tps", lambda r: r["transactions"] / r["seconds"], ".0f")
+SLOWEST = ("p99 ms", lambda r: r["lat_p99_ms"], ".2f")
+
+
+def turns_table(turns, what=RATE):
     """MySup beside each arm it took turns with, or the first arm where
     MySup's default is not among them."""
+    name, of, shown = what
     arms, cells = turns
     one = "mysup" if "mysup" in arms else arms[0]
     others = [a for a in arms if a != one]
     title = {a: plan.ARMS[a]["title"] for a in arms}
-
-    def tps(r):
-        return r["transactions"] / r["seconds"]
     rows = []
     for (w, t), rounds in cells.items():
         if len(rounds) < 3:
             continue
         row = [w, t, len(rounds)]
-        row += [f"{statistics.fmean(tps(x[a]) for x in rounds):.0f}"
+        row += [f"{statistics.fmean(of(x[a]) for x in rounds):{shown}}"
                 for a in [one] + others]
         for a in others:
-            mid, lo, hi = interval([tps(x[one]) / tps(x[a])
-                                    for x in rounds])
+            mid, lo, hi = interval([of(x[one]) / of(x[a]) for x in rounds])
             row.append(f"{mid - 1:+.1%} [{lo - 1:+.1%}, {hi - 1:+.1%}]")
         rows.append(row)
     if not rows:
         return None
     return table(["Test", "Threads", "Rounds"]
-                 + [f"{title[a]} tps" for a in [one] + others]
+                 + [f"{title[a]} {name}" for a in [one] + others]
                  + [f"{title[one]} against {title[a]}" for a in others],
                  rows)
 
@@ -1086,6 +1089,9 @@ def main_report(args):
                        "the mean of the runs; the ratios are the geometric "
                        "mean of the rounds' own, with its 95% interval.\n")
             out.append(t + "\n")
+            out.append("The 99th percentile of a transaction's time in each "
+                       "of those runs, in the same way; lower is better:\n")
+            out.append(turns_table(turns, SLOWEST) + "\n")
             out.append("Where a query's time goes in those runs, per "
                        "query:\n")
             out.append(turns_split_table(turns) + "\n")

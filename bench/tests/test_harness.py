@@ -698,14 +698,15 @@ class ByTurns(unittest.TestCase):
         self.assertAlmostEqual(0.25 - math.log(lo), 2.5706 * 0.076376, 3)
 
     def test_a_host_that_halves_moves_no_ratio(self):
-        from mysupbench.report import turns_of, turns_table
+        from mysupbench.report import SLOWEST, turns_of, turns_table
         rows = []
         for rnd in range(6):
             slow = 2 if rnd % 2 else 1
-            for arm, tps in (("innodb", 100), ("mysup", 120)):
+            for arm, tps, p99 in (("innodb", 100, 0.5), ("mysup", 120, 0.4)):
                 rows.append({"arm": arm, "workload": "sum100", "threads": 1,
                              "seq": 0, "pass": 0, "rep": rnd, "seconds": 5,
-                             "transactions": 5 * tps // slow})
+                             "transactions": 5 * tps // slow,
+                             "lat_p99_ms": p99 * slow})
         doc = {"condition": "limit", "rows": rows,
                "turns": {"arms": ["innodb", "mysup"]}}
         self.assertIsNone(turns_of([dict(doc, turns=None)], "limit"))
@@ -714,6 +715,10 @@ class ByTurns(unittest.TestCase):
         text = turns_table(turns_of([doc], "limit"))
         self.assertIn("| sum100 | 1 | 6 | 90 | 75 "
                       "| +20.0% [+20.0%, +20.0%] |", text)
+        text = turns_table(turns_of([doc], "limit"), SLOWEST)
+        self.assertIn("| MySup p99 ms | InnoDB p99 ms |", text)
+        self.assertIn("| sum100 | 1 | 6 | 0.60 | 0.75 "
+                      "| -20.0% [-20.0%, -20.0%] |", text)
 
 
 class Controller(unittest.TestCase):
