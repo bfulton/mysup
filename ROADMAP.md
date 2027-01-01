@@ -30,8 +30,8 @@ What is left to do. The milestones and why they stand in this order are in
          take none either.
        - Damage on the disk: InnoDB checks a page each time it reads it from there. supdb
          checks once after it opens a file, and a page the disk returns wrong later is not
-         caught. In the read tests InnoDB's checks are 1% to 3% of its CPU. In the write
-         tests that is to be measured, and the difference said beside the results.
+         caught. InnoDB's checks are 1% to 3% of its CPU in the read tests and 0.1% to 1.4%
+         in the write tests, so they decide no result; the post has to say that they differ.
        - A commit is on the device before it is answered, in both, and InnoDB keeps its
          doublewrite buffer. That stays, whatever turning it off would gain.
        - A larger InnoDB log puts off writing pages. So a run has to go on until the log has

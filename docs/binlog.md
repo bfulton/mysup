@@ -249,8 +249,9 @@ What did not help, and was not kept:
 
 - **Letting the next group commit while the last one syncs**: 20% slower at four
   clients. The groups got smaller and the syncs more.
-- **supdb's log written past the page cache**: between 1% slower and 5% faster, which is
-  within what two runs differ by.
+- **supdb's log written past the page cache**: between 1% slower and 5% faster, in a trial too
+  short to tell them apart. A longer one without the binary log had it
+  [about 3% faster at inserts](m5.md#why-inserts-are-behind).
 - **Writing memory out at 128 MiB instead of 32**: updates 6% slower, inserts 12% faster.
 - **Keeping the events only in supdb's write-ahead log**, as RocksDB lets one do. It would
   save the copy in memory and its way to a file, which is 3 of about 94 µs of CPU.

@@ -420,7 +420,10 @@ write to a block, which a server pays once in its life and a short run would pay
   first time after it opens the file: what the disk returns wrong later is not caught.
   In the read tests that go to the disk the checksum (`crc32_avx512`) is 1.0% to 3.1% of
   the CPU samples of InnoDB's server, by the profiles in `runs/m1`, `runs/m2-kernel` and
-  `runs/supdb/innodb`. What it is in the write tests has not been looked at.
+  `runs/supdb/innodb`. In the write tests past memory it is less of a transaction: 1.1% in
+  `oltp_update_index` and 1.4% in `oltp_write_only` by four clients, 3.6 of 336 µs and 8.7 of
+  633 µs, and below 0.2% in `oltp_insert` (profiles of 2027-01-01, by the addresses of the
+  checksum's instructions: this server comes without names). So it decides none of them.
 - InnoDB takes what its buffer pool and the rest of the server need, up to 1,007 MiB of
   the 1 GiB with the pool it is given past memory, and 780 MiB in runs before 2027-01-01.
   MySup reads through the kernel's page cache and always takes all.
