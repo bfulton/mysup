@@ -134,6 +134,15 @@ INNODB_RUNNING = {"limit": [
     ("innodb_adaptive_flushing_lwm", 70),
 ]}
 
+# MyRocks' write buffers come on top of its block cache, and have no bound of
+# their own: with the cache its table was loaded with, the limit had the kernel
+# kill it in the first of the write tests. The two together are to fit, and a
+# larger cache left too little for the rest of the server (docs/m5.md).
+MYROCKS_RUNNING = {"limit": [
+    ("rocksdb_block_cache_size", 448 * MIB),
+    ("rocksdb_db_write_buffer_size", 256 * MIB),
+]}
+
 # The server's binary log, on the device before a commit is answered: a
 # primary that loses nothing. Row events, since MySup writes no others.
 BINLOG = [("log-bin", "binlog"), ("sync_binlog", 1),
@@ -186,6 +195,7 @@ ARMS = {
             ("rocksdb_flush_log_at_trx_commit", 1),
             ("rocksdb_default_cf_options", MYROCKS_CF),
         ],
+        "running": MYROCKS_RUNNING,
     },
     # MyRocks as the server ships it: the arm the brief measured. Kept to
     # tie this harness to those numbers and to show what the tuned arm

@@ -437,6 +437,20 @@ class SameTerms(unittest.TestCase):
                 [k for k, _ in plan.running_settings(arm, "mem", level)],
                 ["transaction-isolation"])
 
+    def test_what_myrocks_may_take_leaves_room_under_the_limit(self):
+        cond = plan.CONDITIONS["limit"]
+        given = dict(plan.running_settings("myrocks", "limit", cond))
+        self.assertEqual(set(given), {
+            "transaction-isolation", "rocksdb_block_cache_size",
+            "rocksdb_db_write_buffer_size"})
+        taken = given["rocksdb_block_cache_size"] + \
+            given["rocksdb_db_write_buffer_size"]
+        self.assertLess(taken, 3 / 4 * cond["limit"])
+        # In memory it has room for both.
+        self.assertEqual(
+            [k for k, _ in plan.running_settings("myrocks", "mem", cond)],
+            ["transaction-isolation"])
+
     def test_an_arm_may_be_given_more_under_one_condition(self):
         from unittest import mock
         level = {"isolation": "REPEATABLE-READ"}

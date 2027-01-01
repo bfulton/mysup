@@ -386,16 +386,14 @@ impl Store {
         .map_err(text)?;
         // All that the log held is in memory now, and would be again at the next
         // start, with what is written until then: a server killed for the memory
-        // it took would be killed at every start.
-        if let Err(e) = db.flush() {
-            // For want of room on the disk, most likely. It goes on in memory.
+        // it took would be killed at every start. So it goes to the files at once.
+        // Not by `flush`, which has every part of the store merged anew that
+        // anything was written to since its last merge: after a crash, all of it.
+        if let Err(e) = db.seal() {
+            // It stays in memory and in the log. Where supdb cannot go on, the next
+            // commit hears that again, and opens the store anew.
             let what = format!("what the log held could not be written out: {e}");
             host.log(Level::Warning, &what);
-            drop(db);
-            db = patiently(open).map_err(text)?;
-            // It may have come from the kernel's memory and not be on the
-            // device, and whoever reads it from here on relies on it.
-            db.sync().map_err(text)?;
         }
         match one(&db, dict::VERSION)?.as_deref().map(dict::word) {
             Some(Some(dict::FORMAT)) => {}

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use super::*;
@@ -107,9 +108,18 @@ fn unsealed(home: &Home) -> usize {
     home.store.with_template(|reader| reader.unsealed_keys()).unwrap()
 }
 
+/// Until supdb has nothing in memory only, with nobody writing.
+fn sealed(home: &Home) {
+    let began = Instant::now();
+    while unsealed(home) > 0 {
+        assert!(began.elapsed() < LONG, "{} keys in memory", unsealed(home));
+        std::thread::sleep(QUIET);
+    }
+}
+
 /// A server that was killed for its memory is not killed for it at every start.
 #[test]
-fn what_the_log_held_is_written_out_at_the_open() {
+fn what_the_log_held_is_written_out_from_the_open_on() {
     let mut home = Home::new("recovered");
     home.small("t");
     for turn in 0..3 {
@@ -117,13 +127,13 @@ fn what_the_log_held_is_written_out_at_the_open() {
         fill(&home, &t, turn * 100..(turn + 1) * 100);
         assert!(unsealed(&home) > 0, "nothing is in memory, so this shows nothing");
         home.again(true);
-        assert_eq!(unsealed(&home), 0, "turn {turn}");
+        sealed(&home);
         assert_eq!(home.rows(&t).len(), (turn as usize + 1) * 100);
     }
 }
 
 /// Which can fail, for want of room say. The store goes on with it in memory, and
-/// the first commit after that has nothing to do with it.
+/// the commit that hears of it is made all the same.
 #[test]
 fn a_start_goes_on_where_the_log_cannot_be_written_out() {
     let mut home = Home::new("stuck");
@@ -134,15 +144,81 @@ fn a_start_goes_on_where_the_log_cannot_be_written_out() {
     let segment = |n| home.dir.join(format!("seal-{n:08}.tmp"));
     let taken: Vec<PathBuf> = (0..10).map(segment).collect();
     taken.iter().for_each(|dir| std::fs::create_dir(dir).unwrap());
-    assert_eq!(home.told.0.lock().unwrap().len(), 0);
     home.store = Store::open(&home.dir, options(), home.told.clone()).unwrap();
-    let told = std::mem::take(&mut *home.told.0.lock().unwrap());
-    assert!(told.len() == 1 && told[0].1.contains("could not be written out"), "{told:?}");
-    assert!(unsealed(&home) > 0);
-    taken.iter().for_each(|dir| std::fs::remove_dir(dir).unwrap());
     let t = home.store.table("t").unwrap();
-    fill(&home, &t, 100..200);
-    assert_eq!((home.store.reopened(), home.rows(&t).len()), (0, 200));
+    let (mut rows, began) = (100, Instant::now());
+    while home.store.reopened() == 0 {
+        assert!(began.elapsed() < LONG, "nothing failed");
+        fill(&home, &t, rows..rows + 1);
+        rows += 1;
+    }
+    assert!(unsealed(&home) >= 100);
+    taken.iter().for_each(|dir| std::fs::remove_dir(dir).unwrap());
+    fill(&home, &t, rows..rows + 100);
+    assert_eq!((home.store.reopened(), home.rows(&t).len()), (1, rows as usize + 100));
+}
+
+/// For the next start to have nothing to read from the log.
+#[test]
+fn a_stop_writes_out_what_is_in_memory() {
+    let home = Home::new("stopped");
+    fill(&home, &home.small("t"), 0..100);
+    assert!(unsealed(&home) > 0, "nothing is in memory, so this shows nothing");
+    home.store.close().unwrap();
+    let db = Db::open(&home.dir, options()).unwrap();
+    assert_eq!(db.reader().unwrap().unsealed_keys(), 0);
+}
+
+/// Where it cannot, it says so, and the log has it all.
+#[test]
+fn a_stop_that_cannot_write_out_loses_nothing() {
+    for turn in 0..3 {
+        let mut home = Home::new("halted");
+        fill(&home, &home.small("t"), 0..100);
+        home.store.fault(|db| match turn {
+            0 => db.fail_next_seal_sync(),
+            1 => db.fail_next_landing(),
+            _ => db.fail_next_slot_sync(),
+        });
+        assert!(home.store.close().is_err(), "turn {turn}");
+        home.store = Store::open(&home.dir, options(), home.told.clone()).unwrap();
+        assert_eq!(home.rows(&home.store.table("t").unwrap()).len(), 100, "turn {turn}");
+    }
+}
+
+/// It would take as long as the store is large, for a few rows here and there.
+#[test]
+fn a_store_is_not_merged_for_being_stopped_or_started() {
+    let mut home = Home::new("partitions");
+    let t = home.small("t");
+    fill(&home, &t, 0..20_000);
+    home.store.settle().unwrap();
+    let partitions = |home: &Home| -> BTreeSet<String> {
+        let names = std::fs::read_dir(&home.dir).unwrap().map(|e| e.unwrap().file_name());
+        names.map(|n| n.into_string().unwrap()).filter(|n| n.starts_with("par-")).collect()
+    };
+    let there = partitions(&home);
+    assert!(there.len() > 3, "{there:?}");
+    for (turn, crash) in (1..).zip([true, false, true]) {
+        let t = home.store.table("t").unwrap();
+        let mut trans = home.trans();
+        trans.begin(Isolation::Repeatable, false, usize::MAX);
+        let mut out = [0; IMAGE];
+        let want = Want { lock: Some(Mode::Exclusive), most: LONG, skip: false };
+        for id in (0..20_000).step_by(50) {
+            assert!(trans.get(1, &t, &key(&t, id), &want, &mut out).unwrap());
+            let was = Small::read(&out);
+            was.update(&Small { pay: was.pay + 1, ..was }, &mut trans, &t, LONG).unwrap();
+        }
+        trans.commit().unwrap();
+        drop(trans);
+        home.again(crash);
+        sealed(&home);
+        // For any merge that was begun.
+        home.store.fault(|db| db.settle().unwrap());
+        assert_eq!(partitions(&home), there, "{}", if crash { "killed" } else { "stopped" });
+        assert_eq!(home.rows(&t)[&50].0.pay, 50 + turn);
+    }
 }
 
 /// Of a server's connections most are idle, and a reader keeps memory.
@@ -231,10 +307,7 @@ fn what_a_purge_deleted_is_written_out_once_nobody_commits() {
         kept_at_it
     });
     assert!(kept_at_it, "never at it for long enough");
-    while unsealed(&home) > 0 {
-        assert!(began.elapsed() < LONG, "{} keys in memory", unsealed(&home));
-        std::thread::sleep(QUIET);
-    }
+    sealed(&home);
     assert_eq!(home.rows(&stays).len(), 100);
     // A few are not worth it.
     home.small("few");
@@ -266,6 +339,7 @@ fn a_purge_goes_on_where_writing_out_fails() {
     let home = Home::new("unsealed");
     let stays = home.small("stays");
     fill(&home, &stays, 0..300);
+    let mut rows = 300;
     for turn in 0..9 {
         let goes = home.small("goes");
         fill(&home, &goes, 0..PURGE_HELD as u32);
@@ -281,12 +355,15 @@ fn a_purge_goes_on_where_writing_out_fails() {
             }
         }
         purged(&home);
+        // The next commit after that hears of it, and is made.
         let began = Instant::now();
         while home.store.reopened() == before {
             assert!(began.elapsed() < LONG, "turn {turn}: nothing failed");
-            std::thread::sleep(QUIET);
+            std::thread::sleep(QUIET * 2);
+            fill(&home, &stays, rows..rows + 1);
+            rows += 1;
         }
-        assert_eq!(home.rows(&stays).len(), 300, "turn {turn}");
+        assert_eq!(home.rows(&stays).len(), rows as usize, "turn {turn}");
         assert_eq!(strays(&home), Vec::<Vec<u8>>::new(), "turn {turn}");
     }
 }

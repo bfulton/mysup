@@ -73,7 +73,8 @@ pub(super) enum Job {
     Reach {
         sync: bool,
     },
-    /// What is in supdb's memory written out, to be merged in the background.
+    /// What is in supdb's memory on its way to the files. What comes of it the next
+    /// commit hears.
     Flush,
     /// Everything written out and merged.
     Settle,
@@ -860,23 +861,28 @@ impl Store {
     }
 
     fn rest(&self, writer: &mut Writer, job: &Job) -> Res<()> {
-        let db = writer.db.as_mut().ok_or(CLOSED)?;
         if let Job::Close = job {
-            return writer.db.take().unwrap().close().map_err(text);
+            // Not supdb's `close`, which is a `flush` first, with all the merging that
+            // comes of that (`Store::open`), and waits for it.
+            let mut db = writer.db.take().ok_or(CLOSED)?;
+            return db.seal().and_then(|()| db.settle()).map_err(text);
         }
+        let db = writer.db.as_mut().ok_or(CLOSED)?;
         let mut settle = || {
-            db.flush()?;
             if let Job::Flush = job {
-                return Ok(());
+                return db.seal();
             }
+            db.flush()?;
             db.settle()?;
             // Under `zpages=always` the compact form is built here; under the
             // other two this does nothing.
             db.zpages_settle()
         };
         let Err(e) = settle() else {
-            // On the device, with everything else.
-            writer.paid();
+            if let Job::Settle = job {
+                // On the device, with everything else.
+                writer.paid();
+            }
             return Ok(());
         };
         if e.kind() == ErrorKind::Kept {
