@@ -514,6 +514,11 @@ Beyond those in the brief:
 - The filesystem here is ext4 without a journal. An `fdatasync` after an
   append that grew the file still costs one more device write than one
   after an overwrite. `tools/logsync.py` measures it.
+- This machine's disk takes random writes at full speed for a few seconds
+  after a rest and at a tenth of that from then on, in swings of about 50 s,
+  and a log's writes wait behind them. A test past memory that writes has to
+  run until that is spent, and then for whole swings. `tools/diskwrites.c`
+  measures it, and `docs/m5.md` has the figures.
 - `strace -p` stops the server at every system call, traced or not. Times
   it reports are longer than the same calls untraced.
 - A prepared statement is optimized again at each execution, so the
@@ -522,8 +527,8 @@ Beyond those in the brief:
 
 ## Tools
 
-Small programs behind single claims in `docs/baselines.md`, kept so the
-claims can be checked:
+Small programs behind single claims in `docs/baselines.md` and, where said,
+elsewhere, kept so the claims can be checked:
 
 | | |
 |---|---|
@@ -531,6 +536,7 @@ claims can be checked:
 | `tools/logsync.py` | what a durable log write costs by how the log file is laid out |
 | `tools/tracesync.py` | each engine's write and sync calls per commit, under `strace` |
 | `tools/rocksmem.py` | MyRocks' memory under the limit, by allocator and cache size |
+| `tools/diskwrites.c` | how many writes a second the disk takes, and for how long (`docs/m5.md`) |
 | `tools/divelimit.py` | what InnoDB's row estimates cost it in `select_random_points`, by switching them off |
 
 ## supdb with no MySQL
