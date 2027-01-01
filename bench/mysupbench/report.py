@@ -160,6 +160,9 @@ class Cell:
         # What the disk took for a write, which tells the passes its limit on
         # random writes was met in from the others (docs/m5.md).
         self.write_ms_by_pass = {}
+        # What sysbench took of a CPU for an event. Its work for one is the
+        # same in every pass, so this tells how fast the machine was.
+        self.client_us_by_pass = {}
         for p in self.passes:
             mine = [r for r in rs if r.get("pass", 0) == p]
             xs = [x for r in mine for x in r["tps_by_second"]]
@@ -167,6 +170,10 @@ class Cell:
             self.write_ms_by_pass[p] = (
                 sum(r["block"]["write_ms"] for r in mine)
                 / max(1, sum(r["block"]["write_ios"] for r in mine)))
+            self.client_us_by_pass[p] = (
+                sum(r["client"]["utime_s"] + r["client"]["stime_s"]
+                    for r in mine)
+                / sum(r["transactions"] for r in mine) * 1e6)
             self.rate_by_pass[p] = (
                 sum(r["transactions"] for r in mine)
                 / sum(r["seconds"] for r in mine)
@@ -317,6 +324,7 @@ def write_table(cells, cond):
             us(wall - cpu), f"{cell.flushes:.2f}",
             f"{cell.write_kb * k:.1f}", f"{cell.writes_per_tx:.2f}",
             ", ".join(f"{ms:.2f}" for ms in cell.write_ms_by_pass.values()),
+            ", ".join(f"{x:.3g}" for x in cell.client_us_by_pass.values()),
             cell.errors])
     if not rows:
         return None
@@ -324,6 +332,7 @@ def write_table(cells, cond):
                   "Server CPU", "Client CPU", "Neither (waiting)",
                   "Device flushes per event", "KiB written per event",
                   "Disk writes per event", "Disk ms per write, by pass",
+                  "Client CPU µs, by pass",
                   "Errors sysbench retried"], rows)
 
 
@@ -1096,7 +1105,11 @@ def main_report(args):
         t = write_table(cells, cond)
         if t:
             out.append("### Where a write's time goes\n")
-            out.append("Whole-run means per event.\n")
+            out.append("Whole-run means per event. What sysbench does for an "
+                       "event is the same in every pass, so where its CPU "
+                       "time goes up from one pass of an arm to another, the "
+                       "machine was slower. Between arms, one that keeps it "
+                       "waiting longer costs it some 15% more.\n")
             out.append(t + "\n")
         out.append("### Every cell\n")
         out.append(detail_table(cells, cond) + "\n")

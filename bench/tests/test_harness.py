@@ -507,6 +507,32 @@ class DiskHeldBack(unittest.TestCase):
         self.assertIn("| 3.52, 3.97, 0.65 |", row)
 
 
+class TheMachinesSpeed(unittest.TestCase):
+    """What tells a pass the machine was slower in for one arm than for the
+    other, by a run in which it was."""
+
+    def test_the_client_s_cpu_for_an_event_is_kept_for_each_pass(self):
+        import json
+        path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "runs", "m5-read-committed", "limit",
+            "20270101T125141Z-34c2c3b.json")
+        with open(path) as f:
+            cells = report.cells_of([json.load(f)])
+        key = ("oltp_update_index", 4)
+        innodb, mysup = (cells[("limit", a) + key] for a in ("innodb",
+                                                             "mysup"))
+        self.assertEqual([round(x, 1) for x in
+                          innodb.client_us_by_pass.values()],
+                         [26.2, 34.4, 35.3])
+        self.assertEqual([round(x, 1) for x in
+                          mysup.client_us_by_pass.values()],
+                         [25.8, 26.7, 31.2])
+        lines = report.write_table(cells, "limit").splitlines()
+        row, = (x for x in lines if x.startswith(
+            "| oltp_update_index | 4 | InnoDB | "))
+        self.assertIn("| 26.2, 34.4, 35.3 |", row)
+
+
 class OneTableManySettings(unittest.TestCase):
     """An arm that differs from MySup's default by one of supdb's options
     opens the default arm's table under a limit, so the option is the only

@@ -35,7 +35,9 @@ second column is being measured again.
 **\* These are mostly the disk's doing.** This machine's disk takes random writes at full speed
 only for a time. With four clients that only write, InnoDB was held back by that in all or a part
 of eight runs of nine, and MySup, which writes in order, in none. In the one that was free of it
-MySup was 53% ahead (updates of an indexed column).
+MySup was 53% ahead (updates of an indexed column). Measured again at READ COMMITTED, when the
+disk let most runs be, the three were 14% to 20%, 51% to 88% and 39% ahead
+([`docs/m5.md`](docs/m5.md#at-read-committed)).
 
 With the binary log on, MySup can keep it in its own store
 (`binlog_storage_engine=mysup`), where a transaction and its events are one commit

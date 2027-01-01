@@ -5,7 +5,7 @@ What is left to do. The milestones and why they stand in this order are in
 
 ## Milestones
 
-- **M5.** The full benchmark and the post. Not begun. What there is so far is sysbench on
+- **M5.** The full benchmark and the post. Begun 2026-12-31. What there was before is sysbench on
   one table, 30 seconds a run, on one kind of machine. Somebody who doubts it would ask for
   six more things, in the order to take them:
 
@@ -14,8 +14,9 @@ What is left to do. The milestones and why they stand in this order are in
      - Now: InnoDB's best settings are found, and with them both engines are measured past
        memory ([`docs/m5.md`](docs/m5.md#past-memory-against-that-innodb)). MySup's leads at reads
        of single rows are gone, and three of its largest at writes are mostly the limit of this
-       disk. Left are READ COMMITTED, the table in memory, the binary log, MyRocks' writes, and
-       why MySup is 7% to 8% behind at inserts.
+       disk. At READ COMMITTED it is ahead in the same tests. Left are the table in memory, the
+       binary log, MyRocks' writes, why MySup is 7% to 8% behind at inserts, and passes of the
+       writes by four clients in which neither the disk nor slower processors had a part.
      - **What both get has to be the same before any setting counts**: the machine and its
        processors, the memory, one sync before a commit is answered, the isolation level, what
        a crash may lose. Where that stands on 2026-12-31:
@@ -24,8 +25,8 @@ What is left to do. The milestones and why they stand in this order are in
          MySup has about a third more. InnoDB's cache has to grow until it uses its limit too.
          In memory no limit was set; it is 3 GiB now.
        - Isolation: both run at REPEATABLE READ, but MySup takes no gap locks there, so InnoDB
-         does more and promises more. Both are to run at READ COMMITTED as well, where InnoDB
-         takes none for these statements either.
+         does more and promises more. Both run at READ COMMITTED as well, where InnoDB's searches
+         take none either.
        - Damage on the disk: InnoDB checks a page each time it reads it from there. supdb
          checks once after it opens a file, and a page the disk returns wrong later is not
          caught. In the read tests InnoDB's checks are 1% to 3% of its CPU. In the write

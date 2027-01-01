@@ -214,6 +214,24 @@ done
 
 `mysup-m3` is commit `3753503` built into `engine/build-m3`.
 
+M5's runs against InnoDB at its best, which the harness now gives it
+([`docs/m5.md`](../docs/m5.md)): past memory, the writes and then the reads with MyRocks beside them
+(`runs/m5`), and the writes by four clients at READ COMMITTED (`runs/m5-read-committed`). The writes
+go on until InnoDB's log has filled.
+
+```sh
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --suite write \
+        --passes 3 --reps 1 --warmup 90 --time 120 --out runs/m5
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,myrocks \
+        --suite micro,micro4,read --passes 3 --reps 1 --time 30 --out runs/m5
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --isolation READ-COMMITTED \
+        --cells oltp_write_only:4,oltp_read_write:4,oltp_update_index:4,oltp_update_non_index:4 \
+        --passes 3 --reps 1 --warmup 90 --time 120 --out runs/m5-read-committed
+for r in m5 m5-read-committed; do
+        python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/$r > ../docs/tables/$r.md
+done
+```
+
 **A table larger than memory is read to rest before it is measured.** supdb builds a more
 compact form of such a table once reads have paid for it, which took 173 s of
 `oltp_read_only` by one client here, and a server that runs for a day has it. The harness
