@@ -103,10 +103,13 @@ brings:
 The pull request waits for the review of supdb that is under way in another session (decided
 2026-12-31). After it: merge main into the branch again, supdb's tests, its count of
 instructions and its gate that times the branch and main at once on the result, and then
-the owner's word. The tests and the count are green on the branch as it is now. The gate is
-not: 20 minutes of it on 2026-12-31 timed 14 of 468 tests and found one slower, twice. Short scans
-with a few inserts between them (mix E, `supdb-ingest`, 300,000 keys) are 7% behind main.
-That has to be found and mended first.
+the owner's word. On 2026-12-31 the gate found short scans with a few inserts between them 7%
+behind main (mix E, `supdb-ingest`, 300,000 keys): small files were merged with each
+other in small stores too, where that saves little and leaves more files under each scan.
+Since `fc41e2472` it is done only where the files are small for the store. That mix is now 7%
+ahead, none of four such tests is slower, and the gains past memory are there as before.
+Two of the four could not settle whether they are level. The tests are green. The count of
+instructions and the whole gate have to run on it again.
 
 Four improvements to supdb came up while MySup was built. None is begun, and none
 holds up M4. Each has to be on by default and faster for supdb's users at large, with
