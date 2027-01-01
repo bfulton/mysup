@@ -20,17 +20,19 @@ Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four, no binary 
 
 | | Table larger than memory | Table in memory |
 |---|---|---|
-| Reads, 12 tests | 9 ahead, 6% to 43%; 3 about level, 1% to 4% | 11 ahead, 7% to 107%; one cannot be told |
+| Reads, 12 tests | 9 ahead, 6% to 43%; 3 about level, 1% to 4% | 10 ahead, 14% to 141%; 2 about level, 2% and 4% |
 | Reads and writes mixed | +18%, +20% | +6%, -4% |
 | Writes: `oltp_write_only` | +24%, +148%* | +7%, +8% |
 | Updates of an indexed column | +52%, +103%* | +15%, +10% |
 | Updates of a plain column | +14%, +103%* | +3%, -3% |
 | Inserts | -7%, -8% | 0%, -6% |
 
-The first column is of 2027-01-01, against InnoDB with the settings that were found to be
-its best here and both servers held to 1 GiB ([`docs/m5.md`](docs/m5.md)). Until then InnoDB
-had a cache that left a quarter of its memory unused, and the reads stood at 9% to 45%. The
-second column is being measured again.
+The first column and the reads of the second are of 2027-01-01, against InnoDB with the
+settings that were found to be its best here, and both servers held to the same memory
+([`docs/m5.md`](docs/m5.md)). Until then InnoDB had a cache that left a quarter of its memory
+unused past memory, and the reads there stood at 9% to 45%. The writes in memory are of
+2026-12-30 and are being measured again: in the first runs of 2027-01-01 four clients inserted
+9% slower than with InnoDB.
 
 **\* These are mostly the disk's doing.** This machine's disk takes random writes at full speed
 only for a time. With four clients that only write, InnoDB was held back by that in all or a part

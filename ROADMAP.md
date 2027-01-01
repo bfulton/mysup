@@ -14,8 +14,9 @@ What is left to do. The milestones and why they stand in this order are in
      - Now: InnoDB's best settings are found, and with them both engines are measured past
        memory ([`docs/m5.md`](docs/m5.md#past-memory-against-that-innodb)). MySup's leads at reads
        of single rows are gone, and three of its largest at writes are mostly the limit of this
-       disk. At READ COMMITTED it is ahead in the same tests. Left are the table in memory, the
-       binary log, MyRocks' writes, why MySup is 7% to 8% behind at inserts, and passes of the
+       disk. At READ COMMITTED it is ahead in the same tests. In memory the reads are measured.
+       Left are the writes there, most of which are too close for runs that are minutes apart,
+       the binary log, MyRocks' writes, why MySup is 7% to 9% behind at inserts, and passes of the
        writes by four clients in which neither the disk nor slower processors had a part.
      - **What both get has to be the same before any setting counts**: the machine and its
        processors, the memory, one sync before a commit is answered, the isolation level, what

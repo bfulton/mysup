@@ -217,7 +217,7 @@ done
 M5's runs against InnoDB at its best, which the harness now gives it
 ([`docs/m5.md`](../docs/m5.md)): past memory, the writes and then the reads with MyRocks beside them
 (`runs/m5`), and the writes by four clients at READ COMMITTED (`runs/m5-read-committed`). The writes
-go on until InnoDB's log has filled.
+go on until InnoDB's log has filled. Then everything in memory (`runs/m5`).
 
 ```sh
 python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --suite write \
@@ -227,6 +227,8 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,myro
 python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --isolation READ-COMMITTED \
         --cells oltp_write_only:4,oltp_read_write:4,oltp_update_index:4,oltp_update_non_index:4 \
         --passes 3 --reps 1 --warmup 90 --time 120 --out runs/m5-read-committed
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
+        --suite micro,micro4,read,write --passes 3 --reps 1 --time 30 --out runs/m5
 for r in m5 m5-read-committed; do
         python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/$r > ../docs/tables/$r.md
 done
