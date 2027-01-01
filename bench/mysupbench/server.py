@@ -14,6 +14,8 @@ import time
 CG_ROOT = "/sys/fs/cgroup/memory"
 
 
+INNODB_LOG = "ib_logfile0"
+
 # In a my.cnf, before what the run alone sets.
 RUNNING = "# This run's own:\n"
 
@@ -377,6 +379,33 @@ class Instance:
         if os.path.exists(self.datadir):
             shutil.rmtree(self.datadir)
         subprocess.run(["cp", "-a", self.snapdir, self.datadir], check=True)
+
+    def discard(self):
+        """Removes the data directory, which is a copy of the snapshot and
+        what a cell has written to it since."""
+        assert self.proc is None and self.has_snapshot()
+        shutil.rmtree(self.datadir, ignore_errors=True)
+
+    def innodb_log_size(self):
+        try:
+            return os.stat(os.path.join(self.datadir, INNODB_LOG)).st_size
+        except FileNotFoundError:
+            return None
+
+    def write_innodb_log(self):
+        """Writes InnoDB's log over with its own bytes. InnoDB reserves the
+        blocks of a log it makes and writes none of them, and the file
+        system has more to do at the sync after the first write to each: a
+        cost of the first pass through a new log, and of no later one."""
+        assert self.proc is None
+        with open(os.path.join(self.datadir, INNODB_LOG), "r+b",
+                  buffering=0) as f:
+            at = 0
+            while block := f.read(4 << 20):
+                f.seek(at)
+                f.write(block)
+                at += len(block)
+            os.fsync(f.fileno())
 
     def has_snapshot(self):
         return os.path.isdir(self.snapdir)

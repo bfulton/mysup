@@ -125,6 +125,15 @@ INNODB = [
     ("innodb_flush_log_at_trx_commit", 1),
 ]
 
+# What InnoDB is given when it runs, by condition, after what its table was
+# loaded with: the best that was found within the condition's limit, which
+# docs/m5.md has, with what else was tried. In memory nothing beat the above.
+INNODB_RUNNING = {"limit": [
+    ("innodb_buffer_pool_size", 864 * MIB),
+    ("innodb_log_file_size", 8 * GIB),
+    ("innodb_adaptive_flushing_lwm", 70),
+]}
+
 # The server's binary log, on the device before a commit is answered: a
 # primary that loses nothing. Row events, since MySup writes no others.
 BINLOG = [("log-bin", "binlog"), ("sync_binlog", 1),
@@ -144,6 +153,7 @@ ARMS = {
         "engine": "innodb",
         "title": "InnoDB",
         "settings": INNODB,
+        "running": INNODB_RUNNING,
     },
     # InnoDB with the optimizer's index dives off for IN lists of five
     # values or more: it then estimates rows from stored statistics. M0
@@ -298,12 +308,14 @@ ARMS = {
         "engine": "innodb",
         "title": "InnoDB, binary log",
         "settings": INNODB + BINLOG,
+        "running": INNODB_RUNNING,
         "table_of": "innodb",
     },
     "innodb-binlog-inside": {
         "engine": "innodb",
         "title": "InnoDB, binary log inside InnoDB",
         "settings": INNODB + BINLOG_IN_INNODB,
+        "running": INNODB_RUNNING,
         "table_of": "innodb",
         "against": "innodb-binlog",
     },

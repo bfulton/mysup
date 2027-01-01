@@ -382,6 +382,13 @@ reads it from the started servers and from the kernel, writes it down with each 
 A cache's size, a log's, or how much is written in the background is a setting: each
 engine is to have its best within these terms.
 
+InnoDB's best past memory is not what its table is loaded with. `INNODB_RUNNING` in
+`plan.py` has what it is given when it runs, by condition, and
+[`docs/m5.md`](../docs/m5.md) what else was tried. Where that is another size of log, the
+first start makes the log, and the harness then stops the server, writes the new file
+through once and starts again: a file system has more to do at the sync after the first
+write to a block, which a server pays once in its life and a short run would pay throughout.
+
 **What still differs**, and no setting here makes alike:
 
 - At REPEATABLE READ InnoDB locks the gaps between rows for a locking read or a write
@@ -392,8 +399,9 @@ engine is to have its best within these terms.
   In the read tests that go to the disk the checksum (`crc32_avx512`) is 1.0% to 3.1% of
   the CPU samples of InnoDB's server, by the profiles in `runs/m1`, `runs/m2-kernel` and
   `runs/supdb/innodb`. What it is in the write tests has not been looked at.
-- InnoDB does not take all of the 1 GiB unless its buffer pool is made larger than the
-  condition's `cache`; MySup reads through the kernel's page cache and always does.
+- InnoDB takes what its buffer pool and the rest of the server need, up to 1,007 MiB of
+  the 1 GiB with the pool it is given past memory, and 780 MiB in runs before 2027-01-01.
+  MySup reads through the kernel's page cache and always takes all.
 
 Runs before 2026-12-31 have no `held`, and in memory they had no limit: the arms used
 what they did. In the last of them, `runs/m4-final`, that was at the most 584 MiB for

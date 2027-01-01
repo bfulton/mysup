@@ -408,6 +408,35 @@ class SameTerms(unittest.TestCase):
             self.assertEqual(tables[0], tables[1])
             self.assertTrue(tables[0].endswith("a=1\nb\n"))
 
+    def test_a_log_is_written_over_with_its_own_bytes(self):
+        import tempfile
+        from types import SimpleNamespace
+        from mysupbench.server import Instance
+        with tempfile.TemporaryDirectory() as d:
+            inst = Instance(SimpleNamespace(settings=lambda: []), d, "t")
+            self.assertIsNone(inst.innodb_log_size())
+            os.mkdir(inst.datadir)
+            path = os.path.join(inst.datadir, "ib_logfile0")
+            size, text = (9 << 20) + 5, b"the log's head"
+            with open(path, "wb") as f:
+                f.write(text)
+                os.posix_fallocate(f.fileno(), 0, size)
+            inst.write_innodb_log()
+            self.assertEqual(inst.innodb_log_size(), size)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), text.ljust(size, b"\0"))
+
+    def test_what_innodb_is_given_leaves_its_table_alone(self):
+        for arm in ("innodb", "innodb-binlog", "innodb-binlog-inside"):
+            level = {"isolation": "REPEATABLE-READ"}
+            names = {k for k, _ in plan.running_settings(arm, "limit", level)}
+            self.assertEqual(names, {
+                "transaction-isolation", "innodb_buffer_pool_size",
+                "innodb_log_file_size", "innodb_adaptive_flushing_lwm"})
+            self.assertEqual(
+                [k for k, _ in plan.running_settings(arm, "mem", level)],
+                ["transaction-isolation"])
+
     def test_an_arm_may_be_given_more_under_one_condition(self):
         from unittest import mock
         level = {"isolation": "REPEATABLE-READ"}

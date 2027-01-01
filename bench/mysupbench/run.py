@@ -315,7 +315,16 @@ class Run:
             inst.restore()
         drop_page_cache()
         self.warm = set()
+        log_size = inst.innodb_log_size()
         inst.start(limit=self.cond["limit"])
+        if plan.ARMS[arm]["engine"] == "innodb" and \
+                inst.innodb_log_size() != log_size:
+            # The arm is given another log than its table was loaded with,
+            # and the start has made it.
+            inst.stop()
+            inst.write_innodb_log()
+            drop_page_cache()
+            inst.start(limit=self.cond["limit"])
         if not inst.preloaded():
             inst.kill()
             sys.exit(f"{arm}: the server started without {inst.preload}; "
@@ -398,6 +407,8 @@ class Run:
                     inst.kill()
                     raise
                 inst.cgroup.destroy()
+                if plan.ARMS[arm]["engine"] != "blackhole":
+                    inst.discard()
 
     def _arm_info(self, inst, arm, load):
         self.doc["arms"][arm] = {
