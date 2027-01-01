@@ -27,11 +27,13 @@ Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four, no binary 
 | Updates of a plain column | +34%, +97% (M3) | +3%, -3% |
 | Inserts | -4%, -5% (M3) | 0%, -6% |
 
-**The leads past memory with writes in them are being measured again**
-([`docs/m5.md`](docs/m5.md)). InnoDB had a cache that left a quarter of its memory unused, and
-the disk of this machine takes random writes at full speed only for some seconds, which
-InnoDB needs many of and MySup few. Runs of a minute do not tell the two apart, and on another
-disk the leads may be smaller. The figures below are against the same InnoDB as the table.
+**Three of these are not one figure but two.** This machine's disk takes random writes at
+full speed only for a time, and with four clients that only write past memory InnoDB was held
+back by that in about half of the runs, and MySup, which writes in order, in none. Where
+InnoDB was not held back MySup was 64% to 90% ahead in `oltp_write_only`, 75% to 119% in updates
+of the indexed column and 12% to 19% in those of a plain one; where it was, 134% to 292%.
+InnoDB also had a cache that left a quarter of its memory unused. Both are in
+[`docs/m5.md`](docs/m5.md), and all of it is being measured again.
 
 With the binary log on, MySup can keep it in its own store
 (`binlog_storage_engine=mysup`), where a transaction and its events are one commit
