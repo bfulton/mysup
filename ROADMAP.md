@@ -14,20 +14,21 @@ What is left to do. The milestones and why they stand in this order are in
      - Now: InnoDB's best settings are found, and with them both engines are measured past
        memory ([`docs/m5.md`](docs/m5.md#past-memory-against-that-innodb)). MySup's leads at reads
        of single rows are gone, and three of its largest at writes are mostly the limit of this
-       disk. At READ COMMITTED it is ahead in the same tests. In memory the reads are measured,
-       and the writes, most of which are too close for runs that are minutes apart, are being
-       measured by turns. MySup is 7% to 9% behind at inserts because of
-       [its log's way to the disk](docs/m5.md#why-inserts-are-behind); past memory there was
+       disk. At READ COMMITTED it is ahead in the same tests. In memory it is ahead at every
+       read, and about level at the writes: 7% behind to 15% ahead, by turns. What it is behind
+       by there and at inserts is
+       [its log's way to the disk](docs/m5.md#why-inserts-are-behind); past memory inserts had
        one more cause, which is gone.
-       Left are the binary log, MyRocks' writes, past memory the inserts again, and passes of
-       the writes by four clients in which neither the disk nor slower processors had a part.
+       Left are the writes in memory at READ COMMITTED, the binary log, MyRocks' writes, past
+       memory the inserts again, and passes of the writes by four clients in which neither the
+       disk nor slower processors had a part.
      - **What both get has to be the same before any setting counts**: the machine and its
        processors, the memory, one sync before a commit is answered, the isolation level, what
-       a crash may lose. Where that stands on 2026-12-31:
-       - Memory: past memory both servers are held to 1 GiB. InnoDB's settings use at the most
-         777 MiB of it; MySup reads through the kernel's page cache and fills all of it. So
-         MySup has about a third more. InnoDB's cache has to grow until it uses its limit too.
-         In memory no limit was set; it is 3 GiB now.
+       a crash may lose. Where that stands on 2027-01-01:
+       - Memory: past memory both servers are held to 1 GiB. InnoDB's settings used at the most
+         777 MiB of it until 2026-12-31, and MySup, which reads through the kernel's page cache,
+         all of it. InnoDB's cache is as large as fits since, and it takes up to 1,007 MiB.
+         In memory no limit was set; it is 3 GiB now, and neither comes near it.
        - Isolation: both run at REPEATABLE READ, but MySup takes no gap locks there, so InnoDB
          does more and promises more. Both run at READ COMMITTED as well, where InnoDB's searches
          take none either.

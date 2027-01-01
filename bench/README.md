@@ -217,7 +217,8 @@ done
 M5's runs against InnoDB at its best, which the harness now gives it
 ([`docs/m5.md`](../docs/m5.md)): past memory, the writes and then the reads with MyRocks beside them
 (`runs/m5`), and the writes by four clients at READ COMMITTED (`runs/m5-read-committed`). The writes
-go on until InnoDB's log has filled. Then everything in memory (`runs/m5`).
+go on until InnoDB's log has filled. Then everything in memory, and the writes there again by turns
+(`runs/m5`).
 
 ```sh
 python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --suite write \
@@ -229,6 +230,8 @@ python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup --is
         --passes 3 --reps 1 --warmup 90 --time 120 --out runs/m5-read-committed
 python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup \
         --suite micro,micro4,read,write --passes 3 --reps 1 --time 30 --out runs/m5
+python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup --suite write \
+        --turns 20 --passes 3 --time 3 --warmup 3 --out runs/m5
 for r in m5 m5-read-committed; do
         python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/$r > ../docs/tables/$r.md
 done
@@ -356,9 +359,14 @@ by turns it holds a copy of each.
 
 **What was written.** After a write cell the table has to hold as many rows as
 sysbench's own count of transactions says, and the same ids and values of `k`
-by its rows as by its index, or the run stops. By turns (`--turns`) nothing is
-measured that writes: what one engine put off to do later it would do in the
-other's turn.
+by its rows as by its index, or the run stops.
+
+**By turns** (`--turns`) the servers of all arms are up together and measured for a
+few seconds each, in an order that changes from round to round. Before each turn
+the harness waits, for 5 s at the most, until none of them is at work: what an engine
+has put off is not to be done in the other's turn. It is in no turn at all then, and
+only the long runs show it. A test that writes is the last its servers see; the next
+one starts them again from the snapshot.
 
 The read cells of a pass share one server start, in the suite's order. A
 cell is measured on the cache the cells before it left, and on whatever
