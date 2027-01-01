@@ -19,7 +19,7 @@ What is left to do. The milestones and why they stand in this order are in
        by there and at inserts is
        [its log's way to the disk](docs/m5.md#why-inserts-are-behind); past memory inserts had
        one more cause, which is gone.
-       Left are the writes in memory at READ COMMITTED, the binary log, MyRocks' writes, past
+       READ COMMITTED gives the same there. Left are the binary log, MyRocks' writes, past
        memory the inserts again, and passes of the writes by four clients in which neither the
        disk nor slower processors had a part.
      - **What both get has to be the same before any setting counts**: the machine and its
