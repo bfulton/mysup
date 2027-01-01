@@ -27,6 +27,11 @@ Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four, no binary 
 | Updates of a plain column | +34%, +97% (M3) | +3%, -3% |
 | Inserts | -4%, -5% (M3) | 0%, -6% |
 
+**The leads past memory with writes in them are too large, and are being measured again.**
+InnoDB had a cache that left a quarter of its memory unused and a log too small for these
+writes. With both put right it updates an indexed column 77% faster at four clients
+([`docs/m5.md`](docs/m5.md)). The figures below are against the same InnoDB as the table.
+
 With the binary log on, MySup can keep it in its own store
 (`binlog_storage_engine=mysup`), where a transaction and its events are one commit
 ([`docs/binlog.md`](docs/binlog.md)). Against InnoDB with the log in the server's files, which
