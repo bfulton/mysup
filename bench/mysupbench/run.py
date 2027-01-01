@@ -170,7 +170,7 @@ class Run:
         inst.snapdir = snapdir
         inst.write_cnf(plan.arm_settings(arm, self.cond["cache"],
                                          self.flavor.kind),
-                       plan.running_settings(self.cond))
+                       plan.running_settings(arm, self.condition, self.cond))
         return inst
 
     # -- load -----------------------------------------------------------

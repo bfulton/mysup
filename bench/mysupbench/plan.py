@@ -363,9 +363,12 @@ MYSQL_DROPS = {("plugin-load-add", "ha_blackhole.so")}
 ISOLATIONS = ("REPEATABLE-READ", "READ-COMMITTED")
 
 
-def running_settings(cond):
-    """What a run sets that has no part in how a table is loaded."""
-    return [("transaction-isolation", cond["isolation"])]
+def running_settings(arm, condition, cond):
+    """What a run sets that has no part in how a table is loaded: the level
+    its clients run at, and what the arm is given under that condition, after
+    its own settings and so in their place."""
+    return [("transaction-isolation", cond["isolation"])] + \
+        ARMS[arm].get("running", {}).get(condition, [])
 
 
 def arm_settings(arm, cache, kind="mariadb"):

@@ -400,13 +400,25 @@ class SameTerms(unittest.TestCase):
                 kind="mariadb", group="mariadbd", settings=lambda: []), d, "t")
             tables = []
             for level in plan.ISOLATIONS:
-                inst.write_cnf([("a", 1), ("b", None)],
-                               plan.running_settings({"isolation": level}))
+                inst.write_cnf([("a", 1), ("b", None)], plan.running_settings(
+                    "mysup", "limit", {"isolation": level}))
                 self.assertIn(f"\ntransaction-isolation={level}\n",
                               inst.cnf_text())
                 tables.append(inst.table_cnf())
             self.assertEqual(tables[0], tables[1])
             self.assertTrue(tables[0].endswith("a=1\nb\n"))
+
+    def test_an_arm_may_be_given_more_under_one_condition(self):
+        from unittest import mock
+        level = {"isolation": "REPEATABLE-READ"}
+        more = {"innodb": {"running": {"limit": [("c", 2)]}}}
+        with mock.patch.object(plan, "ARMS", more):
+            self.assertEqual(
+                plan.running_settings("innodb", "limit", level),
+                [("transaction-isolation", "REPEATABLE-READ"), ("c", 2)])
+            self.assertEqual(
+                plan.running_settings("innodb", "mem", level),
+                [("transaction-isolation", "REPEATABLE-READ")])
 
 
 class OneTableManySettings(unittest.TestCase):
