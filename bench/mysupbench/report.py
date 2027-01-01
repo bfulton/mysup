@@ -711,13 +711,26 @@ RATE = ("tps", lambda r: r["transactions"] / r["seconds"], ".0f")
 SLOWEST = ("p99 ms", lambda r: r["lat_p99_ms"], ".2f")
 
 
+def turns_pairs(arms):
+    """Which arm is set beside which: MySup's default, or its log inside
+    itself, or else the first arm, beside every other; and any other arm of
+    MySup's beside its rival."""
+    one = next((a for a in ("mysup", "mysup-binlog-inside") if a in arms),
+               arms[0])
+    out = [(one, a) for a in arms if a != one]
+    return out + [(a, plan.rival_of(a)) for a in arms
+                  if a != one and a in plan.CANDIDATE_ARMS
+                  and plan.ARMS[a]["engine"] == "mysup"
+                  and plan.rival_of(a) in arms]
+
+
 def turns_table(turns, what=RATE):
-    """MySup beside each arm it took turns with, or the first arm where
-    MySup's default is not among them."""
+    """The arms that took turns, one beside another as `turns_pairs` has
+    them."""
     name, of, shown = what
     arms, cells = turns
-    one = "mysup" if "mysup" in arms else arms[0]
-    others = [a for a in arms if a != one]
+    pairs = turns_pairs(arms)
+    arms = [pairs[0][0]] + [a for a in arms if a != pairs[0][0]]
     title = {a: plan.ARMS[a]["title"] for a in arms}
     rows = []
     for (w, t), rounds in cells.items():
@@ -725,16 +738,16 @@ def turns_table(turns, what=RATE):
             continue
         row = [w, t, len(rounds)]
         row += [f"{statistics.fmean(of(x[a]) for x in rounds):{shown}}"
-                for a in [one] + others]
-        for a in others:
+                for a in arms]
+        for one, a in pairs:
             mid, lo, hi = interval([of(x[one]) / of(x[a]) for x in rounds])
             row.append(f"{mid - 1:+.1%} [{lo - 1:+.1%}, {hi - 1:+.1%}]")
         rows.append(row)
     if not rows:
         return None
     return table(["Test", "Threads", "Rounds"]
-                 + [f"{title[a]} {name}" for a in [one] + others]
-                 + [f"{title[one]} against {title[a]}" for a in others],
+                 + [f"{title[a]} {name}" for a in arms]
+                 + [f"{title[one]} against {title[a]}" for one, a in pairs],
                  rows)
 
 

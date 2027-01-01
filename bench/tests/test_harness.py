@@ -720,6 +720,23 @@ class ByTurns(unittest.TestCase):
         self.assertIn("| sum100 | 1 | 6 | 0.60 | 0.75 "
                       "| -20.0% [-20.0%, -20.0%] |", text)
 
+    def test_each_of_mysup_s_arms_stands_beside_its_rival(self):
+        from mysupbench.report import turns_pairs
+        self.assertEqual(turns_pairs(["innodb", "mysup"]),
+                         [("mysup", "innodb")])
+        self.assertEqual(turns_pairs(["innodb", "mysup-m3", "mysup"]),
+                         [("mysup", "innodb"), ("mysup", "mysup-m3"),
+                          ("mysup-m3", "innodb")])
+        logs = ["innodb-binlog", "mysup-binlog", "innodb-binlog-inside",
+                "mysup-binlog-inside"]
+        inside = "mysup-binlog-inside"
+        self.assertEqual(turns_pairs(logs), [
+            (inside, "innodb-binlog"), (inside, "mysup-binlog"),
+            (inside, "innodb-binlog-inside"),
+            ("mysup-binlog", "innodb-binlog")])
+        self.assertEqual(turns_pairs(["innodb", "innodb-nodive"]),
+                         [("innodb", "innodb-nodive")])
+
 
 class Controller(unittest.TestCase):
     """The table of what supdb's controller did: counts per query from the
