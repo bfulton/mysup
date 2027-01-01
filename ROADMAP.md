@@ -11,10 +11,11 @@ What is left to do. The milestones and why they stand in this order are in
 
   1. **InnoDB set up as well as it can be, and MyRocks in the same runs.** The others are
      read against this one.
-     - Now: InnoDB has as large a cache as MySup, a log of 1 GiB and `O_DIRECT`, and is otherwise
-       as the server ships it. That holds what it writes in the background to
-       `innodb_io_capacity` 200, which is little for this disk. MySup's largest leads are
-       writes past memory at four clients, where that would show.
+     - Now: InnoDB's best settings are found, and with them both engines are measured past
+       memory ([`docs/m5.md`](docs/m5.md#past-memory-against-that-innodb)). MySup's leads at reads
+       of single rows are gone, and three of its largest at writes are mostly the limit of this
+       disk. Left are READ COMMITTED, the table in memory, the binary log, MyRocks' writes, and
+       why MySup is 7% to 8% behind at inserts.
      - **What both get has to be the same before any setting counts**: the machine and its
        processors, the memory, one sync before a commit is answered, the isolation level, what
        a crash may lose. Where that stands on 2026-12-31:
