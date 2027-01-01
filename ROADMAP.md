@@ -14,10 +14,13 @@ What is left to do. The milestones and why they stand in this order are in
      - Now: InnoDB's best settings are found, and with them both engines are measured past
        memory ([`docs/m5.md`](docs/m5.md#past-memory-against-that-innodb)). MySup's leads at reads
        of single rows are gone, and three of its largest at writes are mostly the limit of this
-       disk. At READ COMMITTED it is ahead in the same tests. In memory the reads are measured.
-       Left are the writes there, most of which are too close for runs that are minutes apart,
-       the binary log, MyRocks' writes, why MySup is 7% to 9% behind at inserts, and passes of the
-       writes by four clients in which neither the disk nor slower processors had a part.
+       disk. At READ COMMITTED it is ahead in the same tests. In memory the reads are measured,
+       and the writes, most of which are too close for runs that are minutes apart, are being
+       measured by turns. MySup is 7% to 9% behind at inserts because of
+       [its log's way to the disk](docs/m5.md#why-inserts-are-behind); past memory there was
+       one more cause, which is gone.
+       Left are the binary log, MyRocks' writes, past memory the inserts again, and passes of
+       the writes by four clients in which neither the disk nor slower processors had a part.
      - **What both get has to be the same before any setting counts**: the machine and its
        processors, the memory, one sync before a commit is answered, the isolation level, what
        a crash may lose. Where that stands on 2026-12-31:
@@ -88,6 +91,14 @@ Not begun, and M5 does not need it:
   InnoDB lets others write in all but the CHECK. The
   server's own online copy is not the way: it loses changes
   ([`docs/m4.md`](docs/m4.md#a-copy-and-why-not-the-servers-online-one)).
+- **Folds that readers ask for.** A commit looks at one in eight of the index runs it adds to, to
+  see whether [a fold](docs/m3.md#keys-and-values) is due.
+  - Seen, by turns in memory on 2027-01-01: rows inserted one by one, ten to a commit, take 8% to
+    12% less of the server's CPU with no looks at all. But then nothing is folded, and a count
+    over a run of 2,000 rows takes twice as long.
+  - To try: a reader has the whole run in its hands. It could ask for the fold, and the next
+    commit do it. Runs that nobody reads would then cost nothing.
+  - Done when inserts gain that, and reads behind them are no slower than now.
 
 ## supdb
 
@@ -114,8 +125,8 @@ ahead, none of four such tests is slower, and the gains past memory are there as
 Two of the four could not settle whether they are level. The tests are green. The count of
 instructions and the whole gate have to run on it again.
 
-Four improvements to supdb came up while MySup was built. None is begun, and none
-holds up M4. Each has to be on by default and faster for supdb's users at large, with
+Five improvements to supdb came up while MySup was built. None is begun, and none
+holds up M5. Each has to be on by default and faster for supdb's users at large, with
 no option that only MySup would set. In the order to take them:
 
 1. **One small scan must not hold back the compact form.** A store larger than memory is
@@ -169,3 +180,13 @@ no option that only MySup would set. In the order to take them:
    - Not measured: what it does for MySup.
    - Done when a reader takes the size its reads are faster at, and none reads slower.
      On supdb's roadmap, in the branch, as "A memo of the size its handle's reads want".
+5. **A log written past the page cache.** supdb writes its log into the cache, and the sync then
+   sends the page to the disk.
+   - Seen, on the disk alone, by turns, records of 350 and 1,200 bytes: whole pages written
+     past the cache (`O_DIRECT`), each with its sync, take 1 to 7 µs less, and 2 to 3.5 µs
+     less CPU. In MySup that was 2% more inserts a second with one client and 3% with four, which
+     20 turns are too few to be sure of ([`docs/m5.md`](docs/m5.md#why-inserts-are-behind)).
+   - First: supdb's own durable writes, and a file system that makes the disk flush at a sync. The
+     one here does not, and where it does the gain may be lost beside the flush.
+   - Done when small commits that wait for the disk are faster in supdb's own benchmark, and no
+     others slower. Not on supdb's roadmap yet.
