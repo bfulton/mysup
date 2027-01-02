@@ -649,6 +649,17 @@ def throughput_table(cells, cond):
     return table(head, rows)
 
 
+def shutdowns(docs, cond):
+    """Which servers died while they shut down. What they were measured at
+    was written down before."""
+    ends = [f"{plan.ARMS[d['arm']]['title']} after {d['workload']} "
+            f"x{d['threads']} in pass {d['pass'] + 1}"
+            for doc in docs if doc["condition"] == cond
+            for d in doc.get("died_at_shutdown", ())]
+    return ("Measured to the end, and then killed or dead while they shut "
+            "down: " + "; ".join(ends) + ".") if ends else None
+
+
 def passes_table(cells, cond):
     """Each candidate's ratio to its rival, pass by pass: a pass measures
     every arm once, one after another, so a ratio within a pass is of
@@ -1141,6 +1152,9 @@ def main_report(args):
             out.append(t + "\n")
         out.append("### Every cell\n")
         out.append(detail_table(cells, cond) + "\n")
+        t = shutdowns(docs, cond)
+        if t:
+            out.append(t + "\n")
         out.append("### Bytes on disk after the load\n")
         out.append(size_table(arms, cond) + "\n")
         out.append("### The host while it ran\n")

@@ -497,6 +497,67 @@ class OneCopyAtATime(unittest.TestCase):
             self.assertEqual((most[0], on_disk), (1, set()), how)
 
 
+class Shutdown(unittest.TestCase):
+    """A server killed while it shuts down leaves its pid file, and the
+    client that asked for the shutdown waits an hour for that to go: it cost
+    a run 50 minutes on 2027-01-02."""
+
+    def stop(self, server, asked):
+        """Stop a stand-in: a shell that runs `server`, and a client that
+        runs `asked` with the server's pid in $SERVER."""
+        import tempfile
+        from types import SimpleNamespace
+        from mysupbench.server import Instance
+        with tempfile.TemporaryDirectory() as d:
+            admin = os.path.join(d, "admin")
+            with open(admin, "w") as f:
+                f.write("#!/bin/sh\n" + asked)
+            os.chmod(admin, 0o755)
+            proc = subprocess.Popen(["sh", "-c", server], cwd=d)
+            inst = Instance(SimpleNamespace(
+                settings=lambda: [], admin=admin,
+                env=lambda: dict(os.environ, SERVER=str(proc.pid), AT=d)),
+                d, "t")
+            inst.cgroup = SimpleNamespace(
+                read=lambda: {"oom_kill": 1, "failcnt": 7})
+            inst.proc = proc
+            t0 = time.monotonic()
+            try:
+                inst.stop()
+            finally:
+                self.assertLess(time.monotonic() - t0, 20)
+                self.assertIsNone(inst.proc)
+
+    def test_one_that_ends_is_not_waited_for_by_its_client(self):
+        self.stop("until [ -e stop ]; do sleep 0.02; done",
+                  "touch $AT/stop; exec sleep 60")
+
+    def test_one_that_is_killed_raises_and_says_by_what(self):
+        from mysupbench.server import ServerDied
+        with self.assertRaises(ServerDied) as e:
+            self.stop("exec sleep 60", "kill -9 $SERVER; exec sleep 60")
+        self.assertIn("died while it shut down; cgroup oom_kill=1",
+                      str(e.exception))
+
+    def test_a_run_notes_it_beside_what_was_measured(self):
+        from unittest import mock
+        from mysupbench.run import Run
+        from mysupbench.server import ServerDied
+        row = {"workload": "oltp_insert", "threads": 4, "pass": 1}
+        run = mock.Mock(doc={"rows": [row], "condition": "limit"})
+        good, bad = mock.Mock(), mock.Mock()
+        bad.stop.side_effect = ServerDied("t: server died\nits log")
+        Run._stop(run, good, "innodb")
+        self.assertIsNone(report.shutdowns([run.doc], "limit"))
+        Run._stop(run, bad, "myrocks")
+        self.assertEqual(run.doc["rows"], [row])
+        self.assertEqual(run.doc["died_at_shutdown"], [
+            {"arm": "myrocks", "what": "t: server died", **row}])
+        said = report.shutdowns([run.doc], "limit")
+        self.assertIn(": MyRocks after oltp_insert x4 in pass 2.", said)
+        self.assertIsNone(report.shutdowns([run.doc], "mem"))
+
+
 class DiskHeldBack(unittest.TestCase):
     """What tells a pass in which the disk held an engine back, by a run in
     which it did in two passes of three."""

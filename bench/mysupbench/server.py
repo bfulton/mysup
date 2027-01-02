@@ -288,9 +288,12 @@ class Instance:
     def check(self):
         """Raise if the server is gone, saying whether the cgroup killed it."""
         if self.proc is not None and self.proc.poll() is not None:
-            cg = self.cgroup.read()
-            self._died(f"died; cgroup oom_kill={cg['oom_kill']} "
-                       f"failcnt={cg['failcnt']}")
+            self._gone("died")
+
+    def _gone(self, what):
+        cg = self.cgroup.read()
+        self._died(f"{what}; cgroup oom_kill={cg['oom_kill']} "
+                   f"failcnt={cg['failcnt']}")
 
     @property
     def pid(self):
@@ -306,18 +309,28 @@ class Instance:
                 self.preload) for line in f if "/" in line)
 
     def stop(self, slow=False):
-        """Shut down. `slow` asks InnoDB for a full purge and merge first,
-        so the files left behind hold no deferred work."""
+        """Shut down, and raise if the server dies of it. `slow` asks InnoDB
+        for a full purge and merge first, so the files left behind hold no
+        deferred work."""
         if self.proc is None:
             return
         if self.proc.poll() is None:
             if slow:
                 self.sql("SET GLOBAL innodb_fast_shutdown=0")
-            subprocess.run(
+            # The client waits for the server's pid file to go, an hour at the
+            # most. One that is killed while it shuts down leaves it there.
+            client = subprocess.Popen(
                 [self.flavor.admin, "--no-defaults", "-S", self.sock,
-                 "-uroot", "shutdown"], capture_output=True, text=True,
+                 "-uroot", "shutdown"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=self.flavor.env())
-            self.proc.wait(timeout=1800)
+            try:
+                self.proc.wait(timeout=1800)
+            finally:
+                client.kill()
+                client.wait()
+        if self.proc.returncode != 0:
+            self._gone("died while it shut down")
         self.proc = None
 
     def kill(self):

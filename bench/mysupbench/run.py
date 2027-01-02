@@ -335,6 +335,21 @@ class Run:
             inst.sql("SELECT COUNT(k) FROM sbtest1 FORCE INDEX (k_1)",
                      db="sbtest")
 
+    def _stop(self, inst, arm):
+        """Stop a server that has been measured. If it dies of that, what it
+        was measured at stands, and the run says so and goes on: its copy of
+        the table is not used again."""
+        try:
+            inst.stop()
+        except ServerDied as e:
+            what = str(e).splitlines()[0]
+            log(f"{self.condition} {what}")
+            last = self.doc["rows"][-1] if self.doc["rows"] else {}
+            self.doc.setdefault("died_at_shutdown", []).append(
+                {"arm": arm, "what": what,
+                 **{k: last.get(k) for k in ("workload", "threads", "pass")}})
+            self.save()
+
     def _cmd(self, inst, arm, workload, threads, seconds, seed):
         w = plan.WORKLOADS[workload]
         return sysbench.command(
@@ -367,14 +382,14 @@ class Run:
                     self._start(inst, arm, restore=True)
             for workload in profile_cells:
                 if not fresh:
-                    inst.stop()
+                    self._stop(inst, arm)
                     self._start(inst, arm, restore=True)
                 fresh = not plan.WORKLOADS[workload]["writes"]
                 self._profile(inst, arm, workload)
         except BaseException:
             inst.kill()
             raise
-        inst.stop()
+        self._stop(inst, arm)
         inst.cgroup.destroy()
         if engine != "blackhole":
             inst.discard()
@@ -402,7 +417,7 @@ class Run:
                         self._arm_info(inst, arm, load)
                         self._know(inst, arm, load, [])
                     if self._cell(inst, arm, workload, threads, seq, place):
-                        inst.stop()
+                        self._stop(inst, arm)
                     else:
                         inst.kill()
                 except BaseException:
@@ -473,8 +488,8 @@ class Run:
                         self._turns_cell(insts, arms, workload, threads,
                                          rounds, start, seq, fresh=i == 0)
                         seq += 1
-                    for inst in insts.values():
-                        inst.stop()
+                    for arm, inst in insts.items():
+                        self._stop(inst, arm)
                 except BaseException:
                     for inst in insts.values():
                         inst.kill()
