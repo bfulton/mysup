@@ -16,7 +16,7 @@ statistics kept for the optimizer. A client written for InnoDB gets the same
 answers, but for eight differences that [`docs/m3.md`](docs/m3.md) lists.
 
 Against InnoDB on MariaDB 12.3.4, with sysbench, one client and four, no binary log
-([`docs/m4.md`](docs/m4.md#how-fast-it-is) has every figure and how sure it is):
+([`docs/m5.md`](docs/m5.md) has every figure and how sure it is):
 
 | | Table larger than memory | Table in memory |
 |---|---|---|
@@ -68,6 +68,7 @@ rows and its arms in the harness stay as a reference.
 | [`docs/m3.md`](docs/m3.md) | M3: transactions: what a client gets, the design, how it is tested, and reads and writes against InnoDB |
 | [`docs/m4.md`](docs/m4.md) | M4: prepared transactions, the server's binary log, altering tables, and what the optimizer is told |
 | [`docs/binlog.md`](docs/binlog.md) | the binary log in MySup's store |
+| [`docs/m5.md`](docs/m5.md) | M5, under way: InnoDB's best settings, both engines held to the same terms, and every test against it again |
 | [`docs/tables/`](docs/tables/) | every table, drawn from the rows |
 | [`docs/servers.md`](docs/servers.md) | MySQL or MariaDB: what was read, with sources |
 | [`engine/`](engine/) | the engine: a C++ plugin for the server and a Rust core on supdb |
