@@ -263,7 +263,7 @@ def cpu_table(cells, cond):
     rows = []
     for w, title in MICRO:
         cs = {a: cells.get((cond, a, w, 1)) for a in arms}
-        if not all(c and c.n for c in cs.values()):
+        if not cs or not all(c and c.n for c in cs.values()):
             continue
         row = [title] + [f"{cs[a].cpu:.1f} ({cs[a].cpu_us[1]:.1f})"
                          for a in arms]
@@ -275,7 +275,7 @@ def cpu_table(cells, cond):
         if "mysup" in cs and "innodb" in cs:
             row.append(f"{cs['mysup'].cpu / cs['innodb'].cpu:.2f}×")
         rows.append(row)
-    return table(head, rows)
+    return table(head, rows) if rows else None
 
 
 def split_table(cells, cond, threads=1, workloads=None):
@@ -614,32 +614,37 @@ def entry_table(profiles, cond):
 
 
 def throughput_table(cells, cond):
-    """The goal's table: every test, the rival's throughput, and beside it
-    each candidate measured with it and that candidate's ratio to the
-    rival's."""
-    others = [a for a in plan.CANDIDATE_ARMS
-              if any(c == cond and x == a for (c, x, _w, _t) in cells)]
-    keys = sorted({(w, t) for (c, a, w, t) in cells if c == cond
-                   and a in plan.BASELINE_ARMS},
+    """Every test: InnoDB's throughput, and beside it each candidate's and
+    its ratio to its own rival's. An arm the runs do not have gets no column,
+    and no ratio is to it."""
+    here = {a for (c, a, _w, _t) in cells if c == cond}
+    arms = [a for a in dict.fromkeys(plan.BASELINE_ARMS + plan.CANDIDATE_ARMS)
+            if a in here]
+    judged = {a for a in arms
+              if a in plan.CANDIDATE_ARMS and plan.rival_of(a) in here}
+    keys = sorted({(w, t) for (c, a, w, t) in cells
+                   if c == cond and a in arms},
                   key=lambda k: (list(plan.WORKLOADS).index(k[0]), k[1]))
     rows = []
     for w, t in keys:
         row = [w, t]
-        for a in list(plan.BASELINE_ARMS) + others:
+        for a in arms:
             c = cells.get((cond, a, w, t))
             if c and c.n:
                 row.append(f"{c.rate:.0f} ({c.tps[1]:.0f})")
             else:
                 row.append("server died" if c and c.failed else "")
-            if a in others:
+            if a in judged:
                 base = cells.get((cond, plan.rival_of(a), w, t))
                 row.append(f"{c.rate / base.rate - 1:+.0%}"
                            if c and c.n and base and base.n else "")
         rows.append(row)
+    if not rows:
+        return None
     head = ["Test", "Threads"]
-    for a in list(plan.BASELINE_ARMS) + others:
+    for a in arms:
         head.append(plan.ARMS[a]["title"] + " tps")
-        if a in others:
+        if a in judged:
             head.append(f"against {plan.ARMS[plan.rival_of(a)]['title']}")
     return table(head, rows)
 
@@ -991,10 +996,12 @@ def main_report(args):
         out.append(f"{cd['rows']:,} rows, engine cache "
                    f"{cd['cache'] / 2**20:.0f} MiB, memory limit {lim}, "
                    f"{level}.\n")
-        out.append("### Server CPU per query, one client thread\n")
-        out.append("Microseconds: the best tenth of measured seconds, "
-                   "with the median in brackets.\n")
-        out.append(cpu_table(cells, cond) + "\n")
+        t = cpu_table(cells, cond)
+        if t:
+            out.append("### Server CPU per query, one client thread\n")
+            out.append("Microseconds: the best tenth of measured seconds, "
+                       "with the median in brackets.\n")
+            out.append(t + "\n")
         t = split_table(cells, cond)
         if t:
             out.append("### Where a query's time goes, one client thread\n")
@@ -1076,11 +1083,13 @@ def main_report(args):
             if t:
                 out.append(f"### Room against InnoDB, {n} client threads\n")
                 out.append(t + "\n")
-        out.append("### sysbench throughput\n")
-        out.append("Transactions per second. Reads: the best tenth of "
-                   "measured seconds, median in brackets. Writes: the "
-                   "whole run's mean, median second in brackets.\n")
-        out.append(throughput_table(cells, cond) + "\n")
+        t = throughput_table(cells, cond)
+        if t:
+            out.append("### sysbench throughput\n")
+            out.append("Transactions per second. Reads: the best tenth of "
+                       "measured seconds, median in brackets. Writes: the "
+                       "whole run's mean, median second in brackets.\n")
+            out.append(t + "\n")
         t = passes_table(cells, cond)
         if t:
             rivals = list(dict.fromkeys(

@@ -632,6 +632,32 @@ class OneTableManySettings(unittest.TestCase):
         self.assertFalse(_undecided(Server(1), "innodb"))
 
 
+class RunsWithoutPlainInnodb(unittest.TestCase):
+    """The runs with a binary log have no arm without one."""
+
+    class Cell:
+        n, failed = 1, False
+
+        def __init__(self, rate):
+            self.rate, self.tps = rate, (rate, rate, rate)
+
+    def test_their_throughput_is_drawn_against_the_arm_they_have(self):
+        cells = {("limit", a, "oltp_insert", 4): self.Cell(r)
+                 for a, r in (("innodb-binlog", 200.0),
+                              ("mysup-binlog", 180.0))}
+        self.assertEqual(
+            report.throughput_table(cells, "limit").splitlines(),
+            ["| Test | Threads | InnoDB, binary log tps | "
+             "MySup, binary log tps | against InnoDB, binary log |",
+             "|---|---|---|---|---|",
+             "| oltp_insert | 4 | 200 (200) | 180 (180) | -10% |"])
+
+    def test_a_table_with_nothing_in_it_is_not_drawn(self):
+        cells = {("limit", "mysup-binlog", "oltp_insert", 4): self.Cell(1.0)}
+        self.assertIsNone(report.cpu_table(cells, "limit"))
+        self.assertIsNone(report.throughput_table(cells, "mem"))
+
+
 class CellsInOrder(unittest.TestCase):
     """A server carries what one cell left into the next, so the order of
     the cells is part of what was measured."""

@@ -6,22 +6,22 @@ Drawn from the rows under `bench/runs/m5-binlog/` by `python3 -m mysupbench repo
 
 1,000,000 rows, engine cache 2048 MiB, memory limit 3 GiB, REPEATABLE-READ.
 
-### Server CPU per query, one client thread
-
-Microseconds: the best tenth of measured seconds, with the median in brackets.
-
-| Query |
-|---|
-| Point select by primary key |
-| SUM over a 100-row range |
-| Return a 100-row range |
-
 ### sysbench throughput
 
 Transactions per second. Reads: the best tenth of measured seconds, median in brackets. Writes: the whole run's mean, median second in brackets.
 
-| Test | Threads | InnoDB tps | InnoDB, binary log tps | against InnoDB | InnoDB, binary log inside InnoDB tps | against InnoDB, binary log | MySup, binary log tps | against InnoDB, binary log | MySup, binary log inside MySup tps | against InnoDB, binary log inside InnoDB |
-|---|---|---|---|---|---|---|---|---|---|---|
+| Test | Threads | InnoDB, binary log tps | InnoDB, binary log inside InnoDB tps | against InnoDB, binary log | MySup, binary log tps | against InnoDB, binary log | MySup, binary log inside MySup tps | against InnoDB, binary log inside InnoDB |
+|---|---|---|---|---|---|---|---|---|
+| oltp_write_only | 1 | 1048 (1043) | 1567 (1605) | +49% | 1115 (1141) | +6% | 1632 (1639) | +4% |
+| oltp_write_only | 4 | 3296 (3292) | 4812 (4864) | +46% | 3350 (3396) | +2% | 4861 (4946) | +1% |
+| oltp_read_write | 1 | 469 (472) | 537 (540) | +15% | 480 (486) | +2% | 556 (559) | +3% |
+| oltp_read_write | 4 | 1371 (1370) | 1790 (1698) | +31% | 1370 (1375) | -0% | 1743 (1714) | -3% |
+| oltp_update_index | 1 | 2463 (2400) | 5001 (4963) | +103% | 2739 (2797) | +11% | 5662 (5796) | +13% |
+| oltp_update_index | 4 | 5740 (5738) | 11136 (11295) | +94% | 5664 (5772) | -1% | 11140 (11099) | +0% |
+| oltp_update_non_index | 1 | 2563 (2691) | 5578 (5711) | +118% | 2598 (2627) | +1% | 5309 (5632) | -5% |
+| oltp_update_non_index | 4 | 6123 (6235) | 13656 (13873) | +123% | 5961 (6060) | -3% | 11901 (11851) | -13% |
+| oltp_insert | 1 | 2800 (2842) | 6012 (6286) | +115% | 2617 (2540) | -7% | 5652 (5967) | -6% |
+| oltp_insert | 4 | 6687 (6589) | 13825 (13868) | +107% | 6108 (5912) | -9% | 12296 (12050) | -11% |
 
 ### Against InnoDB and InnoDB, binary log and InnoDB, binary log inside InnoDB, pass by pass
 
@@ -310,4 +310,236 @@ Whole-run means per event. What sysbench does for an event is the same in every 
 | Run | CPU | CPU floor, M iterations/s | 16 KiB direct read, µs |
 |---|---|---|---|
 | mem/20270101T210838Z-913648a.json | Intel(R) Xeon(R) Processor @ 2.10GHz | 10.25–11.87 | 73–93 |
+
+## Under the memory limit
+
+16,000,000 rows, engine cache 640 MiB, memory limit 1 GiB, REPEATABLE-READ.
+
+### sysbench throughput
+
+Transactions per second. Reads: the best tenth of measured seconds, median in brackets. Writes: the whole run's mean, median second in brackets.
+
+| Test | Threads | InnoDB, binary log tps | InnoDB, binary log inside InnoDB tps | against InnoDB, binary log | MySup, binary log tps | against InnoDB, binary log | MySup, binary log inside MySup tps | against InnoDB, binary log inside InnoDB |
+|---|---|---|---|---|---|---|---|---|
+| oltp_write_only | 1 | 773 (774) | 1095 (1119) | +42% | 891 (893) | +15% | 1329 (1353) | +21% |
+| oltp_write_only | 4 | 2048 (2055) | 2378 (2360) | +16% | 2840 (2894) | +39% | 3586 (3710) | +51% |
+| oltp_read_write | 1 | 239 (237) | 251 (249) | +5% | 272 (268) | +14% | 287 (288) | +14% |
+| oltp_read_write | 4 | 748 (760) | 791 (803) | +6% | 871 (888) | +16% | 938 (953) | +19% |
+| oltp_update_index | 1 | 1913 (1996) | 2826 (2870) | +48% | 2247 (2243) | +17% | 4003 (4032) | +42% |
+| oltp_update_index | 4 | 4336 (4466) | 5466 (5171) | +26% | 6176 (6291) | +42% | 9298 (9537) | +70% |
+| oltp_update_non_index | 1 | 2349 (2372) | 3824 (3849) | +63% | 2295 (2290) | -2% | 4253 (4320) | +11% |
+| oltp_update_non_index | 4 | 5263 (5297) | 7983 (8418) | +52% | 5853 (5924) | +11% | 10269 (10367) | +29% |
+| oltp_insert | 1 | 3179 (3227) | 6166 (6263) | +94% | 3024 (3074) | -5% | 5771 (6004) | -6% |
+| oltp_insert | 4 | 7415 (7460) | 14842 (15159) | +100% | 6876 (7006) | -7% | 13114 (13329) | -12% |
+
+### Against InnoDB and InnoDB, binary log and InnoDB, binary log inside InnoDB, pass by pass
+
+Throughput against the rival's in the same pass. A pass measures each arm once, one after the other.
+
+| Test | Threads | Arm | All passes | Pass 1 | Pass 2 | Pass 3 |
+|---|---|---|---|---|---|---|
+| oltp_write_only | 1 | InnoDB, binary log inside InnoDB | +42% | +73% | +35% | +25% |
+| oltp_write_only | 1 | MySup, binary log | +15% | +21% | +26% | +2% |
+| oltp_write_only | 1 | MySup, binary log inside MySup | +21% | +16% | +30% | +19% |
+| oltp_write_only | 4 | InnoDB, binary log inside InnoDB | +16% | -6% | +49% | +6% |
+| oltp_write_only | 4 | MySup, binary log | +39% | +41% | +38% | +37% |
+| oltp_write_only | 4 | MySup, binary log inside MySup | +51% | +94% | +16% | +61% |
+| oltp_read_write | 1 | InnoDB, binary log inside InnoDB | +5% | +11% | +18% | -11% |
+| oltp_read_write | 1 | MySup, binary log | +14% | +10% | +20% | +12% |
+| oltp_read_write | 1 | MySup, binary log inside MySup | +14% | +7% | +14% | +23% |
+| oltp_read_write | 4 | InnoDB, binary log inside InnoDB | +6% | +7% | +7% | +4% |
+| oltp_read_write | 4 | MySup, binary log | +16% | +7% | +21% | +21% |
+| oltp_read_write | 4 | MySup, binary log inside MySup | +19% | +10% | +20% | +26% |
+| oltp_update_index | 1 | InnoDB, binary log inside InnoDB | +48% | +50% | +36% | +59% |
+| oltp_update_index | 1 | MySup, binary log | +17% | +25% | +6% | +24% |
+| oltp_update_index | 1 | MySup, binary log inside MySup | +42% | +45% | +32% | +48% |
+| oltp_update_index | 4 | InnoDB, binary log inside InnoDB | +26% | +30% | +6% | +42% |
+| oltp_update_index | 4 | MySup, binary log | +42% | +55% | +39% | +35% |
+| oltp_update_index | 4 | MySup, binary log inside MySup | +70% | +67% | +99% | +52% |
+| oltp_update_non_index | 1 | InnoDB, binary log inside InnoDB | +63% | +70% | +60% | +58% |
+| oltp_update_non_index | 1 | MySup, binary log | -2% | -6% | +6% | -6% |
+| oltp_update_non_index | 1 | MySup, binary log inside MySup | +11% | +13% | +21% | +0% |
+| oltp_update_non_index | 4 | InnoDB, binary log inside InnoDB | +52% | +53% | +24% | +81% |
+| oltp_update_non_index | 4 | MySup, binary log | +11% | +19% | +4% | +12% |
+| oltp_update_non_index | 4 | MySup, binary log inside MySup | +29% | +24% | +65% | +6% |
+| oltp_insert | 1 | InnoDB, binary log inside InnoDB | +94% | +76% | +90% | +123% |
+| oltp_insert | 1 | MySup, binary log | -5% | -17% | -2% | +6% |
+| oltp_insert | 1 | MySup, binary log inside MySup | -6% | -3% | -1% | -16% |
+| oltp_insert | 4 | InnoDB, binary log inside InnoDB | +100% | +102% | +118% | +80% |
+| oltp_insert | 4 | MySup, binary log | -7% | -9% | -7% | -6% |
+| oltp_insert | 4 | MySup, binary log inside MySup | -12% | -19% | -14% | -1% |
+
+### What supdb's controller did, cell by cell
+
+In the order the cells ran. The cells of a pass share one server start, so the controller comes to each with what the cells before it left. tps and the per-query counts are of the cell's measured runs together. The phase, the exits and the three costs are as they stood when its last run ended: E1 is the model saying the store fits, E2 a trial of the raw form that found it fits, E3 the form not repaying its CPU.
+
+| Arm | Pass | Test | Threads | tps | Disk reads per query | Point reads and counts the compact form answered, per query | Scans it served, per query | Phase and form at the end | Times it has left the compact form: E1, E2, E3 | A fault, as it prices one | A read that hits | A read through the compact form |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| MySup, binary log | 1 | oltp_write_only | 1 | 771 | 0.47 | 0.63 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 40.6 µs | 17.0 µs |
+| MySup, binary log | 1 | oltp_write_only | 4 | 2922 | 0.51 | 0.60 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 34.9 µs | 17.2 µs |
+| MySup, binary log | 1 | oltp_read_write | 1 | 267 | 0.79 | 0.68 | 0.20 | COMPACT: compact | 0, 0, 0 | none | none | 15.3 µs |
+| MySup, binary log | 1 | oltp_read_write | 4 | 783 | 0.84 | 0.67 | 0.20 | COMPACT: compact | 0, 0, 0 | none | 46.7 µs | 16.7 µs |
+| MySup, binary log | 1 | oltp_update_index | 1 | 1913 | 0.99 | 1.47 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 16.3 µs |
+| MySup, binary log | 1 | oltp_update_index | 4 | 5984 | 1.04 | 1.43 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 28.5 µs | 14.8 µs |
+| MySup, binary log | 1 | oltp_update_non_index | 1 | 2186 | 0.85 | 0.97 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 18.5 µs |
+| MySup, binary log | 1 | oltp_update_non_index | 4 | 6152 | 0.86 | 0.93 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 37.5 µs | 18.8 µs |
+| MySup, binary log | 1 | oltp_insert | 1 | 2912 | 0.01 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 15.9 µs | 1.3 µs |
+| MySup, binary log | 1 | oltp_insert | 4 | 6842 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 8.4 µs | 2.5 µs |
+| MySup, binary log | 2 | oltp_write_only | 1 | 994 | 0.47 | 0.62 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 15.6 µs |
+| MySup, binary log | 2 | oltp_write_only | 4 | 2784 | 0.51 | 0.60 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 40.8 µs | 18.8 µs |
+| MySup, binary log | 2 | oltp_read_write | 1 | 241 | 0.79 | 0.68 | 0.20 | COMPACT: compact | 0, 0, 0 | none | none | 15.3 µs |
+| MySup, binary log | 2 | oltp_read_write | 4 | 893 | 0.84 | 0.67 | 0.20 | COMPACT: compact | 0, 0, 0 | none | 36.5 µs | 15.7 µs |
+| MySup, binary log | 2 | oltp_update_index | 1 | 2289 | 0.98 | 1.47 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 14.2 µs |
+| MySup, binary log | 2 | oltp_update_index | 4 | 6233 | 1.04 | 1.43 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 27.9 µs | 16.2 µs |
+| MySup, binary log | 2 | oltp_update_non_index | 1 | 2412 | 0.85 | 0.97 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 40.0 µs | 18.1 µs |
+| MySup, binary log | 2 | oltp_update_non_index | 4 | 5705 | 0.86 | 0.94 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 43.2 µs | 20.4 µs |
+| MySup, binary log | 2 | oltp_insert | 1 | 3370 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 9.4 µs | 1.4 µs |
+| MySup, binary log | 2 | oltp_insert | 4 | 6993 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 10.0 µs | 2.1 µs |
+| MySup, binary log | 3 | oltp_write_only | 1 | 909 | 0.47 | 0.62 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 34.5 µs | 16.3 µs |
+| MySup, binary log | 3 | oltp_write_only | 4 | 2813 | 0.51 | 0.60 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 34.5 µs | 17.7 µs |
+| MySup, binary log | 3 | oltp_read_write | 1 | 307 | 0.79 | 0.68 | 0.20 | COMPACT: compact | 0, 0, 0 | none | none | 14.3 µs |
+| MySup, binary log | 3 | oltp_read_write | 4 | 936 | 0.85 | 0.67 | 0.20 | COMPACT: compact | 0, 0, 0 | none | 33.1 µs | 15.0 µs |
+| MySup, binary log | 3 | oltp_update_index | 1 | 2539 | 0.99 | 1.46 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 29.1 µs | 15.0 µs |
+| MySup, binary log | 3 | oltp_update_index | 4 | 6313 | 1.05 | 1.43 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 31.9 µs | 15.5 µs |
+| MySup, binary log | 3 | oltp_update_non_index | 1 | 2286 | 0.85 | 0.96 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 17.1 µs |
+| MySup, binary log | 3 | oltp_update_non_index | 4 | 5702 | 0.86 | 0.93 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 17.5 µs |
+| MySup, binary log | 3 | oltp_insert | 1 | 2788 | 0.01 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 18.5 µs | 1.3 µs |
+| MySup, binary log | 3 | oltp_insert | 4 | 6792 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 10.8 µs | 2.2 µs |
+| MySup, binary log inside MySup | 1 | oltp_write_only | 1 | 1281 | 0.51 | 0.62 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 35.9 µs | 16.7 µs |
+| MySup, binary log inside MySup | 1 | oltp_write_only | 4 | 3772 | 0.52 | 0.59 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 32.8 µs | 18.8 µs |
+| MySup, binary log inside MySup | 1 | oltp_read_write | 1 | 290 | 0.81 | 0.68 | 0.20 | COMPACT: compact | 0, 0, 0 | none | 30.4 µs | 15.1 µs |
+| MySup, binary log inside MySup | 1 | oltp_read_write | 4 | 864 | 0.87 | 0.67 | 0.20 | COMPACT: compact | 0, 0, 0 | none | 31.7 µs | 16.3 µs |
+| MySup, binary log inside MySup | 1 | oltp_update_index | 1 | 3337 | 1.05 | 1.45 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 33.3 µs | 13.5 µs |
+| MySup, binary log inside MySup | 1 | oltp_update_index | 4 | 8432 | 1.09 | 1.41 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 17.6 µs |
+| MySup, binary log inside MySup | 1 | oltp_update_non_index | 1 | 4501 | 0.88 | 0.95 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 37.4 µs | 17.3 µs |
+| MySup, binary log inside MySup | 1 | oltp_update_non_index | 4 | 9796 | 0.91 | 0.90 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 47.5 µs | 20.2 µs |
+| MySup, binary log inside MySup | 1 | oltp_insert | 1 | 5942 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 12.8 µs | 1.3 µs |
+| MySup, binary log inside MySup | 1 | oltp_insert | 4 | 12294 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 1.9 µs |
+| MySup, binary log inside MySup | 2 | oltp_write_only | 1 | 1388 | 0.51 | 0.62 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 25.5 µs | 15.2 µs |
+| MySup, binary log inside MySup | 2 | oltp_write_only | 4 | 3464 | 0.53 | 0.59 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 39.9 µs | 18.7 µs |
+| MySup, binary log inside MySup | 2 | oltp_read_write | 1 | 271 | 0.80 | 0.68 | 0.20 | COMPACT: compact | 0, 0, 0 | none | 39.9 µs | 14.9 µs |
+| MySup, binary log inside MySup | 2 | oltp_read_write | 4 | 938 | 0.87 | 0.67 | 0.20 | COMPACT: compact | 0, 0, 0 | none | none | 16.7 µs |
+| MySup, binary log inside MySup | 2 | oltp_update_index | 1 | 3855 | 1.06 | 1.45 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 13.9 µs |
+| MySup, binary log inside MySup | 2 | oltp_update_index | 4 | 9436 | 1.09 | 1.40 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 16.2 µs |
+| MySup, binary log inside MySup | 2 | oltp_update_non_index | 1 | 4404 | 0.88 | 0.95 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 35.9 µs | 16.6 µs |
+| MySup, binary log inside MySup | 2 | oltp_update_non_index | 4 | 11247 | 0.91 | 0.89 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 44.2 µs | 19.4 µs |
+| MySup, binary log inside MySup | 2 | oltp_insert | 1 | 6428 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 11.5 µs | 1.3 µs |
+| MySup, binary log inside MySup | 2 | oltp_insert | 4 | 14047 | 0.02 | 1.06 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 6.7 µs | 1.7 µs |
+| MySup, binary log inside MySup | 3 | oltp_write_only | 1 | 1320 | 0.51 | 0.62 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 36.1 µs | 15.6 µs |
+| MySup, binary log inside MySup | 3 | oltp_write_only | 4 | 3521 | 0.53 | 0.59 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 19.7 µs |
+| MySup, binary log inside MySup | 3 | oltp_read_write | 1 | 300 | 0.81 | 0.68 | 0.20 | COMPACT: compact | 0, 0, 0 | none | none | 14.7 µs |
+| MySup, binary log inside MySup | 3 | oltp_read_write | 4 | 1013 | 0.88 | 0.66 | 0.20 | COMPACT: compact | 0, 0, 0 | none | none | 14.9 µs |
+| MySup, binary log inside MySup | 3 | oltp_update_index | 1 | 4818 | 1.07 | 1.44 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 13.6 µs |
+| MySup, binary log inside MySup | 3 | oltp_update_index | 4 | 10027 | 1.10 | 1.40 | 0.01 | COMPACT: compact | 0, 0, 0 | none | 31.8 µs | 16.1 µs |
+| MySup, binary log inside MySup | 3 | oltp_update_non_index | 1 | 3853 | 0.87 | 0.95 | 0.00 | COMPACT: compact | 0, 0, 0 | none | none | 17.0 µs |
+| MySup, binary log inside MySup | 3 | oltp_update_non_index | 4 | 9765 | 0.91 | 0.90 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 45.9 µs | 19.3 µs |
+| MySup, binary log inside MySup | 3 | oltp_insert | 1 | 4943 | 0.03 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 13.7 µs | 1.5 µs |
+| MySup, binary log inside MySup | 3 | oltp_insert | 4 | 13000 | 0.02 | 1.05 | 0.00 | COMPACT: compact | 0, 0, 0 | none | 5.3 µs | 1.6 µs |
+
+### Where a write's time goes
+
+Whole-run means per event. What sysbench does for an event is the same in every pass, so where its CPU time goes up from one pass of an arm to another, the machine was slower. Between arms, one that keeps it waiting longer costs it some 15% more.
+
+| Test | Threads | Arm | tps | Thread time per event | Server CPU | Client CPU | Neither (waiting) | Device flushes per event | KiB written per event | Disk writes per event | Disk ms per write, by pass | Client CPU µs, by pass | Errors sysbench retried |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| oltp_write_only | 1 | InnoDB, binary log | 773 | 1.29 ms | 723.3 µs | 147.0 µs | 423.6 µs | 0.00 | 113.6 | 6.56 | 0.58, 0.56, 0.53 | 172, 143, 133 | 0 |
+| oltp_write_only | 1 | InnoDB, binary log inside InnoDB | 1095 | 912.9 µs | 579.0 µs | 126.1 µs | 207.8 µs | 0.00 | 104.2 | 3.97 | 0.86, 0.90, 0.85 | 124, 126, 128 | 0 |
+| oltp_write_only | 1 | MySup, binary log | 891 | 1.12 ms | 569.0 µs | 141.8 µs | 411.2 µs | 0.00 | 21.5 | 3.81 | 0.08, 0.06, 0.07 | 158, 130, 141 | 0 |
+| oltp_write_only | 1 | MySup, binary log inside MySup | 1329 | 752.2 µs | 444.0 µs | 120.3 µs | 187.9 µs | 0.00 | 16.6 | 1.21 | 0.09, 0.08, 0.08 | 123, 113, 126 | 0 |
+| oltp_write_only | 4 | InnoDB, binary log | 2048 | 1.95 ms | 714.5 µs | 155.6 µs | 1.08 ms | 0.00 | 107.8 | 6.07 | 1.20, 1.00, 0.95 | 146, 159, 162 | 0 |
+| oltp_write_only | 4 | InnoDB, binary log inside InnoDB | 2378 | 1.68 ms | 597.9 µs | 148.4 µs | 935.7 µs | 0.00 | 100.9 | 3.70 | 3.60, 0.84, 2.36 | 139, 150, 154 | 0 |
+| oltp_write_only | 4 | MySup, binary log | 2840 | 1.41 ms | 605.5 µs | 149.3 µs | 653.6 µs | 0.00 | 21.6 | 3.37 | 0.07, 0.07, 0.07 | 140, 152, 156 | 0 |
+| oltp_write_only | 4 | MySup, binary log inside MySup | 3586 | 1.12 ms | 508.5 µs | 146.0 µs | 461.0 µs | 0.00 | 16.6 | 1.01 | 0.09, 0.09, 0.09 | 142, 153, 144 | 0 |
+| oltp_read_write | 1 | InnoDB, binary log | 239 | 4.18 ms | 2.51 ms | 476.2 µs | 1.19 ms | 0.00 | 188.6 | 9.44 | 0.56, 0.60, 0.55 | 482, 571, 402 | 0 |
+| oltp_read_write | 1 | InnoDB, binary log inside InnoDB | 251 | 3.98 ms | 2.42 ms | 482.1 µs | 1.09 ms | 0.00 | 179.8 | 6.91 | 0.73, 0.75, 0.76 | 458, 516, 477 | 0 |
+| oltp_read_write | 1 | MySup, binary log | 272 | 3.68 ms | 2.12 ms | 471.8 µs | 1.09 ms | 0.00 | 23.2 | 4.38 | 0.08, 0.08, 0.07 | 481, 540, 411 | 0 |
+| oltp_read_write | 1 | MySup, binary log inside MySup | 287 | 3.49 ms | 2.06 ms | 477.7 µs | 951.1 µs | 0.00 | 17.8 | 1.83 | 0.10, 0.09, 0.09 | 480, 516, 441 | 0 |
+| oltp_read_write | 4 | InnoDB, binary log | 748 | 5.35 ms | 2.42 ms | 511.1 µs | 2.42 ms | 0.00 | 157.3 | 7.98 | 0.63, 0.60, 0.60 | 483, 542, 509 | 0 |
+| oltp_read_write | 4 | InnoDB, binary log inside InnoDB | 791 | 5.05 ms | 2.35 ms | 510.4 µs | 2.19 ms | 0.00 | 148.7 | 5.49 | 0.85, 0.85, 0.80 | 498, 513, 520 | 0 |
+| oltp_read_write | 4 | MySup, binary log | 871 | 4.59 ms | 2.28 ms | 545.4 µs | 1.77 ms | 0.00 | 21.5 | 3.77 | 0.08, 0.07, 0.07 | 599, 537, 509 | 1 |
+| oltp_read_write | 4 | MySup, binary log inside MySup | 938 | 4.26 ms | 2.16 ms | 527.8 µs | 1.57 ms | 0.00 | 18.3 | 1.28 | 0.10, 0.09, 0.08 | 571, 530, 489 | 0 |
+| oltp_update_index | 1 | InnoDB, binary log | 1913 | 522.8 µs | 332.4 µs | 28.7 µs | 161.7 µs | 0.00 | 55.6 | 4.20 | 0.33, 0.30, 0.31 | 38.3, 25.4, 25 | 0 |
+| oltp_update_index | 1 | InnoDB, binary log inside InnoDB | 2826 | 353.8 µs | 269.3 µs | 26.6 µs | 58.0 µs | 0.00 | 46.9 | 2.03 | 0.58, 0.55, 0.54 | 32.9, 26.6, 22.1 | 0 |
+| oltp_update_index | 1 | MySup, binary log | 2247 | 445.0 µs | 216.4 µs | 30.5 µs | 198.1 µs | 0.00 | 15.3 | 3.26 | 0.06, 0.05, 0.05 | 35.5, 30.7, 26.6 | 0 |
+| oltp_update_index | 1 | MySup, binary log inside MySup | 4003 | 249.8 µs | 144.2 µs | 23.4 µs | 82.2 µs | 0.00 | 8.3 | 1.07 | 0.07, 0.06, 0.05 | 29.5, 24.3, 18.3 | 0 |
+| oltp_update_index | 4 | InnoDB, binary log | 4336 | 922.4 µs | 389.1 µs | 33.0 µs | 500.3 µs | 0.00 | 51.3 | 3.56 | 0.42, 0.38, 0.37 | 35.7, 32.8, 31 | 0 |
+| oltp_update_index | 4 | InnoDB, binary log inside InnoDB | 5466 | 731.8 µs | 306.7 µs | 31.0 µs | 394.1 µs | 0.00 | 44.0 | 1.78 | 1.51, 2.62, 0.76 | 33.5, 29.1, 30.4 | 0 |
+| oltp_update_index | 4 | MySup, binary log | 6176 | 647.6 µs | 244.4 µs | 30.0 µs | 373.2 µs | 0.00 | 13.4 | 2.65 | 0.06, 0.06, 0.06 | 31.1, 29.8, 29.2 | 0 |
+| oltp_update_index | 4 | MySup, binary log inside MySup | 9298 | 430.2 µs | 185.7 µs | 29.0 µs | 215.5 µs | 0.00 | 7.0 | 0.77 | 0.08, 0.07, 0.07 | 31.1, 28.8, 27.6 | 0 |
+| oltp_update_non_index | 1 | InnoDB, binary log | 2349 | 425.6 µs | 204.1 µs | 28.8 µs | 192.8 µs | 0.00 | 41.9 | 4.09 | 0.28, 0.28, 0.27 | 30.3, 29.8, 26.4 | 0 |
+| oltp_update_non_index | 1 | InnoDB, binary log inside InnoDB | 3824 | 261.5 µs | 148.9 µs | 24.5 µs | 88.1 µs | 0.00 | 33.8 | 1.88 | 0.53, 0.57, 0.53 | 24, 26.1, 23.5 | 0 |
+| oltp_update_non_index | 1 | MySup, binary log | 2295 | 435.8 µs | 205.5 µs | 32.1 µs | 198.2 µs | 0.00 | 15.5 | 3.29 | 0.06, 0.05, 0.05 | 34.6, 30.7, 31.1 | 0 |
+| oltp_update_non_index | 1 | MySup, binary log inside MySup | 4253 | 235.1 µs | 131.9 µs | 23.3 µs | 79.9 µs | 0.00 | 7.6 | 1.07 | 0.06, 0.06, 0.07 | 22.7, 22.5, 25.1 | 0 |
+| oltp_update_non_index | 4 | InnoDB, binary log | 5263 | 760.0 µs | 263.8 µs | 34.0 µs | 462.3 µs | 0.00 | 39.6 | 3.47 | 0.37, 0.32, 0.32 | 32.8, 33, 36.2 | 0 |
+| oltp_update_non_index | 4 | InnoDB, binary log inside InnoDB | 7983 | 501.0 µs | 167.7 µs | 28.7 µs | 304.7 µs | 0.00 | 32.8 | 1.60 | 1.38, 1.65, 0.60 | 26.9, 29.5, 29.7 | 0 |
+| oltp_update_non_index | 4 | MySup, binary log | 5853 | 683.4 µs | 249.7 µs | 32.1 µs | 401.6 µs | 0.00 | 12.9 | 2.62 | 0.06, 0.06, 0.06 | 30.5, 32.9, 33 | 0 |
+| oltp_update_non_index | 4 | MySup, binary log inside MySup | 10269 | 389.5 µs | 163.9 µs | 29.9 µs | 195.7 µs | 0.00 | 6.3 | 0.75 | 0.07, 0.06, 0.07 | 30.2, 28.5, 31.4 | 0 |
+| oltp_insert | 1 | InnoDB, binary log | 3179 | 314.5 µs | 150.1 µs | 26.9 µs | 137.5 µs | 0.00 | 13.9 | 3.21 | 0.05, 0.05, 0.06 | 23.2, 25.5, 33.7 | 0 |
+| oltp_insert | 1 | InnoDB, binary log inside InnoDB | 6166 | 162.2 µs | 93.1 µs | 22.6 µs | 46.6 µs | 0.00 | 5.7 | 1.05 | 0.07, 0.07, 0.07 | 21.4, 21.8, 24.6 | 0 |
+| oltp_insert | 1 | MySup, binary log | 3024 | 330.7 µs | 157.4 µs | 27.8 µs | 145.5 µs | 0.00 | 15.8 | 3.24 | 0.06, 0.05, 0.06 | 27.3, 24.9, 31.8 | 0 |
+| oltp_insert | 1 | MySup, binary log inside MySup | 5771 | 173.3 µs | 101.1 µs | 23.3 µs | 48.8 µs | 0.00 | 7.7 | 1.05 | 0.07, 0.06, 0.08 | 22.3, 22, 26.3 | 0 |
+| oltp_insert | 4 | InnoDB, binary log | 7415 | 539.4 µs | 187.1 µs | 33.5 µs | 318.8 µs | 0.00 | 10.7 | 2.43 | 0.06, 0.06, 0.06 | 33.4, 33.1, 34.1 | 0 |
+| oltp_insert | 4 | InnoDB, binary log inside InnoDB | 14842 | 269.5 µs | 113.0 µs | 29.7 µs | 126.9 µs | 0.00 | 5.0 | 0.70 | 0.08, 0.08, 0.09 | 29.2, 28.7, 31.6 | 0 |
+| oltp_insert | 4 | MySup, binary log | 6876 | 581.7 µs | 205.0 µs | 32.8 µs | 343.9 µs | 0.00 | 13.1 | 2.48 | 0.06, 0.06, 0.06 | 32.8, 32.7, 32.8 | 0 |
+| oltp_insert | 4 | MySup, binary log inside MySup | 13114 | 305.0 µs | 122.3 µs | 30.1 µs | 152.6 µs | 0.00 | 5.9 | 0.64 | 0.07, 0.07, 0.07 | 31.4, 29, 30.1 | 0 |
+
+### Every cell
+
+| Test | Threads | Arm | tps | Queries per event | Server CPU per event | Disk reads per event | KiB written per event | p99 ms | Between passes | Peak MiB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oltp_write_only | 1 | InnoDB, binary log | 773 | 6 | 723.3 µs | 2.59 | 113.6 | 4.25 | 32.0% | 1024 |
+| oltp_write_only | 1 | InnoDB, binary log inside InnoDB | 1095 | 6 | 579.0 µs | 2.59 | 104.2 | 3.55 | 4.2% | 1024 |
+| oltp_write_only | 1 | MySup, binary log | 891 | 6 | 569.0 µs | 2.84 | 21.5 | 2.61 | 24.5% | 1024 |
+| oltp_write_only | 1 | MySup, binary log inside MySup | 1329 | 6 | 444.0 µs | 3.04 | 16.6 | 1.86 | 8.1% | 1024 |
+| oltp_write_only | 4 | InnoDB, binary log | 2048 | 6 | 714.5 µs | 2.59 | 107.8 | 13.46 | 3.0% | 1024 |
+| oltp_write_only | 4 | InnoDB, binary log inside InnoDB | 2378 | 6 | 597.9 µs | 2.60 | 100.9 | 24.83 | 47.5% | 1024 |
+| oltp_write_only | 4 | MySup, binary log | 2840 | 6 | 605.5 µs | 3.05 | 21.6 | 3.30 | 4.9% | 1024 |
+| oltp_write_only | 4 | MySup, binary log inside MySup | 3586 | 6 | 508.5 µs | 3.19 | 16.6 | 3.36 | 8.7% | 1024 |
+| oltp_read_write | 1 | InnoDB, binary log | 239 | 20 | 2.51 ms | 20.03 | 188.6 | 9.06 | 30.1% | 1024 |
+| oltp_read_write | 1 | InnoDB, binary log inside InnoDB | 251 | 20 | 2.42 ms | 20.02 | 179.8 | 9.56 | 13.7% | 1024 |
+| oltp_read_write | 1 | MySup, binary log | 272 | 20 | 2.12 ms | 15.75 | 23.2 | 6.91 | 24.7% | 1024 |
+| oltp_read_write | 1 | MySup, binary log inside MySup | 287 | 20 | 2.06 ms | 16.14 | 17.8 | 6.55 | 10.1% | 1024 |
+| oltp_read_write | 4 | InnoDB, binary log | 748 | 20 | 2.42 ms | 19.79 | 157.3 | 12.08 | 6.2% | 1024 |
+| oltp_read_write | 4 | InnoDB, binary log inside InnoDB | 791 | 20 | 2.35 ms | 19.80 | 148.7 | 11.65 | 2.9% | 1024 |
+| oltp_read_write | 4 | MySup, binary log | 871 | 20 | 2.28 ms | 16.85 | 21.5 | 7.70 | 17.1% | 1024 |
+| oltp_read_write | 4 | MySup, binary log inside MySup | 938 | 20 | 2.16 ms | 17.46 | 18.3 | 8.58 | 15.9% | 1024 |
+| oltp_update_index | 1 | InnoDB, binary log | 1913 | 1 | 332.4 µs | 0.85 | 55.6 | 1.70 | 30.6% | 1024 |
+| oltp_update_index | 1 | InnoDB, binary log inside InnoDB | 2826 | 1 | 269.3 µs | 0.85 | 46.9 | 1.44 | 33.0% | 1024 |
+| oltp_update_index | 1 | MySup, binary log | 2247 | 1 | 216.4 µs | 0.99 | 15.3 | 1.21 | 27.4% | 1024 |
+| oltp_update_index | 1 | MySup, binary log inside MySup | 4003 | 1 | 144.2 µs | 1.06 | 8.3 | 0.83 | 38.4% | 1024 |
+| oltp_update_index | 4 | InnoDB, binary log | 4336 | 1 | 389.1 µs | 0.86 | 51.3 | 3.96 | 17.8% | 1024 |
+| oltp_update_index | 4 | InnoDB, binary log inside InnoDB | 5466 | 1 | 306.7 µs | 0.86 | 44.0 | 6.09 | 37.0% | 1024 |
+| oltp_update_index | 4 | MySup, binary log | 6176 | 1 | 244.4 µs | 1.04 | 13.4 | 1.64 | 5.3% | 1024 |
+| oltp_update_index | 4 | MySup, binary log inside MySup | 9298 | 1 | 185.7 µs | 1.09 | 7.0 | 1.39 | 16.9% | 1024 |
+| oltp_update_non_index | 1 | InnoDB, binary log | 2349 | 1 | 204.1 µs | 0.77 | 41.9 | 1.61 | 6.7% | 1024 |
+| oltp_update_non_index | 1 | InnoDB, binary log inside InnoDB | 3824 | 1 | 148.9 µs | 0.77 | 33.8 | 1.32 | 8.5% | 1024 |
+| oltp_update_non_index | 1 | MySup, binary log | 2295 | 1 | 205.5 µs | 0.85 | 15.5 | 1.25 | 9.9% | 1024 |
+| oltp_update_non_index | 1 | MySup, binary log inside MySup | 4253 | 1 | 131.9 µs | 0.88 | 7.6 | 0.68 | 14.7% | 1024 |
+| oltp_update_non_index | 4 | InnoDB, binary log | 5263 | 1 | 263.8 µs | 0.77 | 39.6 | 3.49 | 7.9% | 1024 |
+| oltp_update_non_index | 4 | InnoDB, binary log inside InnoDB | 7983 | 1 | 167.7 µs | 0.77 | 32.8 | 2.61 | 30.2% | 1024 |
+| oltp_update_non_index | 4 | MySup, binary log | 5853 | 1 | 249.7 µs | 0.86 | 12.9 | 1.89 | 7.9% | 1024 |
+| oltp_update_non_index | 4 | MySup, binary log inside MySup | 10269 | 1 | 163.9 µs | 0.91 | 6.3 | 1.42 | 15.1% | 1024 |
+| oltp_insert | 1 | InnoDB, binary log | 3179 | 1 | 150.1 µs | 0.00 | 13.9 | 0.72 | 25.1% | 1024 |
+| oltp_insert | 1 | InnoDB, binary log inside InnoDB | 6166 | 1 | 93.1 µs | 0.00 | 5.7 | 0.52 | 10.4% | 1024 |
+| oltp_insert | 1 | MySup, binary log | 3024 | 1 | 157.4 µs | 0.02 | 15.8 | 0.97 | 20.0% | 1024 |
+| oltp_insert | 1 | MySup, binary log inside MySup | 5771 | 1 | 101.1 µs | 0.02 | 7.7 | 0.57 | 25.0% | 1024 |
+| oltp_insert | 4 | InnoDB, binary log | 7415 | 1 | 187.1 µs | 0.00 | 10.7 | 1.42 | 3.3% | 1024 |
+| oltp_insert | 4 | InnoDB, binary log inside InnoDB | 14842 | 1 | 113.0 µs | 0.00 | 5.0 | 0.72 | 21.5% | 1024 |
+| oltp_insert | 4 | MySup, binary log | 6876 | 1 | 205.0 µs | 0.02 | 13.1 | 1.52 | 2.9% | 1024 |
+| oltp_insert | 4 | MySup, binary log inside MySup | 13114 | 1 | 122.3 µs | 0.02 | 5.9 | 1.04 | 13.5% | 1024 |
+
+### Bytes on disk after the load
+
+| Arm | Table files, MiB | Bytes per row | Per byte stored | SST compression | Insert, s | Settle, s | Allocator |
+|---|---|---|---|---|---|---|---|
+| InnoDB, binary log | 3654 | 239 | 1.27 |  | 144 | 0 | the C library's |
+| InnoDB, binary log inside InnoDB | 3654 | 239 | 1.27 |  | 144 | 0 | the C library's |
+| MySup, binary log | 7304 | 479 | 2.55 |  | 136 | 1 | the C library's |
+| MySup, binary log inside MySup | 7304 | 479 | 2.55 |  | 136 | 1 | the C library's |
+
+### The host while it ran
+
+| Run | CPU | CPU floor, M iterations/s | 16 KiB direct read, µs |
+|---|---|---|---|
+| limit/20270102T005422Z-961500d.json | Intel(R) Xeon(R) Processor @ 2.10GHz | 9.18–11.65 | 83–130 |
 

@@ -20,13 +20,14 @@ What is left to do. The milestones and why they stand in this order are in
        [its log's way to the disk](docs/m5.md#why-inserts-are-behind); past memory inserts had
        one more cause, which is gone.
        READ COMMITTED gives the same there. With the binary log on and in the engines' own stores it
-       is 13% behind to 13% ahead in memory ([there](docs/m5.md#with-the-binary-log)).
+       is 13% behind to 13% ahead in memory ([there](docs/m5.md#with-the-binary-log)), and past it 12%
+       behind at inserts to 70% ahead ([there](docs/m5.md#the-binary-log-past-memory)).
      - Back from a kill past memory, InnoDB with the large log it is best with answers after 16 s, and
        MySup after 5, at full speed a second later
        ([there](docs/m5.md#back-from-a-kill)).
-     - Left, and running in the night to 2027-01-02, all past memory: the writes with the binary log,
-       MyRocks' writes, and InnoDB's and MySup's beside them once more, for passes by four clients in
-       which neither the disk nor slower processors had a part.
+     - Left, and running on 2027-01-02, past memory: MyRocks' writes, and InnoDB's and MySup's beside
+       them once more, for passes by four clients in which neither the disk nor slower processors had
+       a part.
      - **What both get has to be the same before any setting counts**: the machine and its
        processors, the memory, one sync before a commit is answered, the isolation level, what
        a crash may lose. Where that stands on 2027-01-01:

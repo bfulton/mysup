@@ -159,14 +159,16 @@ that holds the mean 19 times in 20 ([`tables/m5-binlog.md`](tables/m5-binlog.md)
 On 2026-12-30 ([`tables/m4-turns-log.md`](tables/m4-turns-log.md)) MySup had stood 4 points better in the
 mean where both logs are inside. [That is the hour](m5.md#from-one-run-to-the-next).
 
-**Past memory**, 16 million rows under 1 GiB, three passes, with one client and with four
-([`tables/m4-final.md`](tables/m4-final.md)):
+**Past memory**, 16 million rows under 1 GiB, three passes on 2027-01-02, InnoDB with its best settings there
+too, with one client and with four ([`m5.md`](m5.md#the-binary-log-past-memory) has each pass):
 
-| Test | against InnoDB with the log inside InnoDB | against InnoDB with the log in files |
+| Test | MySup over InnoDB, both inside | MySup inside over InnoDB in files |
 |---|---|---|
-| `oltp_write_only` | +29%, +51% | +53%, +56% |
-| `oltp_read_write` | +38%, +29% | +49%, +30% |
-| `oltp_update_index` | +59%, +117% | +135%, +115% |
+| `oltp_write_only` | +21%, +51% | +72%, +75% |
+| `oltp_read_write` | +14%, +19% | +20%, +25% |
+| `oltp_update_index` | +42%, +70% | +109%, +114% |
+| `oltp_update_non_index` | +11%, +29% | +81%, +95% |
+| `oltp_insert` | -6%, -12% | +82%, +77% |
 
 - **Most of the gain in memory is of keeping the log in an engine at all**, and InnoDB has it too:
   its own writes go up by 15% to 123% when its log moves inside.
@@ -175,17 +177,15 @@ mean where both logs are inside. [That is the hour](m5.md#from-one-run-to-the-ne
   and level with four. **It is behind at inserts, by 6% and 11%, and at updates of a plain column, by 5%
   and 13%.** A transaction of these two takes MySup 6% to 7% more CPU, some 7 µs, where without the log
   they take about the same; in the other tests it takes MySup 3% to 21% less. The rest is waiting.
-- **Past memory MySup is ahead in each test of each pass**, by 23% at the least. The disk decides
-  there: with the log inside, a transaction of `oltp_write_only` has MySup write 14 to 16 KB and InnoDB
-  125, one of `oltp_update_index` 7 against 55. InnoDB's figures move the most from pass to pass, since
-  this disk slows down after it has been written to for a while
-  ([`m3.md`](m3.md#a-table-larger-than-memory)): `oltp_update_index` with four clients was 72%, 102%
-  and 194% ahead.
+- **Past memory MySup is ahead with the log inside both, but for the inserts.** It writes less: for a
+  transaction of `oltp_write_only` 15 to 18 KiB where InnoDB writes 100 to 105, and for one of
+  `oltp_update_index` 7 to 8 against 44 to 47. With four clients [the disk's limit](m5.md#the-disk-here) has a part in
+  three of the leads: where it left InnoDB alone they were 16%, 52% and 6%.
 - **The log costs MySup** 2% to 6% there with one client. With four it is 9% of `oltp_read_write`, 17%
-  of `oltp_write_only` and 20% of `oltp_update_index`. InnoDB's rates without a log move too much
-  between passes to say what its log costs.
-- **With both logs in the server's files**, MySup is 24% to 37% ahead of InnoDB past memory, but level
-  in `oltp_write_only` with one client: +14%, -14% and +10% in the three passes.
+  of `oltp_write_only` and 20% of `oltp_update_index` (M4, [`tables/m4-final.md`](tables/m4-final.md)).
+- **With both logs in the server's files**, MySup is 14% to 42% ahead of InnoDB past memory in the mixed tests and
+  at updates of an indexed column, level and 11% ahead at updates of a plain one, and 5% and 7% behind at
+  inserts.
 
 ### Where a commit waits in memory
 
