@@ -871,9 +871,10 @@ def detail_table(cells, cond):
         if len(cell.by_pass) > 1:
             v = list(cell.rate_by_pass.values())
             drift = f"{(max(v) - min(v)) / statistics.median(v):.1%}"
+        died = f" (and died {len(cell.failed)}×)" if cell.failed else ""
         rows.append([
             w, t, plan.ARMS[a]["title"],
-            f"{cell.rate:.0f}", f"{cell.q_per_tx:.0f}",
+            f"{cell.rate:.0f}{died}", f"{cell.q_per_tx:.0f}",
             us(cell.cpu * cell.q_per_tx),
             f"{cell.reads * cell.q_per_tx:.2f}",
             f"{cell.write_kb * cell.q_per_tx:.1f}",

@@ -539,6 +539,26 @@ class Shutdown(unittest.TestCase):
         self.assertIn("died while it shut down; cgroup oom_kill=1",
                       str(e.exception))
 
+    def test_a_server_that_dies_under_the_check_has_no_result(self):
+        from unittest import mock
+        from mysupbench import run as R
+        from mysupbench.server import ServerDied
+        for death in (None, ServerDied("t: server died\nits log")):
+            before = {"workload": "oltp_insert", "pass": 0}
+            row = {"transactions": 10, "seconds": 1.0, "queries": 10,
+                   "server": {"cpu_s": 1.0}, "block": {"read_ios": 0},
+                   "cgroup": {"peak": 1 << 30}}
+            run = mock.Mock(doc={"rows": [before]}, cond={"warmup": 0},
+                            reps=2, seconds=1, pass_no=1, condition="limit")
+            run._written.side_effect = death
+            with mock.patch.object(R.sysbench, "measured",
+                                   side_effect=lambda *a: dict(row)):
+                went = R.Run._cell(run, mock.Mock(), "myrocks",
+                                   "oltp_insert", 4)
+            self.assertEqual(went, death is None)
+            self.assertEqual(["failed" in r for r in run.doc["rows"]],
+                             [False] + [death is not None] * 2)
+
     def test_a_run_notes_it_beside_what_was_measured(self):
         from unittest import mock
         from mysupbench.run import Run

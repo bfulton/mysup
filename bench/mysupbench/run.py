@@ -642,7 +642,7 @@ class Run:
         # And of a write cell, which arm went first.
         ident["seq"], ident["place"] = seq, place
         warm = self.cond["warmup"]
-        done = 0
+        done, first = 0, len(self.doc["rows"])
         for rep in range(-1 if warm else 0, self.reps):
             # rep -1 is the warm-up: the same command, not kept.
             secs = warm if rep < 0 else self.seconds
@@ -679,7 +679,18 @@ class Run:
                 f" peak {row['cgroup']['peak'] / 2**20:.0f} MiB")
         if plan.WORKLOADS[workload]["writes"] and \
                 plan.ARMS[arm]["engine"] != "blackhole":
-            self._written(inst, arm, workload, threads, done)
+            try:
+                self._written(inst, arm, workload, threads, done)
+            except ServerDied as e:
+                # Nobody knows then whether its rows were there, so what it
+                # was measured at is no result.
+                for row in self.doc["rows"][first:]:
+                    row.update(failed="server died while its rows were "
+                               "counted", detail=str(e)[-600:])
+                self.save()
+                log(f"{tag}: SERVER DIED while its rows were counted, no "
+                    f"result: {str(e).splitlines()[0]}")
+                return False
         return True
 
     def _written(self, inst, arm, workload, threads, done):
