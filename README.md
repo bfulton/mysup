@@ -43,10 +43,11 @@ disk let most runs be, the three were 14% to 20%, 51% to 88% and 39% ahead
 With the binary log on, MySup can keep it in its own store
 (`binlog_storage_engine=mysup`), where a transaction and its events are one commit
 ([`docs/binlog.md`](docs/binlog.md)). Against InnoDB with the log in the server's files, which
-is the default, that is 30% to 135% ahead past memory and 21% to 139% in memory. InnoDB can keep
-the log inside too. Against that MySup is 29% to 117% ahead past memory and about level in it, with
-inserts at four clients 9% behind. These and the next are still against InnoDB as it was set
-before.
+is the default, that is 30% to 135% ahead past memory and 18% to 129% in memory. InnoDB can keep
+the log inside too. Against that MySup is 29% to 117% ahead past memory. In memory it is level in
+the mixed tests, level to 13% ahead at updates of an indexed column, and 5% to 13% behind at inserts
+and updates of a plain one. The figures past memory, and the next, are still against InnoDB as it
+was set before.
 
 Over ten minutes of writes on end, with a table larger than memory and four
 clients, MySup did 2.7 times InnoDB's mixed writes and 2.3 times its updates

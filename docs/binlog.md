@@ -139,22 +139,25 @@ And two things to know:
 
 sysbench's writing tests, each server with its own way to keep the log.
 
-**In memory**, a million rows, by turns: the three servers up together, 20 rounds of 3 s over two
-starts, with the interval that holds the mean 19 times in 20
-([`tables/m4-turns-log.md`](tables/m4-turns-log.md)). Transactions a second:
+**In memory**, a million rows, by turns on 2027-01-01, InnoDB with [the best settings found for
+it](m5.md#innodbs-best): four servers up together, 30 rounds of 3 s over three starts, with the interval
+that holds the mean 19 times in 20 ([`tables/m5-binlog.md`](tables/m5-binlog.md)). Transactions a second:
 
 | Test | Clients | MySup, log inside | InnoDB, log inside | InnoDB, log in files | MySup over InnoDB, both inside | MySup inside over InnoDB in files |
 |---|---|---|---|---|---|---|
-| `oltp_write_only` | 1 | 2,363 | 2,168 | 1,525 | +9% [+7%, +11%] | +55% [+49%, +61%] |
-| `oltp_write_only` | 4 | 6,038 | 5,828 | 4,132 | +3% [-1%, +8%] | +46% [+40%, +52%] |
-| `oltp_read_write` | 1 | 616 | 581 | 510 | +6% [+4%, +9%] | +21% [+18%, +23%] |
-| `oltp_read_write` | 4 | 2,005 | 2,023 | 1,559 | -1% [-8%, +7%] | +28% [+22%, +35%] |
-| `oltp_update_index` | 1 | 7,127 | 5,906 | 2,992 | +21% [+14%, +29%] | +139% [+126%, +153%] |
-| `oltp_update_index` | 4 | 14,831 | 14,206 | 7,305 | +4% [-1%, +11%] | +104% [+91%, +117%] |
-| `oltp_update_non_index` | 1 | 7,378 | 7,469 | 3,782 | -1% [-5%, +2%] | +95% [+86%, +105%] |
-| `oltp_update_non_index` | 4 | 16,422 | 17,526 | 8,081 | -6% [-11%, -2%] | +103% [+90%, +117%] |
-| `oltp_insert` | 1 | 6,831 | 7,101 | 3,393 | -4% [-8%, +1%] | +102% [+90%, +115%] |
-| `oltp_insert` | 4 | 16,210 | 17,763 | 8,824 | -9% [-14%, -4%] | +84% [+73%, +95%] |
+| `oltp_write_only` | 1 | 1,632 | 1,567 | 1,048 | +4% [0%, +8%] | +55% [+50%, +61%] |
+| `oltp_write_only` | 4 | 4,861 | 4,813 | 3,296 | +1% [-2%, +3%] | +47% [+44%, +51%] |
+| `oltp_read_write` | 1 | 556 | 537 | 469 | +3% [+2%, +5%] | +18% [+16%, +21%] |
+| `oltp_read_write` | 4 | 1,743 | 1,790 | 1,371 | -2% [-6%, +2%] | +27% [+23%, +31%] |
+| `oltp_update_index` | 1 | 5,662 | 5,001 | 2,463 | +13% [+8%, +19%] | +129% [+116%, +142%] |
+| `oltp_update_index` | 4 | 11,141 | 11,136 | 5,740 | 0% [-4%, +4%] | +94% [+86%, +102%] |
+| `oltp_update_non_index` | 1 | 5,309 | 5,578 | 2,563 | -5% [-10%, 0%] | +108% [+95%, +123%] |
+| `oltp_update_non_index` | 4 | 11,901 | 13,656 | 6,123 | -13% [-16%, -9%] | +95% [+86%, +104%] |
+| `oltp_insert` | 1 | 5,652 | 6,012 | 2,800 | -6% [-11%, -2%] | +101% [+92%, +111%] |
+| `oltp_insert` | 4 | 12,296 | 13,825 | 6,687 | -11% [-15%, -8%] | +83% [+77%, +90%] |
+
+On 2026-12-30 ([`tables/m4-turns-log.md`](tables/m4-turns-log.md)) MySup had stood 4 points better in the
+mean where both logs are inside. [That is the hour](m5.md#from-one-run-to-the-next).
 
 **Past memory**, 16 million rows under 1 GiB, three passes, with one client and with four
 ([`tables/m4-final.md`](tables/m4-final.md)):
@@ -166,13 +169,12 @@ starts, with the interval that holds the mean 19 times in 20
 | `oltp_update_index` | +59%, +117% | +135%, +115% |
 
 - **Most of the gain in memory is of keeping the log in an engine at all**, and InnoDB has it too:
-  its own writes go up by 14% to 117% when its log moves inside.
-- **In memory the two engines are then about level.** The sync is most of a transaction and both
-  make one. Beyond chance MySup is ahead in three of the ten, all with one client: `oltp_write_only`,
-  `oltp_read_write`, and updates of an indexed column, by 9%, 6% and 21%. **It is behind in two, both
-  with four clients: inserts by 9%, updates of a plain column by 6%.** The two engines use the same CPU
-  there, so what differs is waiting. Five cannot be told apart. Runs of whole servers
-  minutes apart had `oltp_read_write` with four 12% behind, and by turns it is level.
+  its own writes go up by 15% to 123% when its log moves inside.
+- **In memory the two engines are then level in the mixed tests**, or MySup is ahead by 3% and 4%. Of the
+  tests whose transaction is one row, it is 13% ahead at updates of an indexed column with one client,
+  and level with four. **It is behind at inserts, by 6% and 11%, and at updates of a plain column, by 5%
+  and 13%.** A transaction of these two takes MySup 6% to 7% more CPU, some 7 µs, where without the log
+  they take about the same; in the other tests it takes MySup 3% to 21% less. The rest is waiting.
 - **Past memory MySup is ahead in each test of each pass**, by 23% at the least. The disk decides
   there: with the log inside, a transaction of `oltp_write_only` has MySup write 14 to 16 KB and InnoDB
   125, one of `oltp_update_index` 7 against 55. InnoDB's figures move the most from pass to pass, since
