@@ -237,6 +237,10 @@ python3 -m mysupbench run --server $S --condition mem --arms innodb,mysup --isol
         --turns 20 --passes 3 --time 3 --warmup 3 --out runs/m5-read-committed
 python3 -m mysupbench run --server $S --condition mem --suite write --turns 10 --passes 3 --time 3 --warmup 3 \
         --arms innodb-binlog,mysup-binlog,innodb-binlog-inside,mysup-binlog-inside --out runs/m5-binlog
+python3 -m mysupbench run --server $S --condition limit --suite write --passes 3 --reps 1 --warmup 90 --time 120 \
+        --arms innodb-binlog,mysup-binlog,innodb-binlog-inside,mysup-binlog-inside --out runs/m5-binlog
+python3 -m mysupbench run --server $S --condition limit --arms innodb,mysup,myrocks --suite write \
+        --passes 3 --reps 1 --warmup 90 --time 120 --out runs/m5
 for r in m5 m5-read-committed m5-binlog; do
         python3 -m mysupbench report --server mariadb-12.3.4 --runs runs/$r > ../docs/tables/$r.md
 done

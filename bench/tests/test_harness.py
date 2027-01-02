@@ -443,9 +443,11 @@ class SameTerms(unittest.TestCase):
         self.assertEqual(set(given), {
             "transaction-isolation", "rocksdb_block_cache_size",
             "rocksdb_db_write_buffer_size"})
+        # It was seen to take twice these two, and with 448 and 256 MiB it
+        # was killed in three cells of ten.
         taken = given["rocksdb_block_cache_size"] + \
             given["rocksdb_db_write_buffer_size"]
-        self.assertLess(taken, 3 / 4 * cond["limit"])
+        self.assertLess(taken, cond["limit"] / 2)
         # In memory it has room for both.
         self.assertEqual(
             [k for k, _ in plan.running_settings("myrocks", "mem", cond)],

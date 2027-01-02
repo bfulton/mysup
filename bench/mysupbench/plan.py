@@ -136,11 +136,12 @@ INNODB_RUNNING = {"limit": [
 
 # MyRocks' write buffers come on top of its block cache, and have no bound of
 # their own: with the cache its table was loaded with, the limit had the kernel
-# kill it in the first of the write tests. The two together are to fit, and a
-# larger cache left too little for the rest of the server (docs/m5.md).
+# kill it in the first of the write tests. Besides, it keeps some that are
+# written out already, to check transactions against. This is what held for as
+# long as a cell of writes takes; 448 and 256 held for 90 s (docs/m5.md).
 MYROCKS_RUNNING = {"limit": [
-    ("rocksdb_block_cache_size", 448 * MIB),
-    ("rocksdb_db_write_buffer_size", 256 * MIB),
+    ("rocksdb_block_cache_size", 320 * MIB),
+    ("rocksdb_db_write_buffer_size", 128 * MIB),
 ]}
 
 # The server's binary log, on the device before a commit is answered: a
